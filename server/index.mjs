@@ -11,6 +11,18 @@ import { listTokens, getSwapQuote, validateCustomToken, SwapError } from "./swap
 import { getWalletBalances, balanceInputFromSearch } from "./balances.mjs";
 import { createSwapExecution } from "./swap-execution.mjs";
 
+function isMainnetSwapEnabled() {
+  return process.env.ENABLE_MAINNET_SWAP === "true";
+}
+
+function isSwapPath(pathname) {
+  // Also cover encoded, repeated-slash, and case variants. Actual swap routes
+  // below still use exact matching; this broader check only fails closed.
+  const decoded = pathname.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  const normalized = decoded.replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
+  return normalized === "/api/swap" || normalized.startsWith("/api/swap/");
+}
+
 const swapExecution = createSwapExecution();
 const quotedSwap = (input) => swapExecution.quote(input, getSwapQuote);
 
@@ -118,6 +130,7 @@ function deploymentsPayload() {
   }
   return {
     service: "ciphdocks",
+    mainnetSwapEnabled: isMainnetSwapEnabled(),
     stellarTestnet: stellar,
     baseSepolia: base,
     solanaDevnet: solana,
@@ -606,6 +619,12 @@ export async function handleRequest(req, res) {
       return;
     }
 
+    if (isSwapPath(pathname) && !isMainnetSwapEnabled()) {
+      sendJson(res, 503, { error: "mainnet_swap_disabled" }, { "Cache-Control": "no-store" });
+      req.resume();
+      return;
+    }
+
     if (pathname === "/api/health") {
       if (req.method !== "GET" && req.method !== "HEAD") {
         sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
@@ -614,6 +633,7 @@ export async function handleRequest(req, res) {
       sendJson(res, 200, {
         ok: true,
         service: "ciphdocks",
+        mainnetSwapEnabled: isMainnetSwapEnabled(),
         chains: ["base-sepolia", "stellar-testnet", "solana-devnet"],
       });
       return;
@@ -665,7 +685,7 @@ export async function handleRequest(req, res) {
         sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
         return;
       }
-      sendJson(res, 200, phase2.x402Health());
+      sendJson(res, 200, { ...phase2.x402Health(), mainnetSwapEnabled: isMainnetSwapEnabled() });
       return;
     }
 

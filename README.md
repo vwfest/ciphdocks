@@ -141,6 +141,12 @@ Set `CIPHDOCKS_SWAP_RECEIPT_SECRET` on Vercel to 32 random bytes encoded as 64 h
 
 The existing Render deployment continues to run `node server/index.mjs` or `node server/bundle.mjs` and serves the built web app itself.
 
+## Mainnet Swap feature flags
+
+Mainnet Swap is disabled by default. The public site is Devnet/Testnet-only and displays an experimental, unaudited disclaimer. While disabled, every /api/swap and /api/swap/* request returns HTTP 503 with the error mainnet_swap_disabled.
+
+For private local testing or a password-protected preview, set both ENABLE_MAINNET_SWAP=true (server runtime) and VITE_ENABLE_MAINNET_SWAP=true (frontend build), then rebuild. Only the exact value true enables either flag. /api/health, /api/x402/health, and /api/deployments report the server state as mainnetSwapEnabled.
+
 ## Current Caveats
 
 1. **Testnet-only ZK setup:** Circuit keys are single-party dev/testnet artifacts; a multi-party ceremony is required before mainnet.

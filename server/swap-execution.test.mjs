@@ -869,7 +869,7 @@ test.before(async () => {
   fs.writeFileSync(fixture, imports + "\n" + source.slice(start, end) + "\nglobalThis.fetch = mock().fetchImpl;\n");
   child = spawn(process.execPath, ["--experimental-strip-types", "--import", pathToFileURL(fixture).href, "server/index.mjs"], {
     cwd: root,
-    env: { ...process.env, PORT: String(PORT), CIPHDOCKS_DB_PATH: path.join(temp, "db.wal"), CIPHDOCKS_SWAP_FEE_BPS: "25", CIPHDOCKS_SOLANA_FEE_RECIPIENT: TEST_TREASURY },
+    env: { ...process.env, ENABLE_MAINNET_SWAP: "true", PORT: String(PORT), CIPHDOCKS_DB_PATH: path.join(temp, "db.wal"), CIPHDOCKS_SWAP_FEE_BPS: "25", CIPHDOCKS_SOLANA_FEE_RECIPIENT: TEST_TREASURY },
     stdio: ["ignore", "ignore", "pipe"],
   });
   let stderr = "";

@@ -272,15 +272,16 @@ export function ForwardLaunchPanel({
   const [inspectingMint, setInspectingMint] = useState(false);
   const [mintError, setMintError] = useState<string | null>(null);
 
-  const [saleSupplyInput, setSaleSupplyInput] = useState("250000");
-  const [lockedTreasuryInput, setLockedTreasuryInput] = useState("750000");
+  const [saleSupplyInput, setSaleSupplyInput] = useState("600000");
+  const [lockedTreasuryInput, setLockedTreasuryInput] = useState("200000");
   const [cliffDaysPreset, setCliffDaysPreset] = useState("365");
   const [agentSpenderInput, setAgentSpenderInput] = useState("");
   const [epochCapInput, setEpochCapInput] = useState("5000");
   const [maxBidUsdcInput, setMaxBidUsdcInput] = useState("50");
-  const [minRaiseUsdcInput, setMinRaiseUsdcInput] = useState("0");
-  const [lpReserveInput, setLpReserveInput] = useState("0");
+  const [minRaiseUsdcInput, setMinRaiseUsdcInput] = useState("10");
+  const [lpReserveInput, setLpReserveInput] = useState("200000");
   const [lpQuoteBpsInput, setLpQuoteBpsInput] = useState("5000");
+  const [lpQuotePercentInput, setLpQuotePercentInput] = useState("50");
   const [commitInput, setCommitInput] = useState(() =>
     toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 15 * 60),
   );
@@ -392,29 +393,30 @@ export function ForwardLaunchPanel({
     const dec = mintInspection?.mint.decimals ?? 6;
     try {
       const auctionSupply = parseDecimalToBaseUnits(saleSupplyInput, dec);
+      const liquidityReserve = lpReserveInput.trim() ? parseDecimalToBaseUnits(lpReserveInput, dec) : 0n;
       const lockedTreasury = mintInspection
-        ? mintInspection.mint.supply - auctionSupply
+        ? mintInspection.mint.supply - auctionSupply - liquidityReserve
         : lockedTreasuryInput.trim()
           ? parseDecimalToBaseUnits(lockedTreasuryInput, dec)
           : 0n;
       if (lockedTreasury <= 0n) {
         throw new Error(
-          "Atomic fair launch requires locked treasury supply > 0 (auction supply must be strictly less than total mint supply).",
+          "Leave some tokens for the Team 1-Year Lock: the public auction and auto-liquidity reserve must add up to less than the total supply.",
         );
       }
       const cliffDays = parseCliffDays(cliffDaysPreset);
       const alloc = validateFairLaunchAllocation({
         auctionSupply,
-        liquidityReserve: 0n,
+        liquidityReserve,
         lockedTreasury,
         teamTgeUnlock: 0n,
         cliffSecs: cliffDays * 86_400n,
       });
-      return { ok: true as const, alloc, auctionSupply, liquidityReserve: 0n, lockedTreasury, cliffDays };
+      return { ok: true as const, alloc, auctionSupply, liquidityReserve, lockedTreasury, cliffDays };
     } catch (e) {
       return { ok: false as const, error: walletErrMessage(e) };
     }
-  }, [mintInspection, saleSupplyInput, lockedTreasuryInput, cliffDaysPreset]);
+  }, [mintInspection, saleSupplyInput, lockedTreasuryInput, lpReserveInput, cliffDaysPreset]);
 
   const selectedCredits = useMemo(() => {
     if (!selectedAuction || !solanaAddress) return [];
@@ -469,6 +471,18 @@ export function ForwardLaunchPanel({
       void inspectMintAddress(mintInput);
     }
   }, [solanaAddress, mintInput, mintInspection, inspectMintAddress]);
+
+  function applyRecommendedSplit(total: bigint, decimals: number, enableLiquidity = true) {
+    const auction = (total * 60n) / 100n;
+    const liquidity = enableLiquidity ? (total * 20n) / 100n : 0n;
+    const team = total - auction - liquidity;
+    setSaleSupplyInput(formatBaseUnits(auction, decimals).replace(/,/g, ""));
+    setLpReserveInput(formatBaseUnits(liquidity, decimals).replace(/,/g, ""));
+    setLockedTreasuryInput(formatBaseUnits(team, decimals).replace(/,/g, ""));
+    if (enableLiquidity && (!minRaiseUsdcInput.trim() || Number(minRaiseUsdcInput) <= 0)) {
+      setMinRaiseUsdcInput("10");
+    }
+  }
 
   function applyDeadlinePreset(commitMins: number, revealMins: number) {
     const base = Math.floor(Date.now() / 1000);
@@ -562,7 +576,7 @@ export function ForwardLaunchPanel({
       setMintTxSig(sig);
       setLastTx({ label: revokeMintAuthority ? "Minted Fixed-Supply Devnet SPL Token" : "Minted Devnet SPL Token", sig, confirmed });
       setMintInput(mintAddress);
-      setSaleSupplyInput(newSupply.trim());
+      applyRecommendedSplit(totalSupplyBase, dec, lpReserveInput.trim() !== "" && lpReserveInput.trim() !== "0");
       setMintInspection({
         mint: {
           address: mintAddress,
@@ -1327,7 +1341,7 @@ export function ForwardLaunchPanel({
         <a
           href={devnetAddressExplorerUrl(SOLANA_DEVNET_PROGRAM_ID)}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           className="mono"
         >
           {shortAddr(SOLANA_DEVNET_PROGRAM_ID)}
@@ -1357,11 +1371,11 @@ export function ForwardLaunchPanel({
         <div className="row between wrap gap">
           <div className="small">
             <strong>Devnet Faucets:</strong>{" "}
-            <a href="https://faucet.solana.com/" target="_blank" rel="noreferrer">
+            <a href="https://faucet.solana.com/" target="_blank" rel="noopener noreferrer">
               Solana Devnet SOL
             </a>{" "}
             ·{" "}
-            <a href="https://faucet.circle.com/" target="_blank" rel="noreferrer">
+            <a href="https://faucet.circle.com/" target="_blank" rel="noopener noreferrer">
               Circle Devnet USDC
             </a>
           </div>
@@ -1406,7 +1420,7 @@ export function ForwardLaunchPanel({
               <a
                 href={devnetAddressExplorerUrl(solanaAddress)}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="mono"
               >
                 {shortAddr(solanaAddress)}
@@ -1464,7 +1478,7 @@ export function ForwardLaunchPanel({
           <a
             href={devnetTxExplorerUrl(lastTx.sig)}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="mono"
           >
             View on Solana Explorer ({shortAddr(lastTx.sig)})
@@ -1473,7 +1487,8 @@ export function ForwardLaunchPanel({
       )}
 
       {mode === "create" && (
-        <div style={{ display: "grid", gap: 12 }}>
+        <div className="ux-form">
+          <div className="ux-form-step"><span>1</span><div><h3>Step 1: Prepare your token</h3><p>Create a new Devnet token or use one you already hold.</p></div></div>
           <div className="segmented" role="group" aria-label="Token source">
             <button
               type="button"
@@ -1501,13 +1516,14 @@ export function ForwardLaunchPanel({
             <div className="quote-box" style={{ display: "grid", gap: 10 }}>
               <div className="grid-2">
                 <label className="field">
-                  <span>Token Name (local label)</span>
+                  <span>Token Name</span>
                   <input
                     type="text"
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
                     placeholder="e.g. CiphTest Token"
                   />
+                  <small className="ux-help">A display name saved in this browser to help you recognize your token.</small>
                 </label>
                 <label className="field">
                   <span>Symbol</span>
@@ -1517,6 +1533,7 @@ export function ForwardLaunchPanel({
                     onChange={(e) => setNewSymbol(e.target.value)}
                     placeholder="e.g. CTEST"
                   />
+                  <small className="ux-help">A short ticker for this token, such as CTEST.</small>
                 </label>
               </div>
               <div className="grid-2">
@@ -1529,15 +1546,17 @@ export function ForwardLaunchPanel({
                     value={newDecimals}
                     onChange={(e) => setNewDecimals(e.target.value)}
                   />
+                  <small className="ux-help">How finely the token can be divided; 6 decimals matches USDC.</small>
                 </label>
                 <label className="field">
-                  <span>Total Supply to Mint</span>
+                  <span>Total Supply</span>
                   <input
                     type="text"
                     inputMode="decimal"
                     value={newSupply}
                     onChange={(e) => setNewSupply(e.target.value)}
                   />
+                  <small className="ux-help">The fixed number of tokens to create; minting pre-fills the recommended split.</small>
                 </label>
               </div>
               <label className="row gap small" style={{ cursor: "pointer", alignItems: "center" }}>
@@ -1564,13 +1583,13 @@ export function ForwardLaunchPanel({
                   <a
                     href={devnetAddressExplorerUrl(mintInspection.mint.address)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="mono"
                   >
                     {shortAddr(mintInspection.mint.address)}
                   </a>{" "}
                   ·{" "}
-                  <a href={devnetTxExplorerUrl(mintTxSig)} target="_blank" rel="noreferrer">
+                  <a href={devnetTxExplorerUrl(mintTxSig)} target="_blank" rel="noopener noreferrer">
                     Mint Tx
                   </a>
                 </p>
@@ -1579,7 +1598,7 @@ export function ForwardLaunchPanel({
           ) : (
             <div className="quote-box" style={{ display: "grid", gap: 8 }}>
               <label className="field">
-                <span>Existing Solana Devnet SPL Mint Address</span>
+                <span>Existing Token Address (Devnet)</span>
                 <div className="row gap">
                   <input
                     type="text"
@@ -1597,6 +1616,7 @@ export function ForwardLaunchPanel({
                     {inspectingMint ? "Checking…" : "Verify Mint"}
                   </button>
                 </div>
+                <small className="ux-help">Paste the mint address of a standard SPL token whose entire supply you hold.</small>
               </label>
             </div>
           )}
@@ -1628,29 +1648,45 @@ export function ForwardLaunchPanel({
             </div>
           )}
 
+          <div className="ux-form-step"><span>2</span><div><h3>Step 2: Split your tokens and set auction rules</h3><p>The public auction, liquidity reserve, and team lock together account for the entire supply.</p></div></div>
+          <div className="row wrap gap">
+            <button type="button" className="preset-chip" onClick={() => {
+              try {
+                const decimals = mintInspection?.mint.decimals ?? Number(newDecimals);
+                const total = mintInspection ? mintInspection.mint.supply : parseDecimalToBaseUnits(newSupply, decimals);
+                if (total <= 0n) throw new Error("Total supply must be greater than zero.");
+                applyRecommendedSplit(total, decimals, true);
+                setActionError(null);
+              } catch (e) {
+                setActionError(walletErrMessage(e));
+              }
+            }}>Use recommended 60% / 20% / 20% split</button>
+          </div>
           <div className="grid-2">
             <label className="field">
-              <span>Sale Token Supply to Escrow</span>
+              <span>Public Auction Share</span>
               <input
                 type="text"
                 inputMode="decimal"
                 value={saleSupplyInput}
                 onChange={(e) => setSaleSupplyInput(e.target.value)}
               />
+              <small className="ux-help">Number of tokens offered to public bidders; at least 20% of the total supply.</small>
             </label>
             <label className="field">
-              <span>Per-Wallet USDC Bid Cap (Devnet USDC)</span>
+              <span>Maximum Bid per Wallet (USDC)</span>
               <input
                 type="text"
                 inputMode="decimal"
                 value={maxBidUsdcInput}
                 onChange={(e) => setMaxBidUsdcInput(e.target.value)}
               />
+              <small className="ux-help">Each bidder deposits this amount; unused USDC is refunded after the auction.</small>
             </label>
           </div>
 
           <label className="field">
-            <span>Minimum USDC Raise Graduation Floor (Devnet USDC · 0 = no floor; required &gt; 0 when Auto-LP Reserve is enabled; below floor triggers 100% permissionless bidder refunds)</span>
+            <span>Minimum Raise Goal (USDC)</span>
             <input
               type="text"
               inputMode="decimal"
@@ -1658,11 +1694,12 @@ export function ForwardLaunchPanel({
               onChange={(e) => setMinRaiseUsdcInput(e.target.value)}
               placeholder="0"
             />
+            <small className="ux-help">If the auction raises less, every bidder gets a full refund; required for auto-liquidity.</small>
           </label>
 
           <div className="grid-2">
             <label className="field">
-              <span>Optional Raydium CPMM Auto-LP Token Reserve (0 = disabled; carved atomically from 100% locked supply)</span>
+              <span>Auto-Liquidity Reserve</span>
               <input
                 type="text"
                 inputMode="decimal"
@@ -1670,32 +1707,45 @@ export function ForwardLaunchPanel({
                 onChange={(e) => setLpReserveInput(e.target.value)}
                 placeholder="0"
               />
+              <small className="ux-help">Tokens reserved for the Raydium liquidity pool; enter 0 to skip automatic liquidity.</small>
             </label>
             <label className="field">
-              <span>Auto-LP Raised USDC Share (bps · 1–10000, e.g. 5000 = 50% of raised USDC)</span>
+              <span>Liquidity USDC Share (%)</span>
               <input
                 type="number"
-                min={1}
-                max={10000}
-                value={lpQuoteBpsInput}
-                onChange={(e) => setLpQuoteBpsInput(e.target.value)}
+                min={0.01}
+                max={100}
+                step={0.01}
+                value={lpQuotePercentInput}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setLpQuotePercentInput(value);
+                  try {
+                    // Percent with up to two decimals converts exactly to basis points.
+                    setLpQuoteBpsInput(parseDecimalToBaseUnits(value, 2).toString());
+                  } catch {
+                    setLpQuoteBpsInput("");
+                  }
+                }}
                 disabled={lpReserveInput.trim() === "" || lpReserveInput.trim() === "0"}
               />
+              <small className="ux-help">Percentage of raised USDC paired into liquidity; the rest goes to you.</small>
             </label>
           </div>
 
           <div className="quote-box" style={{ display: "grid", gap: 8 }}>
             <div className="row between wrap gap">
-              <strong>Atomic Full-Supply Lock &amp; 365-Day Keyless AI-Agent Treasury</strong>
-              <span className="badge ok">100% Non-Auction Supply Locked · 0% Upfront Creator Unlock</span>
+              <strong>Team 1-Year Lock</strong>
+              <span className="badge ok">0% unlocked for the creator</span>
             </div>
             <div className="grid-2">
               <label className="field">
-                <span>Unlocked Creator Supply at Launch (unsold/cancelled auction tokens return on settle_creator)</span>
+                <span>Creator Tokens at Launch</span>
                 <input type="text" value="0 at launch (100% non-auction supply locked atomically)" disabled />
+                <small className="ux-help">You receive no unlocked tokens at launch; unsold auction tokens are returned at settlement.</small>
               </label>
               <label className="field">
-                <span>Locked Dev / Agent Treasury Tokens (auto: total supply − auction supply)</span>
+                <span>Team 1-Year Lock (tokens)</span>
                 <input
                   type="text"
                   inputMode="decimal"
@@ -1707,20 +1757,22 @@ export function ForwardLaunchPanel({
                   disabled={Boolean(mintInspection)}
                   onChange={(e) => setLockedTreasuryInput(e.target.value)}
                 />
+                <small className="ux-help">Calculated automatically: total supply minus the public auction and liquidity reserve.</small>
               </label>
             </div>
             <div className="grid-2">
               <label className="field">
-                <span>Hard On-Chain Cliff (days · minimum 365d enforced on-chain)</span>
+                <span>Team 1-Year Lock (days)</span>
                 <input
                   type="number"
                   min={365}
                   value={cliffDaysPreset}
                   onChange={(e) => setCliffDaysPreset(e.target.value)}
                 />
+                <small className="ux-help">Team tokens cannot be withdrawn before this period ends; minimum 365 days.</small>
               </label>
               <label className="field">
-                <span>AI-Agent Spender Wallet (sets on-chain lock · fixed-epoch 24h cap: {epochCapInput})</span>
+                <span>Post-Lock Spending Wallet</span>
                 <input
                   type="text"
                   className="mono"
@@ -1728,10 +1780,11 @@ export function ForwardLaunchPanel({
                   onChange={(e) => setAgentSpenderInput(e.target.value)}
                   placeholder="Standard 32-byte Solana Pubkey"
                 />
+                <small className="ux-help">Required wallet address that can spend up to {epochCapInput} tokens per day after the lock ends.</small>
               </label>
             </div>
             <div className="row wrap gap">
-              <span className="muted small">Hard cliff presets:</span>
+              <span className="muted small">Team lock presets:</span>
               <button type="button" className="preset-chip" onClick={() => setCliffDaysPreset("365")}>
                 1-Year Hard Cliff (365d)
               </button>
@@ -1744,11 +1797,11 @@ export function ForwardLaunchPanel({
             </div>
             {createAllocationPreview.ok ? (
               <div className="notice ok small">
-                <strong>Pre-Auction Fair-Launch Split:</strong>{" "}
-                Auction <strong>{(Number(createAllocationPreview.alloc.auctionBps) / 100).toFixed(1)}%</strong> (min {Number(FAIR_LAUNCH_MIN_AUCTION_BPS) / 100}% Day-1) ·{" "}
-                Unescrowed (Creator / Liquidity) <strong>{(Number(createAllocationPreview.alloc.liquidityBps) / 100).toFixed(1)}%</strong> ·{" "}
-                Locked Treasury <strong>{(Number(createAllocationPreview.alloc.lockedTreasuryBps) / 100).toFixed(1)}%</strong> ({createAllocationPreview.cliffDays.toString()}d hard cliff, {ONE_YEAR_CLIFF_SECS === createAllocationPreview.cliffDays * 86_400n ? "1-year preset" : "custom cliff"}) ·{" "}
-                Team TGE Unlock: <strong>0%</strong>
+                <strong>Your Token Split:</strong>{" "}
+                Public Auction <strong>{(Number(createAllocationPreview.alloc.auctionBps) / 100).toFixed(1)}%</strong> (min {Number(FAIR_LAUNCH_MIN_AUCTION_BPS) / 100}% Day-1) ·{" "}
+                Auto-Liquidity Reserve <strong>{(Number(createAllocationPreview.alloc.liquidityBps) / 100).toFixed(1)}%</strong> ·{" "}
+                Team 1-Year Lock <strong>{(Number(createAllocationPreview.alloc.lockedTreasuryBps) / 100).toFixed(1)}%</strong> ({createAllocationPreview.cliffDays.toString()}d hard cliff, {ONE_YEAR_CLIFF_SECS === createAllocationPreview.cliffDays * 86_400n ? "1-year preset" : "custom cliff"}) ·{" "}
+                Creator unlock at launch: <strong>0%</strong>
               </div>
             ) : (
               <div className="notice danger small" role="alert">
@@ -1769,9 +1822,10 @@ export function ForwardLaunchPanel({
             onPick={setMaxBidUsdcInput}
           />
 
+          <div className="ux-form-step"><span>3</span><div><h3>Step 3: Set the schedule and review</h3><p>Give buyers time to bid and reveal, then review everything before signing.</p></div></div>
           <div className="grid-2">
             <label className="field">
-              <span>Commit Phase Deadline</span>
+              <span>Bidding Closes</span>
               <input
                 type="datetime-local"
                 value={commitInput}
@@ -1782,9 +1836,10 @@ export function ForwardLaunchPanel({
                   {formatDualTime(parseDatetimeLocalSec(commitInput)!)}
                 </span>
               )}
+              <small className="ux-help">Buyers can submit hidden bids until this time, shown in your local time zone.</small>
             </label>
             <label className="field">
-              <span>Reveal Phase Deadline</span>
+              <span>Reveal Closes</span>
               <input
                 type="datetime-local"
                 value={revealInput}
@@ -1795,6 +1850,7 @@ export function ForwardLaunchPanel({
                   {formatDualTime(parseDatetimeLocalSec(revealInput)!)}
                 </span>
               )}
+              <small className="ux-help">Buyers must reveal their bids before this time; the auction can then settle.</small>
             </label>
           </div>
 
@@ -1823,7 +1879,12 @@ export function ForwardLaunchPanel({
       )}
 
       {mode === "launches" && (
-        <div style={{ display: "grid", gap: 12 }}>
+        <div className="ux-form">
+          <ol className="ux-bid-steps" aria-label="How to bid">
+            <li><strong>Step 1: Commit</strong><span>Choose an auction, place a hidden bid, and save your receipt.</span></li>
+            <li><strong>Step 2: Reveal</strong><span>Return after bidding closes to reveal your bid.</span></li>
+            <li><strong>Step 3: Claim</strong><span>Collect your tokens and any USDC refund after settlement.</span></li>
+          </ol>
           {state.auctions.length === 0 ? (
             <div className="quote-box" style={{ display: "grid", gap: 10 }}>
               <strong>No Solana Devnet launches on-chain yet.</strong>
@@ -1948,13 +2009,13 @@ export function ForwardLaunchPanel({
                     </div>
                     <div className="mono">
                       LpReserve PDA:{" "}
-                      <a href={devnetAddressExplorerUrl(lp.address)} target="_blank" rel="noreferrer">
+                      <a href={devnetAddressExplorerUrl(lp.address)} target="_blank" rel="noopener noreferrer">
                         {shortAddr(lp.address)}
                       </a>
                       {lp.seeded && lp.poolState !== ZERO_PUBKEY_BASE58 ? (
                         <>
                           {" "}· Raydium Pool:{" "}
-                          <a href={devnetAddressExplorerUrl(lp.poolState)} target="_blank" rel="noreferrer">
+                          <a href={devnetAddressExplorerUrl(lp.poolState)} target="_blank" rel="noopener noreferrer">
                             {shortAddr(lp.poolState)}
                           </a>
                         </>
@@ -1971,7 +2032,7 @@ export function ForwardLaunchPanel({
                   <a
                     href={devnetAddressExplorerUrl(selectedAuction.address)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="mono"
                   >
                     {shortAddr(selectedAuction.address)}
@@ -1980,7 +2041,7 @@ export function ForwardLaunchPanel({
                   <a
                     href={devnetAddressExplorerUrl(selectedAuction.launchMint)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="mono"
                   >
                     {shortAddr(selectedAuction.launchMint)}
@@ -1991,7 +2052,7 @@ export function ForwardLaunchPanel({
                   <a
                     href={devnetAddressExplorerUrl(selectedAuction.creator)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="mono"
                   >
                     {shortAddr(selectedAuction.creator)}
@@ -2039,13 +2100,13 @@ export function ForwardLaunchPanel({
                         </div>
                         <div className="muted">
                           Creator:{" "}
-                          <a href={devnetAddressExplorerUrl(selectedAuction.creator)} target="_blank" rel="noreferrer" className="mono">
+                          <a href={devnetAddressExplorerUrl(selectedAuction.creator)} target="_blank" rel="noopener noreferrer" className="mono">
                             {shortAddr(selectedAuction.creator)}
                           </a>
                           {derivedTreasuryPda && (
                             <>
                               {" "}· Locked Treasury PDA:{" "}
-                              <a href={devnetAddressExplorerUrl(derivedTreasuryPda)} target="_blank" rel="noreferrer" className="mono">
+                              <a href={devnetAddressExplorerUrl(derivedTreasuryPda)} target="_blank" rel="noopener noreferrer" className="mono">
                                 {shortAddr(derivedTreasuryPda)}
                               </a>
                             </>
@@ -2053,7 +2114,7 @@ export function ForwardLaunchPanel({
                           {selectedTreasury ? (
                             <>
                               {" "}· AI-Agent Spender:{" "}
-                              <a href={devnetAddressExplorerUrl(selectedTreasury.agentSpender)} target="_blank" rel="noreferrer" className="mono">
+                              <a href={devnetAddressExplorerUrl(selectedTreasury.agentSpender)} target="_blank" rel="noopener noreferrer" className="mono">
                                 {shortAddr(selectedTreasury.agentSpender)}
                               </a>{" "}
                               (Cliff: {formatDualTime(selectedTreasury.cliffTs)} · Fixed-epoch cap:{" "}
@@ -2102,7 +2163,7 @@ export function ForwardLaunchPanel({
                     <>
                       <label className="field">
                         <span>
-                          Sealed Bid Price (USDC per base token unit · max {"$" + formatBaseUnits(selectedAuction.maxBudget, SOLANA_DEVNET_USDC_DECIMALS)} USDC)
+                          Your Sealed Bid (USDC · max {"$" + formatBaseUnits(selectedAuction.maxBudget, SOLANA_DEVNET_USDC_DECIMALS)} USDC)
                         </span>
                         <input
                           type="text"
@@ -2110,6 +2171,7 @@ export function ForwardLaunchPanel({
                           value={bidPriceUsdc}
                           onChange={(e) => setBidPriceUsdc(e.target.value)}
                         />
+                        <small className="ux-help">Enter the total USDC you want to spend; everyone pays the same final price per token.</small>
                       </label>
                       {bidPreview && (
                         <div className="muted small">
@@ -2361,7 +2423,7 @@ export function ForwardLaunchPanel({
                 {reviewSummary.mintDecimals})
               </div>
               <div>
-                <strong>Escrow Deposit:</strong> {reviewSummary.saleSupplyFormatted} tokens (
+                <strong>Public Auction Share:</strong> {reviewSummary.saleSupplyFormatted} tokens (
                 <span className="mono">{reviewSummary.saleSupplyBase.toString()}</span> base units)
               </div>
               <div>
@@ -2369,17 +2431,26 @@ export function ForwardLaunchPanel({
                 USDC (<span className="mono">{reviewSummary.maxBudgetBase.toString()}</span> micro-USDC)
               </div>
               <div>
-                <strong>Minimum USDC Raise Floor:</strong>{" "}
+                <strong>Minimum Raise Goal (USDC):</strong>{" "}
                 {reviewSummary.minRaiseQuoteAmountBase > 0n
                   ? "$" + reviewSummary.minRaiseQuoteAmountFormatted + " Devnet USDC (below floor => 100% permissionless bidder refunds, 0 creator USDC)"
                   : "None ($0 — always clears)"}
               </div>
               <div>
-                <strong>Commit Deadline:</strong> {formatDualTime(reviewSummary.commitDeadline)}
+                <strong>Bidding Closes:</strong> {formatDualTime(reviewSummary.commitDeadline)}
               </div>
               <div>
-                <strong>Reveal Deadline:</strong> {formatDualTime(reviewSummary.revealDeadline)}
+                <strong>Reveal Closes:</strong> {formatDualTime(reviewSummary.revealDeadline)}
               </div>
+              {reviewSummary.autoLp && (
+                <>
+                  <div><strong>Auto-Liquidity Reserve:</strong> {reviewSummary.autoLp.lpReserveAmountFormatted} tokens</div>
+                  <div><strong>Liquidity USDC Share (%):</strong> {reviewSummary.autoLp.lpQuoteBps / 100}%</div>
+                </>
+              )}
+              {reviewSummary.treasuryLock && (
+                <div><strong>Team 1-Year Lock:</strong> {reviewSummary.treasuryLock.lockedAmountFormatted} tokens for {reviewSummary.treasuryLock.cliffDays.toString()} days</div>
+              )}
               {reviewSummary.needsInitialize && (
                 <p className="notice warn small">
                   The Devnet program Config PDA is not initialized yet. This transaction will

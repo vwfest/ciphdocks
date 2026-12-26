@@ -13,20 +13,13 @@ export default defineConfig(({ mode }) => {
       {
         name: "ciphdocks-network-metadata",
         transformIndexHtml(html: string) {
-          if (mainnetSwapEnabled) return html;
-          return html
-            .replace(
-              "CiphDocks is a non-custodial multi-chain sealed-bid launchpad, AI agent marketplace, and verified DEX swap workspace across Base, Stellar, and Solana.",
-              "CiphDocks is an experimental, unaudited non-custodial sealed-bid launchpad and AI agent marketplace on Devnet and Testnet.",
-            )
-            .replace(
-              "Browser-computed zero-knowledge sealed-bid auctions, wallet-authenticated AI agent budgets, and client-verified multi-chain swaps.",
-              "Browser-computed zero-knowledge sealed-bid auctions and wallet-authenticated AI agent budgets on Devnet and Testnet.",
-            )
-            .replace(
-              "Non-custodial sealed-bid launches, AI agent reverse auctions, and client-verified swaps on Base, Stellar, and Solana.",
-              "Non-custodial sealed-bid launches and AI agent reverse auctions on Base Sepolia, Stellar Testnet, and Solana Devnet.",
+          if (mainnetSwapEnabled) {
+            return html.replace(
+              '<meta name="description" content="CiphDocks is an experimental Solana Devnet launchpad for sealed-bid USDC auctions, automatic locked Raydium liquidity, and one-year on-chain team locks." />',
+              '<meta name="description" content="CiphDocks is an experimental Solana Devnet launchpad for sealed-bid USDC auctions, automatic locked Raydium liquidity, and one-year on-chain team locks. Includes a verified DEX swap workspace." />',
             );
+          }
+          return html;
         },
       },
     ],

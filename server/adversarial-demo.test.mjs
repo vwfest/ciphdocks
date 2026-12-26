@@ -156,7 +156,9 @@ test("live adversarial verification fails closed on changed accounts and RPC err
 
 test("adversarial demo is wired into the app and reclaims both temporary wallets", () => {
   const app = fs.readFileSync(new URL("../packages/web/src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /<AdversarialAgentProofPanel/);
+  const security = fs.readFileSync(new URL("../packages/web/src/components/SecurityPage.tsx", import.meta.url), "utf8");
+  assert.match(app, /<SecurityPage/);
+  assert.match(security, /<AdversarialAgentProofPanel/);
   assert.ok(fs.existsSync(new URL("../scripts/demo-adversarial-agent-devnet.mjs", import.meta.url)));
   assert.equal(DEMO_COMMAND, "node --experimental-strip-types scripts/demo-adversarial-agent-devnet.mjs");
   assert.equal(receipt.cleanup.length, 2);

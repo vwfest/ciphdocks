@@ -11,7 +11,6 @@ import {
   type DemoReceipt,
   type LiveDemoResult,
 } from "../solana/adversarial-demo.ts";
-import { TreasuryCliffBadge } from "./TreasuryCliffBadge.tsx";
 import "./adversarial-agent-proof.css";
 
 const receipt = receiptJson as unknown as DemoReceipt;
@@ -34,7 +33,7 @@ function date(value: string): string {
 
 function AddressLink({ address }: { address: string }) {
   return (
-    <a className="lp-mono aap-link" href={solscanAccount(address)} target="_blank" rel="noreferrer" title={address}>
+    <a className="lp-mono aap-link" href={solscanAccount(address)} target="_blank" rel="noopener noreferrer" title={address}>
       {short(address)} <span aria-hidden="true">↗</span>
     </a>
   );
@@ -109,17 +108,6 @@ export function AdversarialAgentProofPanel() {
           32-byte Solana public keys and zero custom post-quantum cryptography. The Devnet program remains upgradeable
           during hackathon development.
         </p>
-        <div style={{ margin: "12px 0" }}>
-          <TreasuryCliffBadge
-            treasuryPda={a.treasury}
-            cliffTs={BigInt(shown.treasury.cliffTs)}
-            lockedAmount={BigInt(shown.treasury.lockedAmount)}
-            totalSpent={BigInt(shown.treasury.totalSpent)}
-            liveVaultBalance={BigInt(shown.tokenBalance)}
-            decimals={6}
-            symbol="tokens"
-          />
-        </div>
         <dl className="aap-addresses">
           {addresses.map(([label, address]) => (
             <div key={label}><dt>{label}</dt><dd><AddressLink address={address} /></dd></div>
@@ -147,7 +135,7 @@ export function AdversarialAgentProofPanel() {
                 <div><dt>Program error</dt><dd className="lp-mono aap-error">{formatDemoError(attack.errorCode)}</dd></div>
                 <div><dt>Finalized slot</dt><dd className="lp-mono">{attack.slot.toLocaleString("en-US")}</dd></div>
               </dl>
-              <a className="aap-link" href={solscanDevnetTx(attack.signature)} target="_blank" rel="noreferrer"
+              <a className="aap-link" href={solscanDevnetTx(attack.signature)} target="_blank" rel="noopener noreferrer"
                 aria-label={"View " + attack.name + " transaction on Solscan Devnet"}>
                 View rejected transaction on Solscan <span aria-hidden="true">↗</span>
               </a>
@@ -204,7 +192,7 @@ export function AdversarialAgentProofPanel() {
           <ul>
             {[...receipt.setup, ...receipt.cleanup].map((tx) => (
               <li key={tx.signature}>
-                <a className="aap-link" href={solscanDevnetTx(tx.signature)} target="_blank" rel="noreferrer">{tx.label} ↗</a>
+                <a className="aap-link" href={solscanDevnetTx(tx.signature)} target="_blank" rel="noopener noreferrer">{tx.label} ↗</a>
                 <span className="lp-mono lp-muted">slot {tx.slot.toLocaleString("en-US")}</span>
               </li>
             ))}

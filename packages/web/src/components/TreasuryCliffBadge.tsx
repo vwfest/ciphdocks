@@ -109,7 +109,7 @@ export function TreasuryCliffBadge({
           <a
             href={devnetExplorerAccountUrl(treasuryPda)}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="mono"
           >
             Solana Explorer ↗
@@ -117,7 +117,7 @@ export function TreasuryCliffBadge({
           <a
             href={solscanDevnetAccountUrl(treasuryPda)}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="mono"
           >
             Solscan ↗

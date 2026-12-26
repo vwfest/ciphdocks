@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { NETWORKS, X402Facilitator, BoundedTtlNonceStore, decodePaymentHeader } from "../packages/x402-facilitator/src/index.ts";
 import { COMMIT_MAX_BODY_BYTES, CommitError, buildCommitResponse } from "./commit.mjs";
 import { createPhase2, Phase2Error } from "./phase2.mjs";
+import { openPhase2Store, PersistentNonceStore } from "./db.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -53,8 +54,10 @@ class BoundedNonceStore {
 }
 
 // Bounded capacity + TTL eviction of expired nonces; live nonces are never evicted (fail closed).
-const facilitator = new X402Facilitator(new BoundedTtlNonceStore(MAX_NONCES));
-const phase2 = createPhase2({ facilitator });
+const phase2Store = openPhase2Store();
+const facilitator = new X402Facilitator(new PersistentNonceStore(phase2Store, MAX_NONCES));
+const phase2 = createPhase2({ facilitator, store: phase2Store });
+void BoundedTtlNonceStore;
 
 function securityHeaders(extra = {}) {
   return {
@@ -281,6 +284,21 @@ async function handleX402Post(req, res, kind) {
     body = JSON.parse(raw.toString("utf8") || "null");
   } catch {
     sendJson(res, 400, { error: "invalid_json" });
+    return;
+  }
+  const wantsOnchain = isPlainObject(body) && (body.mode === "onchain" ||
+    ((body.txHash !== undefined || body.txSignature !== undefined) && body.payment === undefined && body.paymentPayload === undefined));
+  if (wantsOnchain && body.requirements === undefined && body.paymentRequirements === undefined) {
+    try {
+      const out = await phase2.settleOnchain(body, kind === "settle");
+      sendJson(res, 200, out);
+    } catch (err) {
+      if (err instanceof Phase2Error) {
+        sendJson(res, err.status, { error: err.code });
+        return;
+      }
+      sendJson(res, 400, { error: "invalid_settlement_request" });
+    }
     return;
   }
   if (isPlainObject(body) && (body.challenge !== undefined || body.challengeId !== undefined) &&

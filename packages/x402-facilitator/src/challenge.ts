@@ -76,8 +76,8 @@ function safeEqualHex(a: string, b: string): boolean {
  * single-use: settlement consumes them. Storage is bounded by TTL and capacity.
  */
 export class ChallengeRegistry {
-  private readonly key: Buffer;
-  private readonly challenges = new Map<string, { challenge: X402Challenge; state: "open" | "settled" }>();
+  private key: Buffer;
+  private readonly challenges = new Map<string, { challenge: X402Challenge; state: "open" | "pending" | "settled"; pendingUntil?: number }>();
   readonly capacity: number;
 
   constructor(options?: { hmacKey?: Buffer; capacity?: number }) {
@@ -160,6 +160,9 @@ export class ChallengeRegistry {
     if (stored.issuedAt > now + 30) return { ok: false, reason: "future_skew" };
     if (now >= stored.expiresAt) return { ok: false, reason: "challenge_expired" };
     if (entry.state === "settled") return { ok: false, reason: "challenge_replayed" };
+    if (entry.state === "pending" && (entry.pendingUntil ?? 0) > now) {
+      return { ok: false, reason: "settlement_in_progress" };
+    }
     return { ok: true, challenge: stored };
   }
 
@@ -173,5 +176,51 @@ export class ChallengeRegistry {
 
   lookup(challengeId: string): X402Challenge | undefined {
     return this.challenges.get(challengeId)?.challenge;
+  }
+
+  // ------------------------------------------------------------ persistence hooks
+  /** Replace the HMAC key (restored from persistent storage so MACs survive restarts). */
+  setHmacKey(key: Buffer): void {
+    if (!Buffer.isBuffer(key) || key.length < 32) throw new ChallengeError("invalid_hmac_key", 500);
+    this.key = Buffer.from(key);
+  }
+
+  hmacKey(): Buffer {
+    return Buffer.from(this.key);
+  }
+
+  /** Insert or replace a stored challenge record (used when loading from persistent storage). */
+  putRecord(challenge: X402Challenge, state: "open" | "pending" | "settled", pendingUntil?: number): void {
+    this.challenges.set(challenge.challengeId, { challenge: { ...challenge }, state, pendingUntil });
+  }
+
+  getRecord(challengeId: string): { challenge: X402Challenge; state: "open" | "pending" | "settled"; pendingUntil?: number } | undefined {
+    const e = this.challenges.get(challengeId);
+    return e ? { challenge: { ...e.challenge }, state: e.state, pendingUntil: e.pendingUntil } : undefined;
+  }
+
+  dropRecord(challengeId: string): void {
+    this.challenges.delete(challengeId);
+  }
+
+  clearRecords(): void {
+    this.challenges.clear();
+  }
+
+  /** Reserve a challenge for an in-flight on-chain verification. */
+  markPending(challengeId: string, pendingUntil: number): boolean {
+    const entry = this.challenges.get(challengeId);
+    if (!entry || entry.state === "settled") return false;
+    entry.state = "pending";
+    entry.pendingUntil = pendingUntil;
+    return true;
+  }
+
+  releasePending(challengeId: string): void {
+    const entry = this.challenges.get(challengeId);
+    if (entry && entry.state === "pending") {
+      entry.state = "open";
+      entry.pendingUntil = undefined;
+    }
   }
 }

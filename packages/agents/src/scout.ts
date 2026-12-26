@@ -247,4 +247,23 @@ export class PersonalScoutAgent {
       response,
     };
   }
+
+  // ------------------------------------------------------------ persistence hooks
+  exportSpendState(): { totalSpent: string; hourBuckets: { slot: number; hourId: number; amount: string }[] } {
+    return {
+      totalSpent: this.totalSpent.toString(),
+      hourBuckets: [...this.hourBuckets.entries()].map(([slot, b]) => ({ slot, hourId: b.hourId, amount: b.amount.toString() })),
+    };
+  }
+
+  importSpendState(st: { totalSpent: string; hourBuckets?: { slot: number; hourId: number; amount: string }[] }): void {
+    const total = BigInt(st.totalSpent ?? "0");
+    if (total < 0n || total > this.config.totalBudgetUsdc) throw new Error("Corrupt scout spend state");
+    this.totalSpent = total;
+    this.hourBuckets.clear();
+    for (const b of st.hourBuckets ?? []) {
+      if (!Number.isSafeInteger(b.slot) || b.slot < 0 || b.slot >= 25) continue;
+      this.hourBuckets.set(b.slot, { hourId: b.hourId, amount: BigInt(b.amount) });
+    }
+  }
 }

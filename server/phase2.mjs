@@ -1,6 +1,7 @@
 // CiphDocks Phase 2 HTTP handlers: x402 challenges, Launch Pack reverse auctions,
-// and spend-capped Personal Scout agents. All state is in-memory and bounded.
+// and spend-capped Personal Scout agents. Phase 2 state is persisted in the file-wal store (server/db.mjs).
 import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { PersistentNonceStore } from "./db.mjs";
 import { ethers } from "ethers";
 import {
   NETWORKS,
@@ -10,6 +11,14 @@ import {
   signStellarPayment,
   signSolanaPayment,
   parseMicroUsdc,
+  verifySolanaDevnetUsdcPayment,
+  verifyStellarTestnetUsdcPayment,
+  explorerUrl,
+  SOLANA_DEVNET_USDC_MINT,
+  STELLAR_TESTNET_USDC_CODE,
+  STELLAR_TESTNET_USDC_ISSUER,
+  DEFAULT_SOLANA_DEVNET_RPC_URL,
+  DEFAULT_STELLAR_HORIZON_URL,
 } from "../packages/x402-facilitator/src/index.ts";
 import {
   LaunchPackRegistry,
@@ -86,14 +95,161 @@ async function signDemoPayment(signers, network, auth) {
 
 const MAX_SCOUTS = 500;
 
-export function createPhase2({ facilitator }) {
+export function createPhase2({ facilitator, store = null, env = process.env, fetchImpl = undefined }) {
   const challenges = new ChallengeRegistry();
   const launchPacks = new LaunchPackRegistry();
   const scouts = new Map();
   const demoSigners = makeDemoSigners();
   const scoutSigners = new Map();
 
+  // ------------------------------------------------------------ persistence
+  const SETTLED_RETENTION_SECONDS = 7 * 24 * 3600;
+  const PENDING_TTL_SECONDS = 45;
+  const MAX_STORED_CHALLENGES = 20_000;
+  const MAX_STORED_TX_HASHES = 50_000;
+
+  /** Load challenges (and the persisted HMAC key) from the store into the registry. */
+  function loadChallenges(tx) {
+    if (!store) return;
+    const k = tx.get("meta", "challenge_hmac_key");
+    if (k && typeof k.v === "string" && /^[0-9a-f]{64,}$/.test(k.v)) challenges.setHmacKey(Buffer.from(k.v, "hex"));
+    challenges.clearRecords();
+    for (const [id, row] of tx.entries("x402_challenges")) {
+      const { state, pendingUntil, consumedAt, ...challenge } = row;
+      challenges.putRecord(challenge, state, pendingUntil ?? undefined);
+    }
+  }
+
+  function pruneChallenges(tx, now) {
+    for (const [id, row] of tx.entries("x402_challenges")) {
+      if (row.state === "settled") {
+        // Settled (replay-protected) records are kept well past expiry.
+        if (row.expiresAt + SETTLED_RETENTION_SECONDS <= now) tx.del("x402_challenges", id);
+      } else if (row.expiresAt + 60 <= now) {
+        // Expired and never settled: cannot be settled any more, safe to drop.
+        tx.del("x402_challenges", id);
+      }
+    }
+    for (const [k, row] of tx.entries("x402_tx_hashes")) {
+      if (row.status === "reserved") {
+        if ((row.reservedUntil ?? 0) <= now) tx.del("x402_tx_hashes", k);
+      } else if ((row.settledAt ?? 0) + SETTLED_RETENTION_SECONDS <= now) {
+        tx.del("x402_tx_hashes", k);
+      }
+    }
+  }
+
+  function writeLaunchPacks(tx) {
+    const st = launchPacks.exportState();
+    {
+      for (const t of ["launch_pack_auctions", "launch_pack_commits", "launch_pack_reveals", "launch_pack_settlements", "launch_pack_refunds"]) {
+        for (const [k] of tx.entries(t)) tx.del(t, k);
+      }
+      for (const a of st.auctions) tx.put("launch_pack_auctions", a.auctionId, a);
+      for (const b of st.bids) {
+        tx.put("launch_pack_commits", b.auctionId + ":" + b.agentId, b);
+        if (b.revealed) tx.put("launch_pack_reveals", b.auctionId + ":" + b.agentId, { auctionId: b.auctionId, agentId: b.agentId, bidMicroUsdc: b.bidMicroUsdc, commitment: b.commitment });
+      }
+      for (const x of st.settlements) tx.put("launch_pack_settlements", x.auctionId, x);
+      for (const c of st.credits) tx.put("launch_pack_refunds", c.key, c);
+      tx.put("meta", "launch_pack_seq", { v: st.seq });
+    }
+  }
+
+  function readLaunchPacks(tx) {
+      const auctions = tx.entries("launch_pack_auctions").map(([, a]) => a);
+      const bids = tx.entries("launch_pack_commits").map(([, b]) => b);
+      const settlements = tx.entries("launch_pack_settlements").map(([, x]) => x);
+      const credits = tx.entries("launch_pack_refunds").map(([, c]) => c);
+      const seq = tx.get("meta", "launch_pack_seq")?.v ?? 0;
+      launchPacks.importState({ seq, auctions, bids, settlements, credits });
+  }
+
+  function loadLaunchPacks() {
+    if (store) store.read((tx) => readLaunchPacks(tx));
+  }
+
+  /** Reload -> mutate -> persist inside one exclusive store transaction (cross-process safe). */
+  function lpAtomic(fn) {
+    if (!store) return fn();
+    return store.transaction((tx) => {
+      readLaunchPacks(tx);
+      const out = fn();
+      writeLaunchPacks(tx);
+      return out;
+    });
+  }
+
+  function persistScout(rec) {
+    if (!store) return;
+    const s = rec.agent;
+    store.transaction((tx) => {
+      tx.put("scouts", rec.id, {
+        scoutId: rec.id,
+        name: s.config.agentName,
+        network: s.config.network,
+        budgetMicroUsdc: s.config.totalBudgetUsdc.toString(),
+        perCallCapMicroUsdc: s.config.perCallCapUsdc.toString(),
+        dailyCapMicroUsdc: s.config.dailyCapUsdc.toString(),
+        createdAt: rec.createdAt,
+        spend: s.exportSpendState(),
+      });
+      for (const [k] of tx.entries("scout_runs")) if (k.startsWith(rec.id + ":")) tx.del("scout_runs", k);
+      rec.runs.forEach((r, i) => tx.put("scout_runs", rec.id + ":" + String(i).padStart(8, "0"), { scoutId: rec.id, index: i, ...r }));
+    });
+  }
+
+  function loadScouts() {
+    if (!store) return;
+    const rows = store.read((tx) => ({
+      scouts: tx.entries("scouts").map(([, r]) => r),
+      runs: tx.entries("scout_runs").map(([, r]) => r),
+    }));
+    rows.scouts.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+    for (const row of rows.scouts) {
+      try {
+        const signers = makeDemoSigners();
+        const agent = new PersonalScoutAgent({
+          agentName: row.name,
+          network: row.network,
+          totalBudgetUsdc: BigInt(row.budgetMicroUsdc),
+          perCallCapUsdc: BigInt(row.perCallCapMicroUsdc),
+          dailyCapUsdc: BigInt(row.dailyCapMicroUsdc),
+          evmWallet: signers.evm,
+          stellarSigner: { account: "GCIPHDOCKSDEMOSCOUTSTELLAR", privateKey: signers.stellar.privateKey, publicKeyDerHex: signers.stellar.der },
+          solanaSigner: { account: "CiphDocksDemoScoutSo1ana", privateKey: signers.solana.privateKey, publicKeyDerHex: signers.solana.der },
+        });
+        agent.importSpendState(row.spend ?? { totalSpent: "0" });
+        const runs = rows.runs.filter((r) => r.scoutId === row.scoutId).sort((a, b) => a.index - b.index)
+          .map((r) => ({ tool: r.tool, paid: r.paid, txRef: r.txRef }));
+        scouts.set(row.scoutId, { id: row.scoutId, agent, runs, createdAt: row.createdAt ?? 0 });
+      } catch {
+        // Skip corrupt rows rather than refusing to boot.
+      }
+    }
+  }
+
+  function deleteScoutRows(id) {
+    if (!store) return;
+    store.transaction((tx) => {
+      tx.del("scouts", id);
+      for (const [k] of tx.entries("scout_runs")) if (k.startsWith(id + ":")) tx.del("scout_runs", k);
+    });
+  }
+
+  if (store) {
+    store.transaction((tx) => {
+      if (!tx.get("meta", "challenge_hmac_key")) {
+        tx.put("meta", "challenge_hmac_key", { v: challenges.hmacKey().toString("hex") });
+      }
+      loadChallenges(tx);
+    });
+    loadLaunchPacks();
+    loadScouts();
+  }
+
   function x402Health() {
+    if (store) store.read((tx) => loadChallenges(tx));
     return {
       ok: true,
       service: "ciphdocks-x402-facilitator",
@@ -101,7 +257,7 @@ export function createPhase2({ facilitator }) {
       selfHostable: true,
       x402Version: 2,
       scheme: "exact",
-      settlement: "local-verification",
+      settlement: "local-verification (simulated preview) + on-chain testnet USDC verification",
       custody: "none",
       adminWithdrawal: false,
       binding: "sha256-domain-separated + hmac-sha256",
@@ -118,6 +274,28 @@ export function createPhase2({ facilitator }) {
         };
       }),
       openChallenges: challenges.size(),
+      storage: store ? store.describe() : { engine: "memory", path: null, persistentAcrossRestarts: false, note: "No persistent store configured." },
+      onchainVerifiers: {
+        "solana:devnet": {
+          enabled: true,
+          chainId: 900,
+          usdcMint: SOLANA_DEVNET_USDC_MINT,
+          rpcUrl: env.SOLANA_DEVNET_RPC_URL || DEFAULT_SOLANA_DEVNET_RPC_URL,
+          commitment: "confirmed",
+          rule: "successful tx, blockTime >= issuedAt - 60s, net Circle Devnet USDC credit to recipient owner >= required amount",
+          explorer: "https://explorer.solana.com/tx/{signature}?cluster=devnet",
+        },
+        "stellar:testnet": {
+          enabled: true,
+          chainId: 2001,
+          usdcAsset: STELLAR_TESTNET_USDC_CODE + ":" + STELLAR_TESTNET_USDC_ISSUER,
+          usdcIssuer: STELLAR_TESTNET_USDC_ISSUER,
+          horizonUrl: env.STELLAR_HORIZON_URL || DEFAULT_STELLAR_HORIZON_URL,
+          rule: "successful tx, created_at >= issuedAt - 60s, exact Circle Testnet USDC payment to recipient (7-decimal stroops converted exactly)",
+          explorer: "https://stellar.expert/explorer/testnet/tx/{hash}",
+        },
+      },
+      txHashReplayProtection: "each on-chain tx hash can settle at most one challenge (persisted)",
     };
   }
 
@@ -129,14 +307,25 @@ export function createPhase2({ facilitator }) {
     if (!PHASE2_NETWORKS.includes(network)) throw new Phase2Error("unsupported_network");
     const recipient = body.recipient ?? DEMO_RECIPIENTS[network];
     const amount = body.maxAmountMicroUsdc ?? "100000";
+    const req = {
+      network,
+      recipient,
+      maxAmountMicroUsdc: amount,
+      resource: body.resource,
+      ttlSeconds: body.ttlSeconds,
+    };
     try {
-      return challenges.issue({
-        network,
-        recipient,
-        maxAmountMicroUsdc: amount,
-        resource: body.resource,
-        ttlSeconds: body.ttlSeconds,
-      }, nowSec());
+      if (!store) return challenges.issue(req, nowSec());
+      return store.transaction((tx) => {
+        const now = nowSec();
+        pruneChallenges(tx, now);
+        loadChallenges(tx);
+        if (tx.count("x402_challenges") >= MAX_STORED_CHALLENGES) throw new ChallengeError("challenge_capacity_exceeded", 503);
+        const ch = challenges.issue(req, now);
+        const rec = challenges.getRecord(ch.challengeId);
+        tx.put("x402_challenges", ch.challengeId, { ...rec.challenge, state: "open", pendingUntil: null, consumedAt: null });
+        return ch;
+      });
     } catch (e) {
       if (e instanceof ChallengeError) throw new Phase2Error(e.code, e.status);
       throw e;
@@ -168,6 +357,27 @@ export function createPhase2({ facilitator }) {
 
   /** Verify or settle a payment against a server-issued challenge. */
   function challengeVerifyOrSettle(body, settle) {
+    if (store) store.read((tx) => loadChallenges(tx));
+    const out = challengeVerifyOrSettleInner(body, settle);
+    if (settle && out && out.ok && store && out.challengeId) {
+      store.transaction((tx) => {
+        const row = tx.get("x402_challenges", out.challengeId);
+        if (row && row.state !== "settled") {
+          tx.put("x402_challenges", out.challengeId, { ...row, state: "settled", pendingUntil: null, consumedAt: nowSec() });
+        }
+        const nk = "challenge:" + out.challengeId;
+        if (!tx.get("x402_nonces", nk)) {
+          tx.put("x402_nonces", nk, { nonceKey: nk, expiresAt: (row?.expiresAt ?? nowSec()) + SETTLED_RETENTION_SECONDS, txHash: out.txRef ?? null, settledAt: nowSec() });
+        }
+      });
+    }
+    if (settle && out && typeof out === "object") {
+      return { ...out, settlementMode: out.ok ? "simulated_preview" : "rejected", onchain: false };
+    }
+    return out;
+  }
+
+  function challengeVerifyOrSettleInner(body, settle) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
     rejectUnknownKeys(body, ["challenge", "challengeId", "payment", "paymentPayload"]);
     let payment = body.payment ?? body.paymentPayload;
@@ -225,6 +435,8 @@ export function createPhase2({ facilitator }) {
       payment: { network: payment.network, asset: payment.asset, challengeId: payment.challengeId, payer: payment.payload.authorization.from },
       verify: verified,
       settle: settled,
+      settlementMode: "simulated_preview",
+      note: "Preview only: the demo signs with an ephemeral test key and verifies locally. No USDC moves on-chain.",
       replayRejected: { rejected: !replay.ok, reason: replay.reason },
       tamperedChallengeRejected: { rejected: !tamperCheck.ok, reason: tamperCheck.reason },
     };
@@ -241,6 +453,7 @@ export function createPhase2({ facilitator }) {
   }
 
   function launchPackList() {
+    loadLaunchPacks();
     return {
       phase: 2,
       engine: "sealed-bid reverse auction (lowest valid revealed bid wins)",
@@ -261,27 +474,33 @@ export function createPhase2({ facilitator }) {
   function launchPackCreate(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
     rejectUnknownKeys(body, ["chainId", "kind", "brief", "founder", "maxBudgetMicroUsdc", "commitWindowSeconds", "revealWindowSeconds"]);
-    const a = lpWrap(() => launchPacks.create(body, nowSec()));
-    return lpWrap(() => launchPacks.view(a));
+    return lpAtomic(() => {
+      const a = lpWrap(() => launchPacks.create(body, nowSec()));
+      return lpWrap(() => launchPacks.view(a));
+    });
   }
 
   function launchPackCommit(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
     rejectUnknownKeys(body, ["chainId", "auctionId", "agentId", "commitment"]);
-    return lpWrap(() => launchPacks.commit(body, nowSec()));
+    return lpAtomic(() => lpWrap(() => launchPacks.commit(body, nowSec())));
   }
 
   function launchPackReveal(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
     rejectUnknownKeys(body, ["chainId", "auctionId", "agentId", "bidMicroUsdc", "salt"]);
-    const r = lpWrap(() => launchPacks.reveal(body, nowSec()));
-    return { ...r, bidMicroUsdc: r.bidMicroUsdc.toString() };
+    return lpAtomic(() => {
+      const r = lpWrap(() => launchPacks.reveal(body, nowSec()));
+      return { ...r, bidMicroUsdc: r.bidMicroUsdc.toString() };
+    });
   }
 
   function launchPackSettle(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
-    const s = lpWrap(() => launchPacks.settle(body, nowSec()));
-    return serializeSettlement(s);
+    return lpAtomic(() => {
+      const s = lpWrap(() => launchPacks.settle(body, nowSec()));
+      return serializeSettlement(s);
+    });
   }
 
   function serializeSettlement(s) {
@@ -423,6 +642,7 @@ export function createPhase2({ facilitator }) {
       const oldest = scouts.keys().next().value;
       scouts.delete(oldest);
       scoutSigners.delete(oldest);
+      deleteScoutRows(oldest);
     }
     const signers = makeDemoSigners();
     let agent;
@@ -441,8 +661,12 @@ export function createPhase2({ facilitator }) {
       throw new Phase2Error("invalid_cap");
     }
     const id = "sc_" + randomBytes(8).toString("hex");
-    const rec = { id, agent, runs: [] };
+    const rec = { id, agent, runs: [], createdAt: Date.now() };
     scouts.set(id, rec);
+    if (scouts.size > MAX_SCOUTS) {
+      // unreachable guard
+    }
+    persistScout(rec);
     return scoutView(rec);
   }
 
@@ -485,6 +709,7 @@ export function createPhase2({ facilitator }) {
         result: receipt.response,
       };
       rec.runs.push({ tool, paid: receipt.paidUsdc.toString(), txRef: receipt.txRef });
+      persistScout(rec);
       return { ...out, scout: scoutView(rec) };
     } catch (e) {
       const msg = String(e && e.message || "");
@@ -498,10 +723,230 @@ export function createPhase2({ facilitator }) {
     }
   }
 
+
+  // ------------------------------------------------------------ on-chain settlement
+  const ONCHAIN_NETWORKS = {
+    "solana:devnet": 900,
+    "stellar:testnet": 2001,
+  };
+
+  function base58ByteLength(str) {
+    const A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let n = 0n;
+    for (const c of str) {
+      const i = A.indexOf(c);
+      if (i < 0) return -1;
+      n = n * 58n + BigInt(i);
+    }
+    let bytes = 0;
+    while (n > 0n) { bytes++; n >>= 8n; }
+    let lead = 0;
+    for (const c of str) { if (c === "1") lead++; else break; }
+    return bytes + lead;
+  }
+
+  function txKey(chainId, hash) {
+    return chainId + ":" + hash;
+  }
+
+  function releaseReservation(challengeId, key, token) {
+    if (!store) return;
+    store.transaction((tx) => {
+      const row = tx.get("x402_challenges", challengeId);
+      if (row && row.state === "pending" && row.pendingToken === token) {
+        tx.put("x402_challenges", challengeId, { ...row, state: "open", pendingUntil: null, pendingToken: null });
+      }
+      const t = tx.get("x402_tx_hashes", key);
+      if (t && t.status === "reserved" && t.token === token) tx.del("x402_tx_hashes", key);
+    });
+  }
+
+  /**
+   * Settle a challenge with a real on-chain testnet USDC transfer.
+   * body: { mode: "onchain", challengeId | challenge, txHash | txSignature }
+   */
+  async function settleOnchain(body, consume = true) {
+    if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
+    rejectUnknownKeys(body, ["mode", "challenge", "challengeId", "txHash", "txSignature", "network"]);
+    if (body.mode !== undefined && body.mode !== "onchain") return { ok: false, reason: "unsupported_settlement_mode", settlementMode: "rejected" };
+    const rawTx = body.txSignature ?? body.txHash;
+    if (rawTx === undefined || rawTx === null || rawTx === "") {
+      return { ok: false, reason: "missing_tx_hash", settlementMode: "rejected" };
+    }
+    if (typeof rawTx !== "string" || rawTx.length > 128) {
+      return { ok: false, reason: "invalid_tx_hash", settlementMode: "rejected" };
+    }
+    if (body.txSignature !== undefined && body.txHash !== undefined && body.txSignature !== body.txHash) {
+      return { ok: false, reason: "conflicting_tx_hash", settlementMode: "rejected" };
+    }
+
+    // ---- Phase A: validate challenge and atomically reserve challenge + tx hash.
+    const token = randomBytes(12).toString("hex");
+    const reserve = () => {
+      let presented = body.challenge;
+      if (presented === undefined && typeof body.challengeId === "string") {
+        presented = challenges.lookup(body.challengeId);
+        if (!presented) return { ok: false, reason: "unknown_challenge" };
+      }
+      if (presented === undefined) return { ok: false, reason: "missing_challenge" };
+      const now = nowSec();
+      // Expired pending reservations from crashed verifications are treated as open by check().
+      const rec = presented && typeof presented === "object" && typeof presented.challengeId === "string"
+        ? challenges.getRecord(presented.challengeId) : undefined;
+      if (rec && rec.state === "pending" && (rec.pendingUntil ?? 0) <= now) challenges.releasePending(presented.challengeId);
+      const chk = challenges.check(presented, now);
+      if (!chk.ok) return { ok: false, reason: chk.reason };
+      const ch = chk.challenge;
+      if (body.network !== undefined && body.network !== ch.network) return { ok: false, reason: "network_mismatch" };
+      if (!Object.prototype.hasOwnProperty.call(ONCHAIN_NETWORKS, ch.network)) {
+        return { ok: false, reason: "onchain_verification_unsupported_network" };
+      }
+      const hash = ch.chainId === 2001 ? rawTx.toLowerCase() : rawTx;
+      if (ch.chainId === 900 && (!/^[1-9A-HJ-NP-Za-km-z]{64,90}$/.test(hash) || base58ByteLength(hash) !== 64)) return { ok: false, reason: "invalid_tx_signature" };
+      if (ch.chainId === 2001 && !/^[0-9a-f]{64}$/.test(hash)) return { ok: false, reason: "invalid_tx_hash" };
+      const key = txKey(ch.chainId, hash);
+      if (store) {
+        const existing = store; // readability
+        void existing;
+      }
+      return { ok: true, ch, hash, key, now };
+    };
+
+    let reserved;
+    if (store) {
+      reserved = store.transaction((tx) => {
+        pruneChallenges(tx, nowSec());
+        loadChallenges(tx);
+        const r = reserve();
+        if (!r.ok) return r;
+        const prior = tx.get("x402_tx_hashes", r.key);
+        if (prior && (prior.status === "settled" || (prior.reservedUntil ?? 0) > r.now)) {
+          return { ok: false, reason: prior.status === "settled" ? "tx_hash_already_used" : "tx_hash_in_progress" };
+        }
+        if (tx.count("x402_tx_hashes") >= MAX_STORED_TX_HASHES) return { ok: false, reason: "tx_hash_capacity_exceeded" };
+        if (consume) {
+          const row = tx.get("x402_challenges", r.ch.challengeId);
+          if (!row) return { ok: false, reason: "unknown_challenge" };
+          if (row.state === "settled") return { ok: false, reason: "challenge_replayed" };
+          tx.put("x402_challenges", r.ch.challengeId, { ...row, state: "pending", pendingUntil: r.now + PENDING_TTL_SECONDS, pendingToken: token });
+          challenges.markPending(r.ch.challengeId, r.now + PENDING_TTL_SECONDS);
+        }
+        tx.put("x402_tx_hashes", r.key, {
+          chainId: r.ch.chainId,
+          txHash: r.hash,
+          challengeId: r.ch.challengeId,
+          amountMicroUsdc: null,
+          settledAt: null,
+          status: "reserved",
+          reservedUntil: r.now + PENDING_TTL_SECONDS,
+          token,
+        });
+        return r;
+      });
+    } else {
+      reserved = reserve();
+    }
+    if (!reserved.ok) return { ...reserved, settlementMode: "rejected" };
+    const { ch, hash, key } = reserved;
+
+    // ---- Phase B: verify against the chain (no locks held).
+    let verdict;
+    try {
+      const expected = {
+        recipient: ch.recipient,
+        requiredMicroUsdc: BigInt(ch.maxAmountMicroUsdc),
+        issuedAt: ch.issuedAt,
+      };
+      if (ch.chainId === 900) {
+        verdict = await verifySolanaDevnetUsdcPayment(hash, expected, { rpcUrl: env.SOLANA_DEVNET_RPC_URL, fetchImpl });
+      } else {
+        verdict = await verifyStellarTestnetUsdcPayment(hash, expected, { horizonUrl: env.STELLAR_HORIZON_URL, fetchImpl });
+      }
+    } catch {
+      verdict = { ok: false, reason: "rpc_unavailable" };
+    }
+
+    if (!verdict.ok) {
+      if (store) releaseReservation(ch.challengeId, key, token);
+      return { ok: false, reason: verdict.reason, challengeId: ch.challengeId, network: ch.network, txHash: hash, settlementMode: "rejected" };
+    }
+
+    if (!consume) {
+      if (store) releaseReservation(ch.challengeId, key, token);
+      return {
+        ok: true,
+        verified: true,
+        consumed: false,
+        challengeId: ch.challengeId,
+        network: ch.network,
+        txHash: hash,
+        amountMicroUsdc: verdict.amountMicroUsdc.toString(),
+        settlementMode: "onchain_verified",
+        explorerUrl: explorerUrl(ch.chainId, hash),
+      };
+    }
+
+    // ---- Phase C: atomically finalize (challenge consumed, tx hash recorded, nonce recorded).
+    let finalized = { ok: true };
+    if (store) {
+      finalized = store.transaction((tx) => {
+        const now = nowSec();
+        const row = tx.get("x402_challenges", ch.challengeId);
+        if (!row) return { ok: false, reason: "unknown_challenge" };
+        if (row.state === "settled") return { ok: false, reason: "challenge_replayed" };
+        if (row.state === "pending" && row.pendingToken !== token && (row.pendingUntil ?? 0) > now) {
+          return { ok: false, reason: "settlement_in_progress" };
+        }
+        const t = tx.get("x402_tx_hashes", key);
+        if (t && t.status === "settled") return { ok: false, reason: "tx_hash_already_used" };
+        if (t && t.status === "reserved" && t.token !== token && (t.reservedUntil ?? 0) > now) {
+          return { ok: false, reason: "tx_hash_in_progress" };
+        }
+        tx.put("x402_challenges", ch.challengeId, { ...row, state: "settled", pendingUntil: null, pendingToken: null, consumedAt: now });
+        tx.put("x402_tx_hashes", key, {
+          chainId: ch.chainId,
+          txHash: hash,
+          challengeId: ch.challengeId,
+          amountMicroUsdc: verdict.amountMicroUsdc.toString(),
+          settledAt: now,
+          status: "settled",
+          reservedUntil: null,
+          token: null,
+        });
+        const nk = "challenge:" + ch.challengeId;
+        tx.put("x402_nonces", nk, { nonceKey: nk, expiresAt: ch.expiresAt + SETTLED_RETENTION_SECONDS, txHash: hash, settledAt: now });
+        const cn = "challenge-nonce:" + ch.network + ":" + ch.nonce;
+        tx.put("x402_nonces", cn, { nonceKey: cn, expiresAt: ch.expiresAt + SETTLED_RETENTION_SECONDS, txHash: hash, settledAt: now });
+        return { ok: true };
+      });
+    } else {
+      if (!challenges.consume(ch.challengeId)) finalized = { ok: false, reason: "challenge_replayed" };
+    }
+    if (!finalized.ok) {
+      if (store) releaseReservation(ch.challengeId, key, token);
+      return { ...finalized, settlementMode: "rejected" };
+    }
+    challenges.consume(ch.challengeId);
+    return {
+      ok: true,
+      settled: true,
+      challengeId: ch.challengeId,
+      network: ch.network,
+      chainId: ch.chainId,
+      txHash: hash,
+      payer: verdict.payer,
+      amountMicroUsdc: verdict.amountMicroUsdc.toString(),
+      requiredMicroUsdc: ch.maxAmountMicroUsdc,
+      settlementMode: "onchain_verified",
+      explorerUrl: explorerUrl(ch.chainId, hash),
+    };
+  }
+
   return {
     x402Health,
     issueChallenge,
     challengeVerifyOrSettle,
+    settleOnchain,
     demoChallengeFlow,
     launchPackList,
     launchPackCreate,

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,7 +60,7 @@ test.before(async () => {
   }
   child = spawn(process.execPath, ["--experimental-strip-types", "server/index.mjs"], {
     cwd: root,
-    env: { ...process.env, PORT: String(PORT), NODE_ENV: "production" },
+    env: { ...process.env, CIPHDOCKS_DB_PATH: path.join(root, "data", "test-" + PORT + ".sqlite"), PORT: String(PORT), NODE_ENV: "production" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stderr.on("data", (d) => process.stderr.write(d));
@@ -143,7 +144,7 @@ test("verify and settle use facilitator logic and reject replay", async () => {
     value: "1000000",
     validAfter: now - 30,
     validBefore: now + 300,
-    nonce: "0x" + "ab".repeat(32),
+    nonce: "0x" + randomBytes(32).toString("hex"),
   });
   const requirements = {
     scheme: "exact",

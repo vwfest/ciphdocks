@@ -56,10 +56,53 @@ function X402Panel() {
   const [busy, setBusy] = useState(false);
   const [demo, setDemo] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [ocNet, setOcNet] = useState<"solana:devnet" | "stellar:testnet">("solana:devnet");
+  const [ocRecipient, setOcRecipient] = useState("");
+  const [ocAmount, setOcAmount] = useState("100000");
+  const [ocChallenge, setOcChallenge] = useState<any>(null);
+  const [ocTx, setOcTx] = useState("");
+  const [ocResult, setOcResult] = useState<any>(null);
+  const [ocBusy, setOcBusy] = useState(false);
+  const [ocErr, setOcErr] = useState<string | null>(null);
 
   useEffect(() => {
     api("/api/x402/health").then((r) => setHealth(r.data)).catch(() => setErr("Facilitator health unavailable"));
   }, []);
+
+  async function issueOnchainChallenge() {
+    setOcBusy(true);
+    setOcErr(null);
+    setOcResult(null);
+    try {
+      const body: any = { network: ocNet, maxAmountMicroUsdc: ocAmount.trim(), ttlSeconds: 600 };
+      if (ocRecipient.trim()) body.recipient = ocRecipient.trim();
+      const r = await api("/api/x402/challenge", body);
+      if (r.status !== 402 || !r.data?.challenge) throw new Error(r.data?.error ?? "challenge_failed");
+      setOcChallenge(r.data.challenge);
+    } catch (e: any) {
+      setOcErr(String(e?.message ?? e));
+    } finally {
+      setOcBusy(false);
+    }
+  }
+
+  async function settleOnchain() {
+    if (!ocChallenge) return;
+    setOcBusy(true);
+    setOcErr(null);
+    try {
+      const tx = ocTx.trim();
+      const body: any = { mode: "onchain", challengeId: ocChallenge.challengeId };
+      if (ocChallenge.chainId === 900) body.txSignature = tx;
+      else body.txHash = tx;
+      const r = await api("/api/x402/settle", body);
+      setOcResult({ status: r.status, ...(r.data ?? {}) });
+    } catch (e: any) {
+      setOcErr(String(e?.message ?? e));
+    } finally {
+      setOcBusy(false);
+    }
+  }
 
   async function runDemo() {
     setBusy(true);
@@ -95,6 +138,27 @@ function X402Panel() {
         ))}
         {!health && <span className="muted small">Loading facilitator status…</span>}
       </div>
+      <div className="stats-grid" id="phase2-hardening-status">
+        <div className="launch-box">
+          <span className="label">Persistence</span>
+          <strong>
+            {health?.storage
+              ? (health.storage.persistentAcrossRestarts ? health.storage.engine + " · survives restarts" : health.storage.engine + " · not persistent")
+              : "…"}
+          </strong>
+          {health?.storage?.note && <span className="small muted">{health.storage.note}</span>}
+        </div>
+        <div className="launch-box">
+          <span className="label">On-chain verifier · Solana Devnet</span>
+          <strong>{health?.onchainVerifiers?.["solana:devnet"]?.enabled ? "active" : "…"}</strong>
+          <span className="mono small">Circle USDC mint {short(health?.onchainVerifiers?.["solana:devnet"]?.usdcMint, 6)}</span>
+        </div>
+        <div className="launch-box">
+          <span className="label">On-chain verifier · Stellar Testnet</span>
+          <strong>{health?.onchainVerifiers?.["stellar:testnet"]?.enabled ? "active" : "…"}</strong>
+          <span className="mono small">Circle USDC issuer {short(health?.onchainVerifiers?.["stellar:testnet"]?.usdcIssuer, 6)}</span>
+        </div>
+      </div>
       <PresetRow
         label="Demo network"
         current={net}
@@ -116,10 +180,55 @@ function X402Panel() {
           <div className="small mono">binding {short(demo.challenge.bindingHash, 10)}</div>
           <div className="small">Verify: {demo.verify?.valid ? "valid ✓" : "rejected: " + demo.verify?.reason}</div>
           <div className="small">Settle: {demo.settle?.settled ? "settled ✓ " + short(demo.settle.txRef, 8) : "rejected: " + demo.settle?.reason}</div>
+          <div className="small"><span className="badge warn">simulated_preview</span> Demo settlement is a local preview signature check; no USDC moves on-chain.</div>
           <div className="small">Replay of same challenge: {demo.replayRejected?.rejected ? "rejected ✓ (" + demo.replayRejected.reason + ")" : "NOT rejected"}</div>
           <div className="small">Tampered recipient: {demo.tamperedChallengeRejected?.rejected ? "rejected ✓ (" + demo.tamperedChallengeRejected.reason + ")" : "NOT rejected"}</div>
         </div>
       )}
+
+      <div className="receipt" id="phase2-onchain-verifier">
+        <div><strong>Verify &amp; settle on-chain (testnet USDC)</strong></div>
+        <div className="small muted">
+          1) Issue a challenge with the recipient address that will receive the USDC. 2) Send the exact USDC amount on Solana Devnet or Stellar Testnet. 3) Paste the transaction signature/hash to verify it against the chain and settle the challenge. Each on-chain transaction can settle only one challenge.
+        </div>
+        <PresetRow
+          label="On-chain network"
+          current={ocNet}
+          onPick={(v) => { setOcNet(v as any); setOcChallenge(null); setOcResult(null); }}
+          options={[
+            { label: "Solana Devnet", value: "solana:devnet" },
+            { label: "Stellar Testnet", value: "stellar:testnet" },
+          ]}
+        />
+        <label className="small">Recipient ({ocNet === "solana:devnet" ? "Solana owner address" : "Stellar G… account"})
+          <input className="input mono" value={ocRecipient} onChange={(e) => setOcRecipient(e.target.value)} placeholder={ocNet === "solana:devnet" ? "Solana address" : "G..."} maxLength={64} />
+        </label>
+        <label className="small">Required amount (micro-USDC)
+          <input className="input mono" value={ocAmount} onChange={(e) => setOcAmount(e.target.value)} inputMode="numeric" maxLength={20} />
+        </label>
+        <div className="row gap">
+          <button className="btn" onClick={issueOnchainChallenge} disabled={ocBusy}>Issue On-chain Challenge</button>
+        </div>
+        {ocChallenge && (
+          <div className="small">
+            Challenge {short(ocChallenge.challengeId)} · pay {usdc(ocChallenge.maxAmountMicroUsdc)} USDC to <span className="mono">{short(ocChallenge.recipient, 8)}</span> · expires {new Date(ocChallenge.expiresAt * 1000).toLocaleTimeString()}
+          </div>
+        )}
+        <label className="small">{ocNet === "solana:devnet" ? "Solana Devnet transaction signature" : "Stellar Testnet transaction hash"}
+          <input className="input mono" value={ocTx} onChange={(e) => setOcTx(e.target.value)} placeholder={ocNet === "solana:devnet" ? "base58 signature" : "64-hex hash"} maxLength={100} />
+        </label>
+        <div className="row gap">
+          <button className="btn primary" onClick={settleOnchain} disabled={ocBusy || !ocChallenge || !ocTx.trim()}>Verify &amp; Settle On-chain</button>
+        </div>
+        {ocErr && <div className="receipt error">{ocErr}</div>}
+        {ocResult && (
+          <div className="small">
+            {ocResult.ok
+              ? <>Settled ✓ · <span className="badge">{ocResult.settlementMode}</span> · {usdc(ocResult.amountMicroUsdc)} USDC {ocResult.explorerUrl && <a href={ocResult.explorerUrl} target="_blank" rel="noopener noreferrer">view on explorer</a>}</>
+              : <>Rejected ✓ · {ocResult.reason ?? ocResult.error ?? ocResult.status}</>}
+          </div>
+        )}
+      </div>
     </section>
   );
 }

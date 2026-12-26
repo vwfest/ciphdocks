@@ -46,3 +46,11 @@ server/bundle.mjs
 keypair.json
 id.json
 test-ledger/
+
+# Phase 2 persistent store (never commit)
+data/
+*.sqlite
+*.sqlite.wal
+*.sqlite.lock/
+*.sqlite-wal
+*.sqlite-shm

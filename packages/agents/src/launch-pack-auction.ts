@@ -350,4 +350,80 @@ export class LaunchPackRegistry {
   get(auctionId: string): LaunchPackAuction | undefined {
     return this.auctions.get(auctionId);
   }
+
+  // ------------------------------------------------------------ persistence hooks
+  exportState(): LaunchPackPersistedState {
+    return {
+      seq: this.seq,
+      auctions: [...this.auctions.values()].map((a) => ({ ...a, maxBudgetMicroUsdc: a.maxBudgetMicroUsdc.toString() })),
+      bids: [...this.bids.entries()].flatMap(([auctionId, m]) =>
+        [...m.values()].map((b) => ({
+          auctionId,
+          agentId: b.agentId,
+          commitment: b.commitment,
+          committedAt: b.committedAt,
+          commitSeq: b.commitSeq,
+          revealed: b.revealed,
+          bidMicroUsdc: b.bidMicroUsdc != null ? b.bidMicroUsdc.toString() : null,
+        }))
+      ),
+      settlements: [...this.settlements.values()].map((x) => ({
+        ...x,
+        winningBidMicroUsdc: x.winningBidMicroUsdc != null ? x.winningBidMicroUsdc.toString() : null,
+        escrowedMicroUsdc: x.escrowedMicroUsdc.toString(),
+        paidToWinnerMicroUsdc: x.paidToWinnerMicroUsdc.toString(),
+        refunds: x.refunds.map((r) => ({ ...r, amountMicroUsdc: r.amountMicroUsdc.toString() })),
+        revealedBids: x.revealedBids.map((b) => ({ ...b, bidMicroUsdc: b.bidMicroUsdc.toString() })),
+      })),
+      credits: [...this.credits.entries()].map(([key, c]) => ({ key, ...c, amountMicroUsdc: c.amountMicroUsdc.toString() })),
+    };
+  }
+
+  importState(st: LaunchPackPersistedState): void {
+    this.auctions.clear();
+    this.bids.clear();
+    this.settlements.clear();
+    this.credits.clear();
+    this.seq = Number.isSafeInteger(st.seq) ? st.seq : 0;
+    for (const a of st.auctions ?? []) {
+      this.auctions.set(a.auctionId, { ...a, maxBudgetMicroUsdc: BigInt(a.maxBudgetMicroUsdc) } as LaunchPackAuction);
+      if (!this.bids.has(a.auctionId)) this.bids.set(a.auctionId, new Map());
+    }
+    for (const b of st.bids ?? []) {
+      const m = this.bids.get(b.auctionId);
+      if (!m) continue;
+      const bid: SealedBid = {
+        agentId: b.agentId,
+        commitment: b.commitment,
+        committedAt: b.committedAt,
+        commitSeq: b.commitSeq,
+        revealed: !!b.revealed,
+      };
+      if (b.bidMicroUsdc != null) bid.bidMicroUsdc = BigInt(b.bidMicroUsdc);
+      m.set(b.agentId, bid);
+      if (b.commitSeq > this.seq) this.seq = b.commitSeq;
+    }
+    for (const x of st.settlements ?? []) {
+      this.settlements.set(x.auctionId, {
+        ...x,
+        winningBidMicroUsdc: x.winningBidMicroUsdc != null ? BigInt(x.winningBidMicroUsdc) : null,
+        escrowedMicroUsdc: BigInt(x.escrowedMicroUsdc),
+        paidToWinnerMicroUsdc: BigInt(x.paidToWinnerMicroUsdc),
+        refunds: (x.refunds ?? []).map((r: any) => ({ ...r, amountMicroUsdc: BigInt(r.amountMicroUsdc) })),
+        revealedBids: (x.revealedBids ?? []).map((b: any) => ({ ...b, bidMicroUsdc: BigInt(b.bidMicroUsdc) })),
+      } as LaunchPackSettlement);
+    }
+    for (const c of st.credits ?? []) {
+      const { key, ...rest } = c;
+      this.credits.set(key, { ...rest, amountMicroUsdc: BigInt(c.amountMicroUsdc) } as RefundCredit & { claimed: boolean });
+    }
+  }
+}
+
+export interface LaunchPackPersistedState {
+  seq: number;
+  auctions: any[];
+  bids: any[];
+  settlements: any[];
+  credits: any[];
 }

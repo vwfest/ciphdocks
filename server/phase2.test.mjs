@@ -27,7 +27,7 @@ const json = (r) => JSON.parse(r.body);
 let child;
 test.before(async () => {
   child = spawn(process.execPath, ["--experimental-strip-types", "server/index.mjs"], {
-    cwd: root, env: { ...process.env, PORT: String(PORT) }, stdio: ["ignore", "pipe", "pipe"],
+    cwd: root, env: { ...process.env, CIPHDOCKS_DB_PATH: path.join(root, "data", "test-" + PORT + ".sqlite"), PORT: String(PORT) }, stdio: ["ignore", "pipe", "pipe"],
   });
   for (let i = 0; i < 50; i++) {
     try { if ((await request("GET", "/api/health")).status === 200) return; } catch {}

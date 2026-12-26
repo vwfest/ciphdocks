@@ -19,10 +19,12 @@ export const LAUNCH_PACK_CHAINS: Record<number, string> = {
 
 export const MAX_LAUNCH_PACK_BUDGET_MICRO_USDC = 1_000_000_000_000n; // 1,000,000 USDC
 export const MAX_AUCTION_DURATION_SECONDS = 7 * 24 * 3600;
-const MAX_AUCTIONS = 1_000;
+export const MAX_OPEN_AUCTIONS_PER_USER = 10;
+export const AUCTION_EXPIRY_GRACE_SECONDS = 24 * 3600;
+const MAX_SETTLED_RETENTION = 500;
 const MAX_BIDS_PER_AUCTION = 128;
 const CANON_UINT_RE = /^(0|[1-9][0-9]{0,19})$/;
-const ID_RE = /^[A-Za-z0-9_\-]{1,64}$/;
+const ID_RE = /^[A-Za-z0-9_\-:]{1,96}$/;
 const AUCTION_ID_RE = /^lp_[0-9a-f]{16}$/;
 const COMMIT_RE = /^0x[0-9a-f]{64}$/;
 const SALT_RE = /^[A-Za-z0-9_\-]{16,128}$/;
@@ -159,18 +161,35 @@ export class LaunchPackRegistry {
     if ((commitWindow as number) + (revealWindow as number) > MAX_AUCTION_DURATION_SECONDS) {
       throw new LaunchPackError("invalid_deadline");
     }
-    if (this.auctions.size >= MAX_AUCTIONS) {
-      // Drop the oldest settled auction to bound memory; never drop an unsettled one.
-      let dropped = false;
+    // Prune expired abandoned unsettled auctions and excess settled auctions so
+    // no attacker can ever globally block other founders from creating auctions.
+    let settledCount = 0;
+    let userOpenCount = 0;
+    for (const [id, a] of this.auctions) {
+      if (!a.settled && a.revealDeadline + AUCTION_EXPIRY_GRACE_SECONDS <= now) {
+        this.auctions.delete(id);
+        this.bids.delete(id);
+        continue;
+      }
+      if (a.settled) {
+        settledCount++;
+      } else if (a.founder === founder) {
+        userOpenCount++;
+      }
+    }
+    if (settledCount > MAX_SETTLED_RETENTION) {
+      let toDrop = settledCount - MAX_SETTLED_RETENTION;
       for (const [id, a] of this.auctions) {
+        if (toDrop <= 0) break;
         if (a.settled) {
           this.auctions.delete(id);
           this.bids.delete(id);
-          dropped = true;
-          break;
+          toDrop--;
         }
       }
-      if (!dropped) throw new LaunchPackError("auction_capacity_exceeded", 503);
+    }
+    if (userOpenCount >= MAX_OPEN_AUCTIONS_PER_USER) {
+      throw new LaunchPackError("user_auction_limit_exceeded", 429);
     }
     const auctionId = "lp_" + randomBytes(8).toString("hex");
     const auction: LaunchPackAuction = {

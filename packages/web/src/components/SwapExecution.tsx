@@ -18,8 +18,13 @@ interface Props {
   quote: {
     live: boolean;
     minOutAmount?: string;
+    minOutAmountFormatted?: string;
     outAmount?: string;
+    outAmountFormatted?: string;
+    fromToken?: { symbol: string };
+    toToken?: { symbol: string };
     platformFeeBps?: number;
+    feeNote?: string;
     executionMode?: string;
   } | null;
   loading: boolean;
@@ -38,6 +43,7 @@ interface State {
 export function SwapExecution({ chain, wallet, fromToken, toToken, amount, slippageBps, tokenNetwork, quote, loading }: Props) {
   const [state, setState] = useState<State>({ phase: "idle", message: "" });
   const [prompt, setPrompt] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
   const busy = useRef(false);
   const walletRef = useRef(wallet);
   walletRef.current = wallet;
@@ -46,7 +52,7 @@ export function SwapExecution({ chain, wallet, fromToken, toToken, amount, slipp
   contextRef.current = context;
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { setPrompt(false); }, [chain, wallet.connected]);
+  useEffect(() => { setPrompt(false); setReviewOpen(false); }, [chain, wallet.connected, fromToken, toToken, amount]);
 
   const network = tokenNetwork ?? canonicalNetwork(chain, wallet.network);
   const walletNetwork = canonicalNetwork(chain, wallet.network);
@@ -180,10 +186,50 @@ export function SwapExecution({ chain, wallet, fromToken, toToken, amount, slipp
         type="button"
         className="btn primary swap-execute"
         disabled={connected ? disabled : pending || baseUnavailable}
-        onClick={() => void execute()}
+        onClick={() => {
+          if (!connected) { setPrompt(true); return; }
+          setReviewOpen(true);
+        }}
       >
-        {pending ? "Swap pending…" : "Swap On-Chain"}
+        {pending ? "Swap pending…" : "Review & Swap On-Chain"}
       </button>
+
+      {reviewOpen && quote && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setReviewOpen(false)}>
+          <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="swap-review-title" onClick={(e) => e.stopPropagation()}>
+            <div className="card-head">
+              <h3 id="swap-review-title">Review Swap Before Signing</h3>
+              <span className={network === "mainnet" ? "net-pill mainnet" : "net-pill testnet"}>
+                {chain.toUpperCase()} · {network.toUpperCase()}
+              </span>
+            </div>
+            <div className="quote-box">
+              <div className="row between"><span>Network</span><strong>{chain.toUpperCase()} {network}</strong></div>
+              <div className="row between"><span>You pay</span><strong>{amount} {quote.fromToken?.symbol ?? fromToken}</strong></div>
+              <div className="row between"><span>Minimum received</span><strong>{quote.minOutAmountFormatted ?? quote.minOutAmount ?? "—"} {quote.toToken?.symbol ?? toToken}</strong></div>
+              <div className="row between"><span>Max slippage</span><span>{slippageBps != null ? (slippageBps / 100).toFixed(2) + "%" : "—"}</span></div>
+              <div className="row between"><span>Platform fee</span><span>{((quote.platformFeeBps ?? 0) / 100).toFixed(2)}%</span></div>
+              <div className="row between"><span>Est. network fee</span><span>{chain === "solana" ? "~0.00001 SOL" : chain === "stellar" ? "~0.0001 XLM" : "Variable Base gas"}</span></div>
+            </div>
+            <p className="notice ok small">
+              Client-side safety check enabled: CiphDocks independently decodes and verifies the recipient, amount, and minimum output before prompting your wallet.
+            </p>
+            <div className="row between gap">
+              <button type="button" className="btn subtle" onClick={() => setReviewOpen(false)}>Cancel</button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  setReviewOpen(false);
+                  void execute();
+                }}
+              >
+                Confirm &amp; Sign in Wallet
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <p className="muted small">
         Signing stays 100% in your wallet. CiphDocks never receives your private keys.
         {network === "mainnet" ? " Mainnet swaps use real funds." : ""}

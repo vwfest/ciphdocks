@@ -11,14 +11,32 @@ import { openPhase2Store } from "./db.mjs";
 import { createPhase2 } from "./phase2.mjs";
 import { stellarAmountToMicroUsdc, SOLANA_DEVNET_USDC_MINT, STELLAR_TESTNET_USDC_ISSUER } from "../packages/x402-facilitator/src/onchain.ts";
 import { launchPackCommitment, newSalt } from "../packages/agents/src/index.ts";
+import { ethers } from "ethers";
+import { buildAuthMessage, hashAuthPayload } from "./wallet-auth.mjs";
+
+const hFounder = ethers.Wallet.createRandom();
+const hAgent = ethers.Wallet.createRandom();
+let hNonce = 1;
+async function hSign(wallet, action, payload = {}) {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const nonce = "hnonce_" + String(hNonce++).padStart(8, "0");
+  const walletId = "base:" + wallet.address.toLowerCase();
+  const message = buildAuthMessage({ action, wallet: walletId, timestamp, nonce, bodySha256: hashAuthPayload(payload) });
+  const signature = await wallet.signMessage(message);
+  return { ...payload, auth: { chain: "base", address: wallet.address, signature, timestamp, nonce } };
+}
+async function hAuthHeader(wallet, action) {
+  const s = await hSign(wallet, action, {});
+  return { "x-ciphdocks-auth": JSON.stringify(s.auth) };
+}
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ciphdocks-hardening-"));
 
-function request(port, method, urlPath, body) {
+function request(port, method, urlPath, body, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? null : typeof body === "string" ? body : JSON.stringify(body);
-    const headers = payload == null ? {} : { "content-type": "application/json", "content-length": String(Buffer.byteLength(payload)) };
+    const headers = { ...(payload == null ? {} : { "content-type": "application/json", "content-length": String(Buffer.byteLength(payload)) }), ...extraHeaders };
     const req = http.request({ host: "127.0.0.1", port, method, path: urlPath, headers }, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
@@ -33,7 +51,7 @@ const json = (r) => JSON.parse(r.body);
 
 async function startServer(port, dbPath) {
   const child = spawn(process.execPath, ["--experimental-strip-types", "server/index.mjs"], {
-    cwd: root, env: { ...process.env, PORT: String(port), CIPHDOCKS_DB_PATH: dbPath }, stdio: ["ignore", "pipe", "pipe"],
+    cwd: root, env: { ...process.env, PORT: String(port), CIPHDOCKS_PERSISTENT_DB_PATH: dbPath }, stdio: ["ignore", "pipe", "pipe"],
   });
   for (let i = 0; i < 80; i++) {
     try { if ((await request(port, "GET", "/api/health")).status === 200) return child; } catch {}
@@ -58,7 +76,9 @@ test("hardening: health reports persistent storage engine and on-chain verifiers
     assert.equal(h.storage.engine, "file-wal");
     assert.equal(h.storage.persistentAcrossRestarts, true);
     assert.equal(h.storage.path, db);
-    assert.match(h.storage.note, /ephemeral filesystem/);
+    assert.equal(h.durable, true);
+    assert.equal(h.failClosed, true);
+    assert.equal(h.backend, "persistent-disk");
     assert.equal(h.onchainVerifiers["solana:devnet"].usdcMint, SOLANA_DEVNET_USDC_MINT);
     assert.equal(h.onchainVerifiers["stellar:testnet"].usdcIssuer, STELLAR_TESTNET_USDC_ISSUER);
     const demo = json(await request(34701, "POST", "/api/x402/demo", { network: "solana:devnet" }));
@@ -78,13 +98,14 @@ test("hardening: settled challenge, nonce, Launch Pack and Scout survive a hard 
   const settledChallenge = demo.challenge;
   const open = json(await request(port, "POST", "/api/x402/challenge", { network: "solana:devnet" })).challenge;
 
-  const lp = json(await request(port, "POST", "/api/launch-packs", { chainId: 900, kind: "audit", founder: "persist-founder", maxBudgetMicroUsdc: "150000000", commitWindowSeconds: 2, revealWindowSeconds: 600 }));
+  const lp = json(await request(port, "POST", "/api/launch-packs", await hSign(hFounder, "launch_pack.create", { chainId: 900, kind: "audit", maxBudgetMicroUsdc: "150000000", commitWindowSeconds: 60, revealWindowSeconds: 600 })));
   const salt = newSalt();
-  const commitment = launchPackCommitment(900, lp.auctionId, "persist-agent", 100000000n, salt);
-  assert.equal((await request(port, "POST", "/api/launch-packs/commit", { chainId: 900, auctionId: lp.auctionId, agentId: "persist-agent", commitment })).status, 200);
+  const agentWalletId = "base:" + hAgent.address.toLowerCase();
+  const commitment = launchPackCommitment(900, lp.auctionId, agentWalletId, 100000000n, salt);
+  assert.equal((await request(port, "POST", "/api/launch-packs/commit", await hSign(hAgent, "launch_pack.commit", { chainId: 900, auctionId: lp.auctionId, commitment }))).status, 200);
 
-  const scout = json(await request(port, "POST", "/api/scouts/create", { budgetMicroUsdc: "10000000", perCallCapMicroUsdc: "1000000", dailyCapMicroUsdc: "2000000" }));
-  assert.equal((await request(port, "POST", "/api/scouts/run", { scoutId: scout.scoutId, costMicroUsdc: "1000000" })).status, 200);
+  const scout = json(await request(port, "POST", "/api/scouts/create", await hSign(hFounder, "scout.create", { budgetMicroUsdc: "10000000", perCallCapMicroUsdc: "1000000", dailyCapMicroUsdc: "2000000" })));
+  assert.equal((await request(port, "POST", "/api/scouts/run", await hSign(hFounder, "scout.run", { scoutId: scout.scoutId, costMicroUsdc: "1000000" }))).status, 200);
   await stopServer(child);
 
   // Fresh process on the same DB file.
@@ -101,23 +122,23 @@ test("hardening: settled challenge, nonce, Launch Pack and Scout survive a hard 
     assert.notEqual(stillOpen.reason, "unknown_challenge");
     assert.notEqual(stillOpen.reason, "challenge_tampered");
 
-    const packs = json(await request(port, "GET", "/api/launch-packs")).auctions;
+    const packs = json(await request(port, "GET", "/api/launch-packs", undefined, await hAuthHeader(hFounder, "launch_pack.list"))).auctions;
     const found = packs.find((a) => a.auctionId === lp.auctionId);
     assert.ok(found, "launch pack persisted");
     assert.equal(found.commits, 1);
     assert.equal(found.maxBudgetMicroUsdc, "150000000");
-    const dup = json(await request(port, "POST", "/api/launch-packs/commit", { chainId: 900, auctionId: lp.auctionId, agentId: "persist-agent", commitment }));
+    const dup = json(await request(port, "POST", "/api/launch-packs/commit", await hSign(hAgent, "launch_pack.commit", { chainId: 900, auctionId: lp.auctionId, commitment })));
     assert.equal(dup.error, "duplicate_commit");
 
-    const scouts = json(await request(port, "GET", "/api/scouts")).scouts;
+    const scouts = json(await request(port, "GET", "/api/scouts", undefined, await hAuthHeader(hFounder, "scout.list"))).scouts;
     const s = scouts.find((x) => x.scoutId === scout.scoutId);
     assert.ok(s, "scout persisted");
     assert.equal(s.spentMicroUsdc, "1000000");
     assert.equal(s.runs, 1);
     assert.equal(s.remainingMicroUsdc, "9000000");
     // Daily cap (2 USDC) state persisted: one more 1 USDC run ok, next rejected.
-    assert.equal((await request(port, "POST", "/api/scouts/run", { scoutId: scout.scoutId, costMicroUsdc: "1000000" })).status, 200);
-    const over = json(await request(port, "POST", "/api/scouts/run", { scoutId: scout.scoutId, costMicroUsdc: "1000000" }));
+    assert.equal((await request(port, "POST", "/api/scouts/run", await hSign(hFounder, "scout.run", { scoutId: scout.scoutId, costMicroUsdc: "1000000" }))).status, 200);
+    const over = json(await request(port, "POST", "/api/scouts/run", await hSign(hFounder, "scout.run", { scoutId: scout.scoutId, costMicroUsdc: "1000000" })));
     assert.equal(over.error, "daily_cap_exceeded");
   } finally {
     await stopServer(child);
@@ -162,7 +183,8 @@ function solSig(seed) {
   while (n > 0n) { out = B58[Number(n % 58n)] + out; n /= 58n; }
   return out;
 }
-function solTx({ err = null, blockTime, mint = SOLANA_DEVNET_USDC_MINT, owner = SOL_RECIPIENT, pre = "0", post = "100000", decimals = 6, hadPre = true }) {
+let lastIssuedMemo = null;
+function solTx({ err = null, blockTime, mint = SOLANA_DEVNET_USDC_MINT, owner = SOL_RECIPIENT, pre = "0", post = "100000", decimals = 6, hadPre = true, memo = lastIssuedMemo }) {
   return {
     blockTime,
     meta: {
@@ -170,14 +192,19 @@ function solTx({ err = null, blockTime, mint = SOLANA_DEVNET_USDC_MINT, owner = 
       preTokenBalances: hadPre ? [{ accountIndex: 1, mint, owner, uiTokenAmount: { amount: pre, decimals } }] : [],
       postTokenBalances: [{ accountIndex: 1, mint, owner, uiTokenAmount: { amount: post, decimals } }],
     },
-    transaction: { message: { accountKeys: [{ pubkey: SOL_OTHER }, { pubkey: "TokenAcct111" }] } },
+    transaction: {
+      message: {
+        accountKeys: [{ pubkey: SOL_OTHER }, { pubkey: "TokenAcct111" }],
+        instructions: memo ? [{ program: "spl-memo", programId: "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", parsed: memo }] : [],
+      },
+    },
   };
 }
 const STELLAR_RECIPIENT = "G" + "A".repeat(55);
 const STELLAR_OTHER = "G" + "B".repeat(55);
-function stellarMock({ successful = true, createdAt, to = STELLAR_RECIPIENT, amount = "0.1000000", code = "USDC", issuer = STELLAR_TESTNET_USDC_ISSUER, type = "payment", assetType = "credit_alphanum4" }) {
+function stellarMock({ successful = true, createdAt, to = STELLAR_RECIPIENT, amount = "0.1000000", code = "USDC", issuer = STELLAR_TESTNET_USDC_ISSUER, type = "payment", assetType = "credit_alphanum4", memo = lastIssuedMemo }) {
   return {
-    tx: { successful, created_at: new Date(createdAt * 1000).toISOString(), source_account: STELLAR_OTHER },
+    tx: { successful, created_at: new Date(createdAt * 1000).toISOString(), source_account: STELLAR_OTHER, ...(memo ? { memo_type: "text", memo } : {}) },
     ops: [{ type, to, from: STELLAR_OTHER, amount, asset_type: assetType, asset_code: code, asset_issuer: issuer, transaction_successful: successful }],
   };
 }
@@ -210,7 +237,9 @@ function makePhase2(name, fetchImpl) {
 }
 
 async function issue(p2, network, recipient, amount = "100000") {
-  return p2.issueChallenge({ network, recipient, maxAmountMicroUsdc: amount, ttlSeconds: 600 });
+  const ch = p2.issueChallenge({ network, recipient, maxAmountMicroUsdc: amount, ttlSeconds: 600 });
+  lastIssuedMemo = ch.memo;
+  return ch;
 }
 
 test("hardening: Solana Devnet on-chain verifier accepts a valid Circle USDC transfer and rejects replay", async () => {
@@ -347,6 +376,8 @@ test("hardening: concurrent on-chain settlements of one challenge and one tx has
   const { p2: q } = makePhase2("race2", fetchImpl);
   const a = await issue(q, "solana:devnet", SOL_RECIPIENT);
   const b = await issue(q, "solana:devnet", SOL_RECIPIENT);
+  // Bind the mocked tx memo to challenge a so a settles and b cannot reuse sig2
+  lastIssuedMemo = a.memo;
   const both = await Promise.all([
     q.settleOnchain({ mode: "onchain", challengeId: a.challengeId, txSignature: sig2 }),
     q.settleOnchain({ mode: "onchain", challengeId: b.challengeId, txSignature: sig2 }),
@@ -369,10 +400,11 @@ test("hardening: on-chain settlement and tx-hash replay protection survive resta
       res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: solTx({ blockTime: now }) }));
     });
   });
-  await new Promise((r) => rpc.listen(34704, "127.0.0.1", r));
+  await new Promise((r) => rpc.listen(0, "127.0.0.1", r));
+  const rpcPort = rpc.address().port;
   const start = async () => {
     const child = spawn(process.execPath, ["--experimental-strip-types", "server/index.mjs"], {
-      cwd: root, env: { ...process.env, PORT: String(port), CIPHDOCKS_DB_PATH: db, SOLANA_DEVNET_RPC_URL: "http://127.0.0.1:34704" }, stdio: "ignore",
+      cwd: root, env: { ...process.env, PORT: String(port), CIPHDOCKS_PERSISTENT_DB_PATH: db, SOLANA_DEVNET_RPC_URL: "http://127.0.0.1:" + rpcPort }, stdio: "ignore",
     });
     for (let i = 0; i < 80; i++) {
       try { if ((await request(port, "GET", "/api/health")).status === 200) return child; } catch {}
@@ -383,6 +415,7 @@ test("hardening: on-chain settlement and tx-hash replay protection survive resta
   let child = await start();
   try {
     const ch = json(await request(port, "POST", "/api/x402/challenge", { network: "solana:devnet", recipient: SOL_RECIPIENT, ttlSeconds: 600 })).challenge;
+    lastIssuedMemo = ch.memo;
     const ok = json(await request(port, "POST", "/api/x402/settle", { mode: "onchain", challengeId: ch.challengeId, txSignature: sig }));
     assert.equal(ok.settlementMode, "onchain_verified", JSON.stringify(ok));
     await stopServer(child);

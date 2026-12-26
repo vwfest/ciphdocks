@@ -71,7 +71,10 @@ function securityHeaders(extra = {}) {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
+    "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
     "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "credentialless",
+    "Cross-Origin-Resource-Policy": "same-origin",
     "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     ...extra,
   };
@@ -332,12 +335,17 @@ async function handleX402Post(req, res, kind) {
     return;
   }
   try {
+    phase2.assertX402Durable();
     if (kind === "verify") {
       sendJson(res, 200, facilitator.verify(extracted.payment, extracted.requirements));
       return;
     }
     sendJson(res, 200, facilitator.settle(extracted.payment, extracted.requirements));
   } catch (err) {
+    if (err instanceof Phase2Error) {
+      sendJson(res, err.status, { error: err.code });
+      return;
+    }
     if (err && err.code === "nonce_store_full") {
       sendJson(res, 503, { error: "capacity_exceeded" });
       return;
@@ -346,21 +354,53 @@ async function handleX402Post(req, res, kind) {
   }
 }
 
-// Vercel overwrites x-vercel-forwarded-for with the public client IP.
-// Never trust forwarded headers on Render or other standalone deployments.
-function clientAddress(req) {
-  if (process.env.VERCEL === "1") {
+// Resolve the real client IP safely behind Vercel or Render proxies without allowing
+// client-spoofed leftmost X-Forwarded-For values.
+export function clientAddress(req, env = process.env) {
+  if (env.VERCEL === "1") {
     const forwarded = req.headers["x-vercel-forwarded-for"];
-    if (typeof forwarded === "string" && isIP(forwarded.trim())) return forwarded.trim();
+    if (typeof forwarded === "string") {
+      const ip = forwarded.split(",").pop()?.trim() || "";
+      if (isIP(ip)) return ip;
+    }
+  }
+  if (env.RENDER === "true" || env.TRUST_PROXY === "1") {
+    const cf = req.headers["cf-connecting-ip"] ?? req.headers["true-client-ip"];
+    if (typeof cf === "string" && isIP(cf.trim())) return cf.trim();
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string") {
+      const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (isIP(parts[i])) return parts[i];
+      }
+    }
   }
   return String(req.socket?.remoteAddress || "unknown");
 }
 
-// Simple fixed-window limiter for the CPU-bound commitment endpoint.
+// Tight fixed-window limiter keyed on real client IP.
 const COMMIT_WINDOW_MS = 60_000;
-const COMMIT_MAX_PER_WINDOW = 600;
+const COMMIT_MAX_PER_WINDOW = 60;
+const PHASE2_MAX_PER_WINDOW = 120;
 const COMMIT_MAX_CLIENTS = 5_000;
 const commitHits = new Map();
+const phase2Hits = new Map();
+
+function phase2RateLimited(req) {
+  const now = Date.now();
+  const key = clientAddress(req);
+  if (phase2Hits.size > COMMIT_MAX_CLIENTS) {
+    for (const [k, v] of phase2Hits) if (now - v.start >= COMMIT_WINDOW_MS) phase2Hits.delete(k);
+    if (phase2Hits.size > COMMIT_MAX_CLIENTS) phase2Hits.clear();
+  }
+  const entry = phase2Hits.get(key);
+  if (!entry || now - entry.start >= COMMIT_WINDOW_MS) {
+    phase2Hits.set(key, { start: now, count: 1 });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > PHASE2_MAX_PER_WINDOW;
+}
 
 function commitRateLimited(req) {
   const now = Date.now();
@@ -428,7 +468,7 @@ async function handlePhase2Post(req, res, fn, opts = {}) {
     req.resume();
     return;
   }
-  if (commitRateLimited(req)) {
+  if (phase2RateLimited(req)) {
     sendJson(res, 429, { error: "rate_limited" }, { "Retry-After": "60" });
     req.resume();
     return;
@@ -671,7 +711,13 @@ export async function handleRequest(req, res) {
         sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
         return;
       }
-      sendJson(res, 200, pathname === "/api/launch-packs" ? phase2.launchPackList() : phase2.scoutList());
+      try {
+        const authHeader = req.headers["x-ciphdocks-auth"];
+        sendJson(res, 200, pathname === "/api/launch-packs" ? phase2.launchPackList(authHeader) : phase2.scoutList(authHeader));
+      } catch (err) {
+        if (err instanceof Phase2Error) sendJson(res, err.status, { error: err.code });
+        else sendJson(res, 401, { error: "invalid_wallet_auth" });
+      }
       return;
     }
 

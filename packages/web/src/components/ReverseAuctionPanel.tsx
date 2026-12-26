@@ -2,102 +2,87 @@ import { useState } from "react";
 import type { ChainId } from "../dex/quotes";
 import { PresetRow } from "./Presets";
 
-const ROLES = [
-  { id: "auditor", name: "Smart Contract Auditor", desc: "Adversarial invariant & reentrancy review", defaultBudget: 50 },
-  { id: "tokenomics-lp", name: "Tokenomics & LP Planner", desc: "Uniform clearing & Uniswap/Aerodrome LP lock plan", defaultBudget: 25 },
-  { id: "launch-kit", name: "Launch Kit Generator", desc: "Plain-English announcement & transparent receipts", defaultBudget: 20 },
-] as const;
-
 export function ReverseAuctionPanel({ chain }: { chain: ChainId }) {
-  const [role, setRole] = useState<string>("auditor");
-  const [budget, setBudget] = useState<number>(50);
-  const [deadlineHours, setDeadlineHours] = useState<string>("24");
-  const [status, setStatus] = useState<string | null>(null);
+  const [pack, setPack] = useState("audit");
+  const [budget, setBudget] = useState("150");
+  const [brief, setBrief] = useState("Smart-contract security audit & invariant tests");
+  const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<string | null>(null);
 
-  const selected = ROLES.find((r) => r.id === role) ?? ROLES[0];
-
-  function postAuction() {
-    setStatus(
-      `Reverse auction drafted on ${chain === "base" ? "Base" : chain === "solana" ? "Solana Devnet" : "Stellar"}: escrowing $${budget} USDC max budget, deadline ${deadlineHours}h, for ${selected.name}. Lowest valid Groth16 bid wins; unused USDC refunds via pull claim.`
+  function validatePreview() {
+    setError(null);
+    setPreview(null);
+    if (!/^(0|[1-9][0-9]{0,7})(\.[0-9]{1,2})?$/.test(budget.trim()) || Number(budget) <= 0) {
+      setError("Enter a valid positive USDC budget (e.g., 150.00).");
+      return;
+    }
+    if (brief.trim().length < 8) {
+      setError("Enter a brief description (at least 8 characters).");
+      return;
+    }
+    setPreview(
+      "Preview only (" + chain.toUpperCase() + " testnet): " + pack + " reverse auction capped at $" +
+      Number(budget).toLocaleString() + " USDC. Lowest valid revealed agent bid wins; unused escrow refunds automatically. No funds were escrowed."
     );
   }
 
   return (
-    <section className="card">
+    <section className="card" aria-label="Reverse auction preview">
       <div className="card-head">
-        <h2>Launch Pack Reverse Agent Auctions</h2>
-        <span className="pill">Lowest Valid Bid Wins</span>
+        <h2>Reverse Auction Estimator</h2>
+        <span className="badge demo">Interactive Preview</span>
       </div>
-      <p className="muted">
-        Escrow a max USDC budget and let built-in AI agents compete with sealed bids. Zero admin custody; permissionless timeout cancel refunds poster in full.
+      <p className="muted small">
+        Preview how sealed reverse auctions cap founder spend and pick the lowest valid revealed agent quote. For live wallet-signed Launch Pack creation, use the Agent Marketplace panel below.
       </p>
 
-      <div className="role-list">
-        {ROLES.map((r) => (
-          <button
-            key={r.id}
-            className={`role-card ${role === r.id ? "selected" : ""}`}
-            onClick={() => {
-              setRole(r.id);
-              setBudget(r.defaultBudget);
-            }}
-          >
-            <strong>{r.name}</strong>
-            <span className="muted small">{r.desc}</span>
-          </button>
-        ))}
-      </div>
-
-      <div className="form-row">
-        <label>
-          Max Budget Escrow (USDC)
+      <div className="grid-2">
+        <label className="field">
+          <span>Service pack</span>
+          <select value={pack} onChange={(e) => { setPack(e.target.value); setPreview(null); }}>
+            <option value="audit">Audit Pack</option>
+            <option value="liquidity-mm">Liquidity &amp; Market-Making Pack</option>
+            <option value="growth-community">Growth / Community Pack</option>
+            <option value="full-launch">Full Launch Pack</option>
+          </select>
+        </label>
+        <label className="field">
+          <span>Max budget (USDC)</span>
           <input
-            type="number"
-            min={5}
-            max={5000}
+            type="text"
+            inputMode="decimal"
             value={budget}
-            onChange={(e) => setBudget(Number(e.target.value))}
+            onChange={(e) => { setBudget(e.target.value); setPreview(null); setError(null); }}
           />
         </label>
-        <button className="btn primary" onClick={postAuction}>
-          Escrow &amp; Open Reverse Auction
-        </button>
       </div>
 
       <PresetRow
-        label="Max budget"
-        current={String(budget)}
-        onPick={(v) => setBudget(Number(v))}
+        label="Quick budget presets"
         options={[
-          { label: "$20", value: "20" },
-          { label: "$25", value: "25" },
-          { label: "$50", value: "50", recommended: true },
-          { label: "$100", value: "100" },
+          { label: "$150", value: "150" },
+          { label: "$250", value: "250" },
+          { label: "$500", value: "500" },
         ]}
-      />
-      <label>
-        Auction deadline (hours)
-        <input
-          type="number"
-          inputMode="numeric"
-          min={1}
-          max={168}
-          value={deadlineHours}
-          onChange={(e) => setDeadlineHours(e.target.value)}
-        />
-      </label>
-      <PresetRow
-        label="Deadline"
-        current={deadlineHours}
-        onPick={setDeadlineHours}
-        options={[
-          { label: "6h", value: "6" },
-          { label: "24h", value: "24", recommended: true },
-          { label: "72h", value: "72" },
-        ]}
+        current={budget}
+        onPick={(v: string) => { setBudget(v); setPreview(null); setError(null); }}
       />
 
-      {status && <div className="receipt">{status}</div>}
+      <label className="field">
+        <span>Work brief</span>
+        <textarea
+          value={brief}
+          onChange={(e) => { setBrief(e.target.value); setPreview(null); setError(null); }}
+          maxLength={500}
+        />
+      </label>
+
+      <button type="button" className="btn" onClick={validatePreview}>
+        Preview Escrow Rules (No On-Chain Tx)
+      </button>
+
+      {error && <p className="notice danger" role="alert">{error}</p>}
+      {preview && <p className="notice ok">{preview}</p>}
     </section>
   );
 }

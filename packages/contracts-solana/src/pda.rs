@@ -21,6 +21,10 @@ pub const SEED_AGENT: &[u8] = b"agent";
 pub const SEED_AGENT_VAULT: &[u8] = b"agent_vault";
 pub const SEED_TREASURY: &[u8] = b"treasury";
 pub const SEED_TREASURY_VAULT: &[u8] = b"treasury_vault";
+pub const SEED_LP_RESERVE: &[u8] = b"lp_reserve";
+pub const SEED_LP_AUTHORITY: &[u8] = b"lp_authority";
+pub const SEED_LP_TOKEN_VAULT: &[u8] = b"lp_token_vault";
+pub const SEED_LP_QUOTE_VAULT: &[u8] = b"lp_quote_vault";
 
 /// True if the 32 bytes decompress to a point on ed25519 (i.e. a valid user pubkey).
 #[cfg_attr(all(target_os = "solana", feature = "sbf"), allow(unused_variables))]
@@ -117,4 +121,17 @@ pub fn treasury_pda(program_id: &Pubkey, auction_id: u64, mint: &Pubkey) -> (Pub
 }
 pub fn treasury_vault_pda(program_id: &Pubkey, auction_id: u64, mint: &Pubkey) -> (Pubkey, u8) {
     find_program_address(&[SEED_TREASURY_VAULT, &auction_id.to_le_bytes(), mint], program_id).expect("treasury vault pda")
+}
+
+pub fn lp_reserve_pda(program_id: &Pubkey, auction_id: u64, mint: &Pubkey) -> (Pubkey, u8) {
+    find_program_address(&[SEED_LP_RESERVE, &auction_id.to_le_bytes(), mint], program_id).expect("lp reserve pda")
+}
+pub fn lp_authority_pda(program_id: &Pubkey, auction_id: u64, mint: &Pubkey) -> (Pubkey, u8) {
+    find_program_address(&[SEED_LP_AUTHORITY, &auction_id.to_le_bytes(), mint], program_id).expect("lp authority pda")
+}
+pub fn lp_token_vault_pda(program_id: &Pubkey, auction_id: u64, mint: &Pubkey) -> (Pubkey, u8) {
+    find_program_address(&[SEED_LP_TOKEN_VAULT, &auction_id.to_le_bytes(), mint], program_id).expect("lp token vault pda")
+}
+pub fn lp_quote_vault_pda(program_id: &Pubkey, auction_id: u64, mint: &Pubkey) -> (Pubkey, u8) {
+    find_program_address(&[SEED_LP_QUOTE_VAULT, &auction_id.to_le_bytes(), mint], program_id).expect("lp quote vault pda")
 }

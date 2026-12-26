@@ -16,7 +16,7 @@ use solana_program::{
 };
 
 use crate::error::Error;
-use crate::processor::{process, verify_deltas, AccountData, TransferAuth, TOKEN_PROGRAM_ID};
+use crate::processor::{process, verify_deltas, AccountData, TransferAuth, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID};
 
 entrypoint!(process_instruction);
 
@@ -39,7 +39,9 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
             is_signer: a.is_signer,
             is_writable: a.is_writable,
             lamports: a.lamports(),
-            data: a.try_borrow_data()?.to_vec(),
+            // Skip copying bytecode for executable accounts (e.g., 105KB Associated Token Program)
+            // to avoid exhausting Solana's SBF heap; processor only inspects executable keys.
+            data: if a.executable { Vec::new() } else { a.try_borrow_data()?.to_vec() },
         });
     }
     let now = Clock::get()?.unix_timestamp;
@@ -112,7 +114,7 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
     // Write program state back (only for accounts owned by this program after creates).
     for (i, l) in loaded.iter().enumerate() {
         let a = &accounts[i];
-        if a.owner == program_id && a.is_writable {
+        if !a.executable && a.owner == program_id && a.is_writable {
             let created_token = out.creates.iter().any(|c| c.address == l.key && c.token_account_for.is_some());
             if !created_token {
                 let mut d = a.try_borrow_mut_data()?;
@@ -173,6 +175,54 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
         let after = [(t.source, token_amount(src)?), (t.destination, token_amount(dst)?)];
         let before = [(t.source, before_src), (t.destination, before_dst)];
         verify_deltas(&before, &after, std::slice::from_ref(t)).map_err(to_program_error)?;
+    }
+
+    // SystemProgram lamport transfers (e.g., funding keyless lp_authority PDA for Raydium rent + pool creation fee).
+    for lt in &out.lamport_transfers {
+        let from = find(&lt.from)?;
+        let to = find(&lt.to)?;
+        if !from.is_signer {
+            return Err(ProgramError::MissingRequiredSignature);
+        }
+        let sys = find(&SYSTEM_PROGRAM_ID)?;
+        invoke(
+            &system_instruction::transfer(from.key, to.key, lt.amount),
+            &[from.clone(), to.clone(), sys.clone()],
+        )?;
+    }
+
+    // External CPIs (e.g., pinned Raydium CPMM initialize signed by keyless lp_authority PDA).
+    for cpi in &out.external_cpis {
+        let target_pid = Pubkey::new_from_array(cpi.program_id);
+        let metas: Vec<AccountMeta> = cpi
+            .accounts
+            .iter()
+            .map(|m| {
+                let k = Pubkey::new_from_array(m.key);
+                if m.is_writable {
+                    AccountMeta::new(k, m.is_signer)
+                } else {
+                    AccountMeta::new_readonly(k, m.is_signer)
+                }
+            })
+            .collect();
+        let mut infos: Vec<AccountInfo> = Vec::with_capacity(cpi.accounts.len() + 1);
+        for m in &cpi.accounts {
+            infos.push(find(&m.key)?.clone());
+        }
+        infos.push(find(&cpi.program_id)?.clone());
+        let b = [cpi.signer_bump];
+        let mut seed_refs: Vec<&[u8]> = cpi.signer_seeds.iter().map(|s| s.as_slice()).collect();
+        seed_refs.push(&b);
+        invoke_signed(
+            &SolInstruction {
+                program_id: target_pid,
+                accounts: metas,
+                data: cpi.data.clone(),
+            },
+            &infos,
+            &[&seed_refs],
+        )?;
     }
     Ok(())
 }

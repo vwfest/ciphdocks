@@ -167,6 +167,15 @@ impl World {
             let credited = t.amount - t.amount * self.fee_bps / 10_000;
             set_token_amount(&mut loaded[di], da + credited);
         }
+        for lt in &out.lamport_transfers {
+            let fi = loaded.iter().position(|a| a.key == lt.from).ok_or(Error::MissingAccount)?;
+            let ti = loaded.iter().position(|a| a.key == lt.to).ok_or(Error::MissingAccount)?;
+            if !loaded[fi].is_signer { return Err(Error::NotSigner); }
+            if !loaded[fi].is_writable || !loaded[ti].is_writable { return Err(Error::NotWritable); }
+            if loaded[fi].lamports < lt.amount { return Err(Error::InsufficientFunds); }
+            loaded[fi].lamports -= lt.amount;
+            loaded[ti].lamports = loaded[ti].lamports.checked_add(lt.amount).ok_or(Error::Overflow)?;
+        }
         let mut after = Vec::new();
         for (k, _) in &before {
             let a = loaded.iter().find(|a| a.key == *k).unwrap();

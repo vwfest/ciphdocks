@@ -2,8 +2,9 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { NETWORKS, X402Facilitator, decodePaymentHeader } from "../packages/x402-facilitator/src/index.ts";
+import { NETWORKS, X402Facilitator, BoundedTtlNonceStore, decodePaymentHeader } from "../packages/x402-facilitator/src/index.ts";
 import { COMMIT_MAX_BODY_BYTES, CommitError, buildCommitResponse } from "./commit.mjs";
+import { createPhase2, Phase2Error } from "./phase2.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -51,7 +52,9 @@ class BoundedNonceStore {
   }
 }
 
-const facilitator = new X402Facilitator(new BoundedNonceStore(MAX_NONCES));
+// Bounded capacity + TTL eviction of expired nonces; live nonces are never evicted (fail closed).
+const facilitator = new X402Facilitator(new BoundedTtlNonceStore(MAX_NONCES));
+const phase2 = createPhase2({ facilitator });
 
 function securityHeaders(extra = {}) {
   return {
@@ -280,6 +283,24 @@ async function handleX402Post(req, res, kind) {
     sendJson(res, 400, { error: "invalid_json" });
     return;
   }
+  if (isPlainObject(body) && (body.challenge !== undefined || body.challengeId !== undefined) &&
+      body.requirements === undefined && body.paymentRequirements === undefined) {
+    try {
+      const out = phase2.challengeVerifyOrSettle(body, kind === "settle");
+      sendJson(res, 200, out);
+    } catch (err) {
+      if (err && err.code === "nonce_store_full") {
+        sendJson(res, 503, { error: "capacity_exceeded" });
+        return;
+      }
+      if (err instanceof Phase2Error) {
+        sendJson(res, err.status, { error: err.code });
+        return;
+      }
+      sendJson(res, 400, { error: "invalid_payment" });
+    }
+    return;
+  }
   const extracted = extractPaymentAndRequirements(body);
   if (extracted.error) {
     sendJson(res, 400, { error: extracted.error });
@@ -364,6 +385,58 @@ async function handleCommitPost(req, res) {
   }
 }
 
+
+async function handlePhase2Post(req, res, fn, opts = {}) {
+  const ctype = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  if (ctype !== "application/json" && !(opts.allowEmpty && ctype === "")) {
+    sendJson(res, 415, { error: "unsupported_media_type" });
+    req.resume();
+    return;
+  }
+  if (commitRateLimited(req)) {
+    sendJson(res, 429, { error: "rate_limited" }, { "Retry-After": "60" });
+    req.resume();
+    return;
+  }
+  let raw;
+  try {
+    raw = await readBody(req);
+  } catch (err) {
+    const status = err && err.status === 413 ? 413 : 400;
+    if (!res.headersSent) {
+      sendJson(res, status, { error: status === 413 ? "payload_too_large" : "bad_request" });
+    }
+    return;
+  }
+  let body = null;
+  const text = raw.toString("utf8").trim();
+  if (text !== "") {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      sendJson(res, 400, { error: "invalid_json" });
+      return;
+    }
+  } else if (!opts.allowEmpty) {
+    sendJson(res, 400, { error: "invalid_json" });
+    return;
+  }
+  try {
+    const out = await fn(body);
+    sendJson(res, out.status, out.body);
+  } catch (err) {
+    if (err instanceof Phase2Error) {
+      sendJson(res, err.status, { error: err.code });
+      return;
+    }
+    if (err && err.code === "nonce_store_full") {
+      sendJson(res, 503, { error: "capacity_exceeded" });
+      return;
+    }
+    sendJson(res, 400, { error: "invalid_request" });
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = req.url || "/";
@@ -429,6 +502,82 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       await handleCommitPost(req, res);
+      return;
+    }
+
+
+    if (pathname === "/api/x402/health") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+        return;
+      }
+      sendJson(res, 200, phase2.x402Health());
+      return;
+    }
+
+    if (pathname === "/api/x402/challenge") {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "POST" });
+        return;
+      }
+      await handlePhase2Post(req, res, (body) => {
+        const challenge = phase2.issueChallenge(body ?? {});
+        return {
+          status: 402,
+          body: {
+            x402Version: 2,
+            error: "payment_required",
+            accepts: [{
+              scheme: "exact",
+              network: challenge.network,
+              asset: challenge.asset,
+              payTo: challenge.recipient,
+              maxAmountRequired: challenge.maxAmountMicroUsdc,
+              resource: challenge.resource,
+              maxTimeoutSeconds: challenge.expiresAt - challenge.issuedAt,
+            }],
+            challenge,
+          },
+        };
+      }, { allowEmpty: true });
+      return;
+    }
+
+    if (pathname === "/api/x402/demo") {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "POST" });
+        return;
+      }
+      await handlePhase2Post(req, res, async (body) => ({ status: 200, body: await phase2.demoChallengeFlow(body) }), { allowEmpty: true });
+      return;
+    }
+
+    if ((pathname === "/api/launch-packs" && req.method !== "POST") || pathname === "/api/scouts") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+        return;
+      }
+      sendJson(res, 200, pathname === "/api/launch-packs" ? phase2.launchPackList() : phase2.scoutList());
+      return;
+    }
+
+    const phase2Posts = {
+      "/api/launch-packs": (b) => phase2.launchPackCreate(b),
+      "/api/launch-packs/commit": (b) => phase2.launchPackCommit(b),
+      "/api/launch-packs/reveal": (b) => phase2.launchPackReveal(b),
+      "/api/launch-packs/settle": (b) => phase2.launchPackSettle(b),
+      "/api/launch-packs/demo": (b) => phase2.launchPackDemo(b),
+      "/api/scouts/create": (b) => phase2.scoutCreate(b),
+      "/api/scouts/run": (b) => phase2.scoutRun(b),
+    };
+    if (Object.prototype.hasOwnProperty.call(phase2Posts, pathname) && req.method === "POST") {
+      await handlePhase2Post(req, res, async (body) => ({ status: 200, body: await phase2Posts[pathname](body) }), {
+        allowEmpty: pathname === "/api/launch-packs/demo",
+      });
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(phase2Posts, pathname) && pathname !== "/api/launch-packs") {
+      sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "POST" });
       return;
     }
 

@@ -7,8 +7,9 @@ import { DexSwapWidget } from "./components/DexSwapWidget";
 import { DeploymentBanner } from "./components/DeploymentBanner";
 import { CommitmentBuilder } from "./components/CommitmentBuilder";
 import { WalletBar, useWallets } from "./components/WalletBar";
+import { Phase2Panel } from "./components/Phase2Panel";
 
-type Tab = "launches" | "agents" | "scout" | "swap";
+type Tab = "launches" | "agents" | "scout" | "swap" | "phase2";
 
 interface TourStep {
   tab: Tab;
@@ -91,7 +92,7 @@ export function App() {
       <header className="topbar">
         <div className="brand">
           <strong>CiphDocks</strong>
-          <span className="muted small">Phase 1 · Base + Stellar + Solana</span>
+          <span className="muted small">Phase 1 + 2 · Base + Stellar + Solana</span>
         </div>
         <div className="row gap">
           {tourEnabled && (
@@ -133,6 +134,7 @@ export function App() {
         <button className={tab === "agents" ? "active" : ""} onClick={() => setTab("agents")}>Agent Auctions</button>
         <button className={tab === "scout" ? "active" : ""} onClick={() => setTab("scout")}>Scout Budget</button>
         <button className={tab === "swap" ? "active" : ""} onClick={() => setTab("swap")}>DEX Swap</button>
+        <button className={tab === "phase2" ? "active" : ""} onClick={() => setTab("phase2")}>Phase 2</button>
       </nav>
 
       {tourEnabled && !tourPaused && (
@@ -150,6 +152,7 @@ export function App() {
         {tab === "agents" && <ReverseAuctionPanel chain={chain} />}
         {tab === "scout" && <ScoutBudgetPanel chain={chain} />}
         {tab === "swap" && <DexSwapWidget chain={chain} />}
+        {tab === "phase2" && <Phase2Panel />}
       </main>
 
       <footer className="footer">

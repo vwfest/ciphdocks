@@ -24,6 +24,7 @@ export interface EvmPaymentPayload {
   scheme: "exact";
   network: "eip155:8453" | "eip155:84532";
   asset: string;
+  challengeId?: string;
   payload: {
     authorization: EvmEip3009Authorization;
     signature: string;
@@ -45,13 +46,38 @@ export interface StellarPaymentPayload {
   scheme: "exact";
   network: "stellar:pubnet" | "stellar:testnet";
   asset: string;
+  challengeId?: string;
   payload: {
     authorization: StellarAuthorization;
     signatureHex: string;
   };
 }
 
-export type X402PaymentPayload = EvmPaymentPayload | StellarPaymentPayload;
+/** Solana Devnet x402 authorization: Ed25519 signature over a domain-separated,
+ *  length-delimited message that also binds the CiphDocks program ID. */
+export interface SolanaAuthorization {
+  from: string;          // payer label (base58 pubkey recommended)
+  to: string;            // recipient
+  value: string;         // integer micro-USDC
+  validAfter: number;
+  validBefore: number;
+  nonce: string;         // 0x-prefixed 32-byte hex
+  publicKeyDerHex: string;
+}
+
+export interface SolanaPaymentPayload {
+  x402Version: 2;
+  scheme: "exact";
+  network: "solana:devnet";
+  asset: string;
+  challengeId?: string;
+  payload: {
+    authorization: SolanaAuthorization;
+    signatureHex: string;
+  };
+}
+
+export type X402PaymentPayload = EvmPaymentPayload | StellarPaymentPayload | SolanaPaymentPayload;
 
 export interface VerifyResult {
   valid: boolean;
@@ -60,6 +86,7 @@ export interface VerifyResult {
   amount?: bigint;
   network?: X402Network;
   nonceKey?: string;
+  challengeId?: string;
 }
 
 export interface SettleResult {
@@ -69,4 +96,5 @@ export interface SettleResult {
   payer?: string;
   amount?: bigint;
   network?: X402Network;
+  challengeId?: string;
 }

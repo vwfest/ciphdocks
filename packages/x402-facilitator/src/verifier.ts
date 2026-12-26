@@ -1,11 +1,13 @@
 import { createHash, createPublicKey, verify as cryptoVerify, sign as cryptoSign } from "node:crypto";
 import { ethers } from "ethers";
-import { getNetworkConfig } from "./networks.ts";
+import { getNetworkConfig, SOLANA_DEVNET_PROGRAM_ID } from "./networks.ts";
 import type {
   EvmEip3009Authorization,
   EvmPaymentPayload,
   PaymentRequirements,
   SettleResult,
+  SolanaAuthorization,
+  SolanaPaymentPayload,
   StellarAuthorization,
   StellarPaymentPayload,
   VerifyResult,
@@ -24,11 +26,25 @@ const EIP3009_TYPES = {
 };
 
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
-const UINT_RE = /^[0-9]+$/;
+// Canonical unsigned integer: no sign, no leading zeros, no exponent, no decimal point.
+const CANON_UINT_RE = /^(0|[1-9][0-9]{0,19})$/;
+const HEX_RE = /^[0-9a-fA-F]*$/;
+const U64_MAX = (1n << 64n) - 1n;
+const ED25519_SPKI_PREFIX = "302a300506032b6570032100";
+/** Largest authorization validity window accepted (seconds). Bounds replay-registry retention. */
+export const MAX_AUTH_WINDOW_SECONDS = 3600;
+/** Tolerance for clocks that run slightly ahead (seconds). */
+export const MAX_FUTURE_SKEW_SECONDS = 30;
+
+const SECP256K1_HALF_N = ethers.Signature.from({
+  r: "0x" + "00".repeat(32),
+  s: "0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0",
+  v: 27,
+}).s;
 
 export interface NonceStore {
   has(key: string): boolean;
-  add(key: string): void;
+  add(key: string, expiresAt?: number): void;
 }
 
 export class MemoryNonceStore implements NonceStore {
@@ -40,6 +56,60 @@ export class MemoryNonceStore implements NonceStore {
     this.seen.add(key);
   }
   size(): number {
+    return this.seen.size;
+  }
+}
+
+/**
+ * Single-use nonce registry with TTL eviction and a hard capacity.
+ * Expired entries are pruned; if the registry is still full of live entries,
+ * new settlements are refused (fail closed) rather than evicting a live nonce,
+ * because evicting a live nonce would re-open a replay window.
+ */
+export class BoundedTtlNonceStore implements NonceStore {
+  private readonly seen = new Map<string, number>();
+  readonly limit: number;
+  readonly defaultTtlSeconds: number;
+  private clock: () => number;
+
+  constructor(limit = 10_000, defaultTtlSeconds = MAX_AUTH_WINDOW_SECONDS + 60, clock?: () => number) {
+    this.limit = limit;
+    this.defaultTtlSeconds = defaultTtlSeconds;
+    this.clock = clock ?? (() => Math.floor(Date.now() / 1000));
+  }
+
+  private prune(now: number): void {
+    for (const [k, exp] of this.seen) {
+      if (exp <= now) this.seen.delete(k);
+    }
+  }
+
+  has(key: string): boolean {
+    const exp = this.seen.get(key);
+    if (exp == null) return false;
+    if (exp <= this.clock()) {
+      this.seen.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  add(key: string, expiresAt?: number): void {
+    const now = this.clock();
+    this.prune(now);
+    if (!this.seen.has(key) && this.seen.size >= this.limit) {
+      const err = new Error("nonce_store_full") as Error & { code?: string };
+      err.code = "nonce_store_full";
+      throw err;
+    }
+    const exp = typeof expiresAt === "number" && Number.isFinite(expiresAt)
+      ? Math.max(expiresAt, now + 1)
+      : now + this.defaultTtlSeconds;
+    this.seen.set(key, exp);
+  }
+
+  size(): number {
+    this.prune(this.clock());
     return this.seen.size;
   }
 }
@@ -114,24 +184,105 @@ export function signStellarPayment(
   };
 }
 
-function parseAmount(raw: string): bigint | null {
-  if (!UINT_RE.test(raw)) return null;
+export function canonicalSolanaAuthBytes(asset: string, auth: SolanaAuthorization): Buffer {
+  const msg = JSON.stringify([
+    "ciphdocks-x402-solana-v1",
+    "solana:devnet",
+    900,
+    SOLANA_DEVNET_PROGRAM_ID,
+    asset,
+    auth.from,
+    auth.to,
+    auth.value,
+    auth.validAfter,
+    auth.validBefore,
+    auth.nonce.toLowerCase(),
+    auth.publicKeyDerHex.toLowerCase(),
+  ]);
+  return Buffer.from(msg, "utf8");
+}
+
+export function signSolanaPayment(
+  privateKey: ReturnType<typeof import("node:crypto").createPrivateKey>,
+  auth: SolanaAuthorization
+): SolanaPaymentPayload {
+  const cfg = getNetworkConfig("solana:devnet")!;
+  const sig = cryptoSign(null, canonicalSolanaAuthBytes(cfg.usdcAsset, auth), privateKey);
+  return {
+    x402Version: 2,
+    scheme: "exact",
+    network: "solana:devnet",
+    asset: cfg.usdcAsset,
+    payload: { authorization: auth, signatureHex: sig.toString("hex") },
+  };
+}
+
+/** Parse a canonical positive micro-USDC amount that fits in u64. */
+export function parseMicroUsdc(raw: unknown): bigint | null {
+  if (typeof raw !== "string" || !CANON_UINT_RE.test(raw)) return null;
+  const v = BigInt(raw);
+  if (v <= 0n || v > U64_MAX) return null;
+  return v;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function isSafeTime(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+function ed25519KeyFromDerHex(derHex: unknown) {
+  if (typeof derHex !== "string" || derHex.length !== 88 || !HEX_RE.test(derHex)) return null;
+  if (!derHex.toLowerCase().startsWith(ED25519_SPKI_PREFIX)) return null;
   try {
-    const v = BigInt(raw);
-    return v > 0n ? v : null;
+    const key = createPublicKey({ key: Buffer.from(derHex, "hex"), format: "der", type: "spki" });
+    if (key.asymmetricKeyType !== "ed25519") return null;
+    return key;
   } catch {
     return null;
   }
 }
 
+function verifyEd25519(key: ReturnType<typeof createPublicKey>, data: Buffer, sigHex: unknown): boolean {
+  if (typeof sigHex !== "string" || sigHex.length !== 128 || !HEX_RE.test(sigHex)) return false;
+  try {
+    return cryptoVerify(null, data, key, Buffer.from(sigHex, "hex"));
+  } catch {
+    return false;
+  }
+}
+
+export interface VerifyOptions {
+  nowSeconds?: number;
+  nonceStore?: NonceStore;
+  /** When set, the payment must carry this challengeId and match the challenge exactly. */
+  challenge?: {
+    challengeId: string;
+    network: string;
+    asset: string;
+    recipient: string;
+    amountMicroUsdc: string;
+    nonce: string;
+    expiresAt: number;
+  };
+}
+
 export function verifyX402Payment(
   payment: X402PaymentPayload,
   requirements: PaymentRequirements,
-  options?: { nowSeconds?: number; nonceStore?: NonceStore }
+  options?: VerifyOptions
 ): VerifyResult {
   const now = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (!isPlainObject(payment) || !isPlainObject(requirements)) {
+    return { valid: false, reason: "invalid_payment" };
+  }
   if (payment.x402Version !== 2 || payment.scheme !== "exact" || requirements.scheme !== "exact") {
     return { valid: false, reason: "unsupported_scheme_or_version" };
+  }
+  if (typeof payment.network !== "string" || typeof payment.asset !== "string" || typeof requirements.asset !== "string") {
+    return { valid: false, reason: "invalid_payment" };
   }
   const cfg = getNetworkConfig(payment.network);
   if (!cfg || payment.network !== requirements.network) {
@@ -142,102 +293,176 @@ export function verifyX402Payment(
     return { valid: false, reason: "asset_mismatch" };
   }
 
-  const requiredAmount = parseAmount(requirements.maxAmountRequired);
+  const requiredAmount = parseMicroUsdc(requirements.maxAmountRequired);
   if (requiredAmount == null) {
     return { valid: false, reason: "invalid_required_amount" };
   }
 
-  if (cfg.kind === "evm" && (payment.network === "eip155:8453" || payment.network === "eip155:84532")) {
+  const challenge = options?.challenge;
+  if (challenge) {
+    if (payment.challengeId !== challenge.challengeId) {
+      return { valid: false, reason: "challenge_mismatch" };
+    }
+    if (challenge.network !== payment.network) return { valid: false, reason: "network_mismatch" };
+    if (challenge.asset.toLowerCase() !== cfg.usdcAsset.toLowerCase()) return { valid: false, reason: "asset_mismatch" };
+    if (challenge.amountMicroUsdc !== requirements.maxAmountRequired) {
+      return { valid: false, reason: "challenge_amount_mismatch" };
+    }
+    if (now >= challenge.expiresAt) return { valid: false, reason: "challenge_expired" };
+  } else if (payment.challengeId !== undefined) {
+    // A payment bound to a challenge must be verified against that challenge.
+    return { valid: false, reason: "challenge_required" };
+  }
+
+  const checkCommon = (
+    auth: { to: unknown; value: unknown; validAfter: unknown; validBefore: unknown; nonce: unknown },
+    recipientMatches: boolean
+  ): { reason?: string; amount?: bigint } => {
+    if (typeof auth.nonce !== "string" || !BYTES32_RE.test(auth.nonce)) return { reason: "invalid_nonce" };
+    if (!recipientMatches) return { reason: "recipient_mismatch" };
+    if (challenge) {
+      const rcptEq = cfg.kind === "evm"
+        ? String(auth.to).toLowerCase() === challenge.recipient.toLowerCase()
+        : auth.to === challenge.recipient;
+      if (!rcptEq) return { reason: "recipient_mismatch" };
+      if ((auth.nonce as string).toLowerCase() !== challenge.nonce.toLowerCase()) {
+        return { reason: "challenge_nonce_mismatch" };
+      }
+    }
+    if (typeof auth.value !== "string" || !CANON_UINT_RE.test(auth.value)) return { reason: "invalid_amount" };
+    const amount = BigInt(auth.value);
+    if (amount <= 0n) return { reason: "invalid_amount" };
+    if (amount > U64_MAX) return { reason: "amount_overflow" };
+    if (amount < requiredAmount) return { reason: "insufficient_amount" };
+    // scheme "exact": paying more than required is rejected (no silent overcharge).
+    if (amount > requiredAmount) return { reason: "amount_not_exact" };
+    if (!isSafeTime(auth.validAfter) || !isSafeTime(auth.validBefore)) return { reason: "invalid_time" };
+    if (auth.validBefore <= auth.validAfter) return { reason: "invalid_time" };
+    if (auth.validBefore - auth.validAfter > MAX_AUTH_WINDOW_SECONDS + MAX_FUTURE_SKEW_SECONDS + 60) {
+      return { reason: "validity_window_too_long" };
+    }
+    if (auth.validAfter > now + MAX_FUTURE_SKEW_SECONDS) return { reason: "future_skew" };
+    if (now < auth.validAfter) return { reason: "not_yet_valid" };
+    if (now >= auth.validBefore) return { reason: "expired" };
+    if (challenge && auth.validBefore > challenge.expiresAt + MAX_FUTURE_SKEW_SECONDS) {
+      return { reason: "exceeds_challenge_expiry" };
+    }
+    return { amount };
+  };
+
+  if (cfg.kind === "evm") {
     const evmPayment = payment as EvmPaymentPayload;
     const auth = evmPayment.payload?.authorization;
-    if (!auth || !evmPayment.payload?.signature) return { valid: false, reason: "missing_payload" };
-    if (!BYTES32_RE.test(auth.nonce)) return { valid: false, reason: "invalid_nonce" };
+    if (!isPlainObject(auth) || typeof evmPayment.payload?.signature !== "string") {
+      return { valid: false, reason: "missing_payload" };
+    }
+    if (typeof auth.from !== "string" || typeof auth.to !== "string" || typeof requirements.payTo !== "string") {
+      return { valid: false, reason: "invalid_address" };
+    }
     if (!ethers.isAddress(auth.from) || !ethers.isAddress(auth.to) || !ethers.isAddress(requirements.payTo)) {
       return { valid: false, reason: "invalid_address" };
     }
-    if (auth.to.toLowerCase() !== requirements.payTo.toLowerCase()) {
-      return { valid: false, reason: "recipient_mismatch" };
+    if (typeof auth.nonce !== "string" || !BYTES32_RE.test(auth.nonce)) return { valid: false, reason: "invalid_nonce" };
+
+    // Authenticate first so any tampered field is reported as an invalid signature.
+    let recovered: string;
+    try {
+      const sig = ethers.Signature.from(evmPayment.payload.signature);
+      if (BigInt(sig.s) > BigInt(SECP256K1_HALF_N)) {
+        return { valid: false, reason: "malleable_signature" };
+      }
+      if (sig.v !== 27 && sig.v !== 28) return { valid: false, reason: "invalid_signature" };
+      const domain = eip3009Domain(payment.network as "eip155:8453" | "eip155:84532");
+      recovered = ethers.verifyTypedData(domain, EIP3009_TYPES, auth, sig.serialized);
+      if (recovered.toLowerCase() !== auth.from.toLowerCase()) {
+        return { valid: false, reason: "invalid_signature" };
+      }
+    } catch {
+      return { valid: false, reason: "invalid_signature" };
     }
-    const amount = parseAmount(auth.value);
-    if (amount == null || amount < requiredAmount) {
-      return { valid: false, reason: "insufficient_amount" };
-    }
-    if (now < auth.validAfter) return { valid: false, reason: "not_yet_valid" };
-    if (now >= auth.validBefore) return { valid: false, reason: "expired" };
+
+    const c = checkCommon(auth, auth.to.toLowerCase() === requirements.payTo.toLowerCase());
+    if (c.reason) return { valid: false, reason: c.reason };
 
     const nonceKey = `${payment.network}:${auth.from.toLowerCase()}:${auth.nonce.toLowerCase()}`;
     if (options?.nonceStore?.has(nonceKey)) {
       return { valid: false, reason: "nonce_replayed" };
     }
-
-    try {
-      const domain = eip3009Domain(payment.network);
-      const recovered = ethers.verifyTypedData(domain, EIP3009_TYPES, auth, evmPayment.payload.signature);
-      if (recovered.toLowerCase() !== auth.from.toLowerCase()) {
-        return { valid: false, reason: "invalid_signature" };
-      }
-      return { valid: true, payer: recovered, amount, network: payment.network, nonceKey };
-    } catch {
-      return { valid: false, reason: "invalid_signature" };
-    }
+    return { valid: true, payer: recovered, amount: c.amount, network: payment.network, nonceKey, challengeId: challenge?.challengeId };
   }
 
-  if (cfg.kind === "stellar" && (payment.network === "stellar:pubnet" || payment.network === "stellar:testnet")) {
-    const stPayment = payment as StellarPaymentPayload;
+  if (cfg.kind === "stellar" || cfg.kind === "solana") {
+    const stPayment = payment as StellarPaymentPayload | SolanaPaymentPayload;
     const auth = stPayment.payload?.authorization;
-    if (!auth || !stPayment.payload?.signatureHex) return { valid: false, reason: "missing_payload" };
-    if (!BYTES32_RE.test(auth.nonce)) return { valid: false, reason: "invalid_nonce" };
-    if (auth.to !== requirements.payTo) return { valid: false, reason: "recipient_mismatch" };
-    const amount = parseAmount(auth.value);
-    if (amount == null || amount < requiredAmount) {
-      return { valid: false, reason: "insufficient_amount" };
+    if (!isPlainObject(auth) || typeof stPayment.payload?.signatureHex !== "string") {
+      return { valid: false, reason: "missing_payload" };
     }
-    if (now < auth.validAfter) return { valid: false, reason: "not_yet_valid" };
-    if (now >= auth.validBefore) return { valid: false, reason: "expired" };
+    if (typeof auth.from !== "string" || typeof auth.to !== "string" || typeof requirements.payTo !== "string" ||
+        auth.from.length === 0 || auth.from.length > 128 || auth.to.length > 128) {
+      return { valid: false, reason: "invalid_address" };
+    }
+    if (typeof auth.nonce !== "string" || !BYTES32_RE.test(auth.nonce)) return { valid: false, reason: "invalid_nonce" };
+    const pubKey = ed25519KeyFromDerHex(auth.publicKeyDerHex);
+    if (!pubKey) return { valid: false, reason: "invalid_public_key" };
+    const data = cfg.kind === "stellar"
+      ? canonicalStellarAuthBytes(payment.network as "stellar:pubnet" | "stellar:testnet", payment.asset, auth as StellarAuthorization)
+      : canonicalSolanaAuthBytes(payment.asset, auth as SolanaAuthorization);
+    if (!verifyEd25519(pubKey, data, stPayment.payload.signatureHex)) {
+      return { valid: false, reason: "invalid_signature" };
+    }
 
-    const nonceKey = `${payment.network}:${auth.from}:${auth.nonce.toLowerCase()}`;
+    const c = checkCommon(auth, auth.to === requirements.payTo);
+    if (c.reason) return { valid: false, reason: c.reason };
+
+    // Key the replay registry by the signing key, not the free-form "from" label,
+    // so relabelling "from" cannot mint a fresh nonce identity.
+    const keyId = createHash("sha256").update(String(auth.publicKeyDerHex).toLowerCase()).digest("hex");
+    const nonceKey = `${payment.network}:${keyId}:${auth.nonce.toLowerCase()}`;
     if (options?.nonceStore?.has(nonceKey)) {
       return { valid: false, reason: "nonce_replayed" };
     }
-
-    try {
-      const pubKey = createPublicKey({
-        key: Buffer.from(auth.publicKeyDerHex, "hex"),
-        format: "der",
-        type: "spki",
-      });
-      const data = canonicalStellarAuthBytes(payment.network, payment.asset, auth);
-      const sigBuf = Buffer.from(stPayment.payload.signatureHex, "hex");
-      const ok = cryptoVerify(null, data, pubKey, sigBuf);
-      if (!ok) return { valid: false, reason: "invalid_signature" };
-      return { valid: true, payer: auth.from, amount, network: payment.network, nonceKey };
-    } catch {
-      return { valid: false, reason: "invalid_signature" };
-    }
+    return { valid: true, payer: auth.from, amount: c.amount, network: payment.network, nonceKey, challengeId: challenge?.challengeId };
   }
 
   return { valid: false, reason: "unsupported_network" };
 }
 
 export class X402Facilitator {
-  private readonly nonces: NonceStore;
+  readonly nonces: NonceStore;
   private readonly settlements = new Map<string, SettleResult>();
+  private readonly settlementOrder: string[] = [];
+  private readonly maxSettlements: number;
 
-  constructor(nonceStore: NonceStore = new MemoryNonceStore()) {
+  constructor(nonceStore: NonceStore = new MemoryNonceStore(), maxSettlements = 10_000) {
     this.nonces = nonceStore;
+    this.maxSettlements = maxSettlements;
   }
 
-  verify(payment: X402PaymentPayload, requirements: PaymentRequirements, nowSeconds?: number): VerifyResult {
-    return verifyX402Payment(payment, requirements, { nowSeconds, nonceStore: this.nonces });
+  verify(
+    payment: X402PaymentPayload,
+    requirements: PaymentRequirements,
+    nowSeconds?: number,
+    challenge?: VerifyOptions["challenge"]
+  ): VerifyResult {
+    return verifyX402Payment(payment, requirements, { nowSeconds, nonceStore: this.nonces, challenge });
   }
 
-  settle(payment: X402PaymentPayload, requirements: PaymentRequirements, nowSeconds?: number): SettleResult {
-    const v = this.verify(payment, requirements, nowSeconds);
+  settle(
+    payment: X402PaymentPayload,
+    requirements: PaymentRequirements,
+    nowSeconds?: number,
+    challenge?: VerifyOptions["challenge"]
+  ): SettleResult {
+    const v = this.verify(payment, requirements, nowSeconds, challenge);
     if (!v.valid || !v.nonceKey) {
       return { settled: false, reason: v.reason ?? "verification_failed" };
     }
-    this.nonces.add(v.nonceKey);
-    const txRef = "0x" + createHash("sha256").update(v.nonceKey + ":" + (v.amount ?? 0n).toString()).digest("hex");
+    const auth = (payment as EvmPaymentPayload).payload.authorization;
+    // Retain the nonce until the authorization can no longer be valid.
+    this.nonces.add(v.nonceKey, auth.validBefore + MAX_FUTURE_SKEW_SECONDS + 1);
+    const txRef = "0x" + createHash("sha256")
+      .update(JSON.stringify(["ciphdocks-x402-settlement-v1", v.nonceKey, (v.amount ?? 0n).toString(), v.challengeId ?? ""]))
+      .digest("hex");
     const res: SettleResult = {
       settled: true,
       txRef,
@@ -245,7 +470,13 @@ export class X402Facilitator {
       amount: v.amount,
       network: v.network,
     };
+    if (v.challengeId) res.challengeId = v.challengeId;
     this.settlements.set(txRef, res);
+    this.settlementOrder.push(txRef);
+    while (this.settlementOrder.length > this.maxSettlements) {
+      const old = this.settlementOrder.shift();
+      if (old) this.settlements.delete(old);
+    }
     return res;
   }
 
@@ -260,7 +491,9 @@ export function encodePaymentHeader(payload: X402PaymentPayload): string {
 
 export function decodePaymentHeader(header: string): X402PaymentPayload | null {
   try {
-    return JSON.parse(Buffer.from(header, "base64url").toString("utf8")) as X402PaymentPayload;
+    if (typeof header !== "string" || header.length > 16_384) return null;
+    const parsed = JSON.parse(Buffer.from(header, "base64url").toString("utf8"));
+    return isPlainObject(parsed) ? (parsed as unknown as X402PaymentPayload) : null;
   } catch {
     return null;
   }

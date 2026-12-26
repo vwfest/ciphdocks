@@ -321,9 +321,20 @@ pub fn process(
     match ix {
         Instruction::Initialize { pause_authority } => initialize(&mut ctx, pause_authority)?,
         Instruction::SetPauseNew { paused } => set_pause(&mut ctx, paused)?,
-        Instruction::CreateForwardLaunch { sale_supply, max_budget, commit_deadline, reveal_deadline } => {
-            create_forward(&mut ctx, sale_supply, max_budget, commit_deadline, reveal_deadline)?
-        }
+        Instruction::CreateForwardLaunch {
+            sale_supply,
+            max_budget,
+            commit_deadline,
+            reveal_deadline,
+            min_raise_quote_amount,
+        } => create_forward(
+            &mut ctx,
+            sale_supply,
+            max_budget,
+            commit_deadline,
+            reveal_deadline,
+            min_raise_quote_amount,
+        )?,
         Instruction::CreateReverseAuction { max_budget, commit_deadline, reveal_deadline } => {
             create_reverse(&mut ctx, max_budget, commit_deadline, reveal_deadline)?
         }
@@ -379,6 +390,7 @@ pub fn process(
             agent_spender,
             epoch_duration_secs,
             epoch_spend_cap,
+            min_raise_quote_amount,
         } => create_fair_launch_atomic(
             &mut ctx,
             sale_supply,
@@ -390,6 +402,7 @@ pub fn process(
             agent_spender,
             epoch_duration_secs,
             epoch_spend_cap,
+            min_raise_quote_amount,
         )?,
     }
     Ok(ctx.out)
@@ -481,6 +494,8 @@ fn blank_auction(id: u64, kind: Kind, creator: Pubkey, bump: u8, vault_bump: u8)
         creator_settled: false,
         clearing_done: false,
         bidders: vec![ZERO_KEY; 64],
+        min_raise_quote_amount: 0,
+        layout_v2: true,
     }
 }
 
@@ -490,6 +505,7 @@ fn create_forward(
     max_budget: u64,
     commit_deadline: i64,
     reveal_deadline: i64,
+    min_raise_quote_amount: u64,
 ) -> Result<(), Error> {
     // 0 seller(s,w), 1 config(w), 2 auction(w), 3 vault(w), 4 launch_vault(w),
     // 5 seller_launch_ata, 6 launch_mint, 7 usdc_mint, 8 token_program, 9 system_program
@@ -514,7 +530,7 @@ fn create_forward(
     }
     let id = next_auction_id(ctx)?;
     let bump = ctx.fresh_pda(2, &[SEED_AUCTION, &id.to_le_bytes()])?;
-    ctx.create(2, vec![SEED_AUCTION.to_vec(), id.to_le_bytes().to_vec()], bump, AUCTION_LEN, None);
+    ctx.create(2, vec![SEED_AUCTION.to_vec(), id.to_le_bytes().to_vec()], bump, AUCTION_LEN_V2, None);
     let (auction_key, _) = auction_pda(ctx.program_id, id);
     let vault_bump = create_vault(ctx, 3, SEED_VAULT, id, circle_devnet_usdc_mint(), auction_key)?;
     create_vault(ctx, 4, SEED_LAUNCH_VAULT, id, launch_mint, auction_key)?;
@@ -534,6 +550,7 @@ fn create_forward(
     a.commit_deadline = commit_deadline;
     a.reveal_deadline = reveal_deadline;
     a.cancel_after = cancel_after;
+    a.min_raise_quote_amount = min_raise_quote_amount;
     ctx.store(2, a.encode());
     Ok(())
 }
@@ -556,7 +573,7 @@ fn create_reverse(ctx: &mut Ctx, max_budget: u64, commit_deadline: i64, reveal_d
     }
     let id = next_auction_id(ctx)?;
     let bump = ctx.fresh_pda(2, &[SEED_AUCTION, &id.to_le_bytes()])?;
-    ctx.create(2, vec![SEED_AUCTION.to_vec(), id.to_le_bytes().to_vec()], bump, AUCTION_LEN, None);
+    ctx.create(2, vec![SEED_AUCTION.to_vec(), id.to_le_bytes().to_vec()], bump, AUCTION_LEN_V2, None);
     let (auction_key, _) = auction_pda(ctx.program_id, id);
     let vault_bump = create_vault(ctx, 3, SEED_VAULT, id, circle_devnet_usdc_mint(), auction_key)?;
     let src_key = ctx.get(4)?.key;
@@ -735,8 +752,8 @@ fn clear_auction(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
     match a.kind {
         Kind::ForwardLaunch => {
             ctx.vault(4, auction_id, &a, true)?;
-            clear_forward(ctx, &mut a, &bids)?;
-            a.status = Status::Cleared;
+            let graduated = clear_forward(ctx, &mut a, &bids)?;
+            a.status = if graduated { Status::Cleared } else { Status::Cancelled };
         }
         Kind::ReverseAgent => {
             let mut winner: Option<(Pubkey, u64)> = None;
@@ -770,7 +787,12 @@ fn clear_auction(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
     Ok(())
 }
 
-fn clear_forward(ctx: &mut Ctx, a: &mut Auction, bids: &[(usize, Bid)]) -> Result<(), Error> {
+/// Clears a ForwardLaunch auction using uniform pro-rata allocation and ceiling-rounded payment.
+/// Returns `Ok(true)` if the auction graduates (`raised >= min_raise_quote_amount` or no floor),
+/// or `Ok(false)` if actual collected USDC falls below `min_raise_quote_amount`, in which case
+/// all bid allocations/payments are zeroed so the auction winds down to `Status::Cancelled` with
+/// 100% permissionless bidder USDC refunds and zero creator USDC payout.
+fn clear_forward(ctx: &mut Ctx, a: &mut Auction, bids: &[(usize, Bid)]) -> Result<bool, Error> {
     let supply = a.sale_supply;
     let supply_u128 = supply as u128;
     if supply == 0 {
@@ -799,7 +821,7 @@ fn clear_forward(ctx: &mut Ctx, a: &mut Auction, bids: &[(usize, Bid)]) -> Resul
         a.clearing_price = 0;
         a.raised = 0;
         a.sold = 0;
-        return Ok(());
+        return Ok(a.min_raise_quote_amount == 0);
     }
 
     // Uniform pro-rata allocation and ceiling-rounded payment at the exact uniform clearing price:
@@ -811,6 +833,7 @@ fn clear_forward(ctx: &mut Ctx, a: &mut Auction, bids: &[(usize, Bid)]) -> Resul
     //   - tokens_i > 0 => pay_i >= 1 (zero free-token dust drain)
     let mut sold: u64 = 0;
     let mut raised: u64 = 0;
+    let mut computed: Vec<(usize, Bid)> = Vec::with_capacity(bids.len());
     for (idx, b0) in bids.iter() {
         let mut b = b0.clone();
         let (tokens, pay) = if b.revealed {
@@ -844,13 +867,33 @@ fn clear_forward(ctx: &mut Ctx, a: &mut Auction, bids: &[(usize, Bid)]) -> Resul
         };
         b.allocation = tokens;
         b.payment = pay;
-        ctx.writable(*idx)?;
-        ctx.store(*idx, b.encode());
         sold = sold.checked_add(tokens).ok_or(Error::Overflow)?;
         raised = raised.checked_add(pay).ok_or(Error::Overflow)?;
+        computed.push((*idx, b));
     }
     if sold > supply {
         return Err(Error::Overflow);
+    }
+
+    // On-chain graduation floor: compare TRUE collected USDC (`raised`, post-rounding) against
+    // `min_raise_quote_amount`. If below floor, zero out allocations/payments and wind down cleanly
+    // to `Status::Cancelled` so every bidder gets 100% permissionless USDC refund and creator gets 0 USDC.
+    if a.min_raise_quote_amount > 0 && raised < a.min_raise_quote_amount {
+        for (idx, mut b) in computed {
+            b.allocation = 0;
+            b.payment = 0;
+            ctx.writable(idx)?;
+            ctx.store(idx, b.encode());
+        }
+        a.clearing_price = 0;
+        a.raised = 0;
+        a.sold = 0;
+        return Ok(false);
+    }
+
+    for (idx, b) in computed {
+        ctx.writable(idx)?;
+        ctx.store(idx, b.encode());
     }
 
     let clearing = if sold == 0 {
@@ -866,7 +909,7 @@ fn clear_forward(ctx: &mut Ctx, a: &mut Auction, bids: &[(usize, Bid)]) -> Resul
     a.clearing_price = clearing;
     a.raised = raised;
     a.sold = sold;
-    Ok(())
+    Ok(true)
 }
 
 fn emergency_cancel(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
@@ -916,9 +959,12 @@ fn credit_add(ctx: &mut Ctx, i: usize, auction_id: u64, owner: &Pubkey, mint: &P
     Ok(())
 }
 
+/// Permissionless push-capable bid settlement: either the bidder OR any third-party
+/// crank/creator may sign as rent payer (index 0) to materialize `bid.bidder`'s pull/push
+/// Credit PDAs. Credits are strictly seeded and owned by `bid.bidder` (never the caller).
 fn settle_bid(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
-    // 0 bidder(s,w), 1 config, 2 auction, 3 bid(w), 4 credit_usdc(w), 5 credit_launch(w) [forward only], 6 system_program
-    let bidder = ctx.signer(0)?;
+    // 0 payer(s,w), 1 config, 2 auction, 3 bid(w), 4 credit_usdc(w), 5 credit_launch(w) [forward only], 6 system_program
+    let _payer = ctx.signer(0)?;
     ctx.writable(0)?;
     ctx.writable(3)?;
     let c = ctx.config(1)?;
@@ -927,10 +973,11 @@ fn settle_bid(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
     if a.status == Status::Open {
         return Err(Error::WrongStatus);
     }
-    let mut b = load_bid(ctx, 3, auction_id, Some(&bidder))?;
+    let mut b = load_bid(ctx, 3, auction_id, None)?;
     if b.settled {
         return Err(Error::NotSettled);
     }
+    let bidder = b.bidder;
     let (usdc_credit, launch_credit) = if a.status == Status::Cancelled {
         (b.escrowed, 0)
     } else {
@@ -975,6 +1022,9 @@ fn settle_creator(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
         (Status::Cancelled, Kind::ForwardLaunch) => (0, a.sale_supply),
         (Status::Cancelled, Kind::ReverseAgent) => (a.max_budget, 0),
         (Status::Cleared, Kind::ForwardLaunch) => {
+            if a.min_raise_quote_amount > 0 && a.raised < a.min_raise_quote_amount {
+                return Err(Error::WrongStatus);
+            }
             (a.raised, a.sale_supply.checked_sub(a.sold).ok_or(Error::Overflow)?)
         }
         (Status::Cleared, Kind::ReverseAgent) => (a.max_budget.checked_sub(a.winning_bid).ok_or(Error::Overflow)?, 0),
@@ -989,10 +1039,12 @@ fn settle_creator(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Pull claim / withdraw / refund. Never checks the pause flag.
+/// Permissionless push-capable claim / withdraw / refund. Never checks the pause flag.
+/// Either `credit.owner` or any third-party caller/crank (signer at index 0) may push
+/// funds out of the escrow vault strictly to an SPL Token account owned by `credit.owner`.
 fn claim(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
-    // 0 owner(s), 1 config, 2 auction, 3 credit(w), 4 vault, 5 launch_vault, 6 destination(w), 7 mint, 8 token_program
-    let owner = ctx.signer(0)?;
+    // 0 caller(s), 1 config, 2 auction, 3 credit(w), 4 vault, 5 launch_vault, 6 destination(w), 7 mint, 8 token_program
+    let _caller = ctx.signer(0)?;
     ctx.writable(3)?;
     ctx.writable(6)?;
     let c = ctx.config(1)?;
@@ -1004,9 +1056,10 @@ fn claim(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
     ctx.program_owned(3)?;
     let cacc = ctx.get(3)?;
     let mut credit = Credit::decode(&cacc.data).map_err(|_| Error::NothingToClaim)?;
-    if credit.auction_id != auction_id || credit.owner != owner {
+    if credit.auction_id != auction_id {
         return Err(Error::Unauthorized);
     }
+    let owner = credit.owner;
     verify_pda(
         &cacc.key,
         &[SEED_CREDIT, &auction_id.to_le_bytes(), &owner, &credit.mint],
@@ -1637,6 +1690,7 @@ fn create_fair_launch_atomic(
     agent_spender: Pubkey,
     epoch_duration_secs: i64,
     epoch_spend_cap: u64,
+    min_raise_quote_amount: u64,
 ) -> Result<(), Error> {
     // 0 seller(s,w), 1 config(w), 2 auction(w), 3 vault(w), 4 launch_vault(w),
     // 5 treasury(w), 6 treasury_vault(w), 7 seller_launch_ata(w),
@@ -1700,7 +1754,7 @@ fn create_fair_launch_atomic(
     // Create ForwardLaunch Auction PDA + USDC vault + Launch token vault
     let auction_bump = ctx.fresh_pda(2, &[SEED_AUCTION, &id_le])?;
     let auction_key = ctx.get(2)?.key;
-    ctx.create(2, vec![SEED_AUCTION.to_vec(), id_le.to_vec()], auction_bump, AUCTION_LEN, None);
+    ctx.create(2, vec![SEED_AUCTION.to_vec(), id_le.to_vec()], auction_bump, AUCTION_LEN_V2, None);
     let vault_bump = create_vault(ctx, 3, SEED_VAULT, id, circle_devnet_usdc_mint(), auction_key)?;
     create_vault(ctx, 4, SEED_LAUNCH_VAULT, id, launch_mint, auction_key)?;
 
@@ -1748,6 +1802,7 @@ fn create_fair_launch_atomic(
     a.commit_deadline = commit_deadline;
     a.reveal_deadline = reveal_deadline;
     a.cancel_after = cancel_after;
+    a.min_raise_quote_amount = min_raise_quote_amount;
     ctx.store(2, a.encode());
 
     let tv = TreasuryVault {

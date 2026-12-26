@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } f
 import type { ChainId } from "../dex/quotes";
 import type { useWallets } from "./WalletBar";
 import { PresetRow } from "./Presets";
+import { TreasuryCliffBadge } from "./TreasuryCliffBadge.tsx";
 import {
   FAIR_LAUNCH_MIN_AUCTION_BPS,
   MAX_BIDDERS,
@@ -196,6 +197,8 @@ interface ReviewSummary {
   saleSupplyFormatted: string;
   maxBudgetBase: bigint;
   maxBudgetFormatted: string;
+  minRaiseQuoteAmountBase: bigint;
+  minRaiseQuoteAmountFormatted: string;
   commitDeadline: bigint;
   revealDeadline: bigint;
   sellerLaunchAta: string;
@@ -265,6 +268,7 @@ export function ForwardLaunchPanel({
   const [agentSpenderInput, setAgentSpenderInput] = useState("");
   const [epochCapInput, setEpochCapInput] = useState("5000");
   const [maxBidUsdcInput, setMaxBidUsdcInput] = useState("50");
+  const [minRaiseUsdcInput, setMinRaiseUsdcInput] = useState("0");
   const [commitInput, setCommitInput] = useState(() =>
     toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 15 * 60),
   );
@@ -667,10 +671,16 @@ export function ForwardLaunchPanel({
     }
     let cliffDays: bigint;
     let epochCapBase: bigint;
+    let minRaiseBase = 0n;
     try {
       cliffDays = parseCliffDays(cliffDaysPreset);
       epochCapBase = parseDecimalToBaseUnits(epochCapInput, mintInspection.mint.decimals);
       if (epochCapBase <= 0n) throw new Error("Fixed-epoch spend cap must be greater than 0.");
+      const trimmedMinRaise = minRaiseUsdcInput.trim();
+      if (trimmedMinRaise.length > 0) {
+        minRaiseBase = parseDecimalToBaseUnits(trimmedMinRaise, SOLANA_DEVNET_USDC_DECIMALS);
+        if (minRaiseBase < 0n) throw new Error("Minimum USDC raise floor cannot be negative.");
+      }
     } catch (e) {
       setActionError(walletErrMessage(e));
       return;
@@ -696,6 +706,8 @@ export function ForwardLaunchPanel({
       saleSupplyFormatted: formatBaseUnits(saleSupplyBase, mintInspection.mint.decimals),
       maxBudgetBase,
       maxBudgetFormatted: formatBaseUnits(maxBudgetBase, SOLANA_DEVNET_USDC_DECIMALS),
+      minRaiseQuoteAmountBase: minRaiseBase,
+      minRaiseQuoteAmountFormatted: formatBaseUnits(minRaiseBase, SOLANA_DEVNET_USDC_DECIMALS),
       commitDeadline: commitSec,
       revealDeadline: revealSec,
       sellerLaunchAta,
@@ -758,6 +770,7 @@ export function ForwardLaunchPanel({
           agentSpender: reviewSummary.treasuryLock.agentSpender,
           epochDurationSecs: reviewSummary.treasuryLock.epochDurationSecs,
           epochSpendCap: reviewSummary.treasuryLock.epochSpendCapBase,
+          minRaiseQuoteAmount: reviewSummary.minRaiseQuoteAmountBase,
         }),
       );
 
@@ -1567,6 +1580,17 @@ export function ForwardLaunchPanel({
             </label>
           </div>
 
+          <label className="field">
+            <span>Minimum USDC Raise Graduation Floor (Devnet USDC · 0 = no floor; below floor triggers 100% permissionless bidder refunds)</span>
+            <input
+              type="text"
+              inputMode="decimal"
+              value={minRaiseUsdcInput}
+              onChange={(e) => setMinRaiseUsdcInput(e.target.value)}
+              placeholder="0"
+            />
+          </label>
+
           <div className="quote-box" style={{ display: "grid", gap: 8 }}>
             <div className="row between wrap gap">
               <strong>Atomic Full-Supply Lock &amp; 365-Day Keyless AI-Agent Treasury</strong>
@@ -1766,8 +1790,40 @@ export function ForwardLaunchPanel({
             <div className="quote-box" style={{ display: "grid", gap: 10 }}>
               <div className="row between wrap gap">
                 <strong>Launch #{selectedAuction.id.toString()} Details</strong>
-                <span className="badge">{phaseLabel(selectedPhase)}</span>
+                <span className="badge">
+                  {selectedAuction.status === "cancelled" && selectedAuction.clearingDone && selectedAuction.minRaiseQuoteAmount > 0n
+                    ? "Below Min Raise Floor · 100% Refunds"
+                    : phaseLabel(selectedPhase)}
+                </span>
               </div>
+
+              {selectedAuction.minRaiseQuoteAmount > 0n && (
+                <div className={selectedAuction.status === "cancelled" && selectedAuction.clearingDone ? "notice warn small" : "notice small"}>
+                  <strong>On-Chain Min USDC Raise Floor:</strong>{" "}
+                  {"$" + formatBaseUnits(selectedAuction.minRaiseQuoteAmount, SOLANA_DEVNET_USDC_DECIMALS)} USDC
+                  {selectedAuction.status === "cancelled" && selectedAuction.clearingDone
+                    ? " — Graduation floor was not met. Creator USDC settlement is blocked on-chain (0 USDC); every bidder is entitled to a 100% permissionless USDC refund."
+                    : selectedAuction.status === "cleared"
+                      ? " — Graduation floor met on-chain."
+                      : " — If total cleared USDC finishes below this floor, creator settlement is blocked and bidders receive 100% permissionless USDC refunds."}
+                </div>
+              )}
+
+              {(() => {
+                const tv = state.treasuries.find((t) => t.auctionId === selectedAuction.id);
+                if (!tv) return null;
+                const meta = tokenMeta[selectedAuction.launchMint];
+                return (
+                  <TreasuryCliffBadge
+                    treasuryPda={tv.address}
+                    cliffTs={tv.cliffTs}
+                    lockedAmount={tv.lockedAmount}
+                    totalSpent={tv.totalSpent}
+                    decimals={selectedMintDecimals}
+                    symbol={meta?.symbol ?? "tokens"}
+                  />
+                );
+              })()}
 
               <div className="small" style={{ display: "grid", gap: 4 }}>
                 <div>
@@ -2171,6 +2227,12 @@ export function ForwardLaunchPanel({
               <div>
                 <strong>Per-Wallet USDC Bid Cap:</strong> {"$" + reviewSummary.maxBudgetFormatted} Devnet
                 USDC (<span className="mono">{reviewSummary.maxBudgetBase.toString()}</span> micro-USDC)
+              </div>
+              <div>
+                <strong>Minimum USDC Raise Floor:</strong>{" "}
+                {reviewSummary.minRaiseQuoteAmountBase > 0n
+                  ? "$" + reviewSummary.minRaiseQuoteAmountFormatted + " Devnet USDC (below floor => 100% permissionless bidder refunds, 0 creator USDC)"
+                  : "None ($0 — always clears)"}
               </div>
               <div>
                 <strong>Commit Deadline:</strong> {formatDualTime(reviewSummary.commitDeadline)}

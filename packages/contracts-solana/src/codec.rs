@@ -6,7 +6,8 @@ use crate::error::Error;
 pub type Pubkey = [u8; 32];
 
 pub const CONFIG_LEN: usize = 1 + 1 + 32 + 32 + 8 + 8 + 1; // 83
-pub const AUCTION_LEN: usize = 185 + 1 + 1 + 32 * 64; // 2235, includes settled flags and bidder list
+pub const AUCTION_LEN: usize = 185 + 1 + 1 + 32 * 64; // 2235, V1 layout (live Devnet Auctions #3 & #4)
+pub const AUCTION_LEN_V2: usize = AUCTION_LEN + 8; // 2243, V2 layout (+ trailing u64 min_raise_quote_amount)
 pub const BID_LEN: usize = 1 + 8 + 32 + 32 + 8 + 1 + 8 + 8 + 8 + 1 + 1; // 108
 pub const CREDIT_LEN: usize = 1 + 8 + 32 + 32 + 8 + 1; // 82
 pub const AGENT_LEN: usize = 1 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 32 + 1 + 8 + 25 * 16 + 1; // 567
@@ -171,6 +172,10 @@ pub struct Auction {
     pub creator_settled: bool,
     pub clearing_done: bool,
     pub bidders: Vec<Pubkey>,
+    /// Minimum USDC quote raise required for ForwardLaunch graduation (0 = no floor).
+    pub min_raise_quote_amount: u64,
+    /// True for 2243-byte V2 accounts; false for legacy 2235-byte V1 accounts (preserves exact byte length on re-encode).
+    pub layout_v2: bool,
 }
 
 pub const ZERO_KEY: Pubkey = [0u8; 32];
@@ -203,10 +208,20 @@ impl Auction {
             let k = self.bidders.get(i).copied().unwrap_or(ZERO_KEY);
             w.key(&k);
         }
+        if self.layout_v2 {
+            w.u64(self.min_raise_quote_amount);
+        }
         w.b
     }
     pub fn decode(d: &[u8]) -> Result<Self, Error> {
-        if d.len() != AUCTION_LEN || d[0] != TAG_AUCTION {
+        let layout_v2 = if d.len() == AUCTION_LEN {
+            false
+        } else if d.len() == AUCTION_LEN_V2 {
+            true
+        } else {
+            return Err(Error::InvalidAccountData);
+        };
+        if d[0] != TAG_AUCTION {
             return Err(Error::InvalidAccountData);
         }
         let mut r = Reader::new(d);
@@ -251,6 +266,8 @@ impl Auction {
                 }
                 v
             },
+            min_raise_quote_amount: if layout_v2 { r.u64()? } else { 0 },
+            layout_v2,
         })
     }
 }
@@ -498,7 +515,13 @@ pub enum Instruction {
     /// pause_authority(s), config(w); args: paused
     SetPauseNew { paused: bool },
     /// seller(s,w), config(w), auction(w), vault(w), launch_vault(w), seller_launch_ata, launch_mint, usdc_mint, token_program, system_program
-    CreateForwardLaunch { sale_supply: u64, max_budget: u64, commit_deadline: i64, reveal_deadline: i64 },
+    CreateForwardLaunch {
+        sale_supply: u64,
+        max_budget: u64,
+        commit_deadline: i64,
+        reveal_deadline: i64,
+        min_raise_quote_amount: u64,
+    },
     /// poster(s,w), config(w), auction(w), vault(w), poster_usdc_ata, usdc_mint, token_program, system_program
     CreateReverseAuction { max_budget: u64, commit_deadline: i64, reveal_deadline: i64 },
     /// bidder(s,w), config, auction(w), bid(w), vault(w), bidder_usdc_ata, usdc_mint, token_program, system_program
@@ -553,6 +576,7 @@ pub enum Instruction {
         agent_spender: Pubkey,
         epoch_duration_secs: i64,
         epoch_spend_cap: u64,
+        min_raise_quote_amount: u64,
     },
 }
 
@@ -579,6 +603,7 @@ impl Instruction {
                 max_budget: r.u64()?,
                 commit_deadline: r.i64()?,
                 reveal_deadline: r.i64()?,
+                min_raise_quote_amount: if r.done() { 0 } else { r.u64()? },
             },
             3 => Instruction::CreateReverseAuction {
                 max_budget: r.u64()?,
@@ -631,6 +656,7 @@ impl Instruction {
                 agent_spender: r.key()?,
                 epoch_duration_secs: r.i64()?,
                 epoch_spend_cap: r.u64()?,
+                min_raise_quote_amount: if r.done() { 0 } else { r.u64()? },
             },
             _ => return Err(Error::InvalidInstruction),
         };

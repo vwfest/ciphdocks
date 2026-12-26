@@ -1221,3 +1221,218 @@ test("computeSubmissionCliffTs uses max(localNow, chainNow) + buffer so 365d lau
   assert.throws(() => S.computeSubmissionCliffTs(365n, -1n, null), /negative/);
   assert.throws(() => S.computeSubmissionCliffTs(365n, localNow, null, -5n), /negative/);
 });
+
+import {
+  computeCliffCountdown,
+  devnetExplorerAccountUrl,
+  solscanDevnetAccountUrl,
+} from "../packages/web/src/solana/cliff-badge.ts";
+
+test("decodeAuction supports both V1 (2235 bytes) and V2 (2243 bytes) layouts with minRaiseQuoteAmount", () => {
+  const v1 = new Uint8Array(S.AUCTION_LEN);
+  v1[0] = S.TAG_AUCTION;
+  const dv1 = new DataView(v1.buffer);
+  dv1.setBigUint64(1, 3n, true);
+  v1[9] = 0; // forward_launch
+  v1[10] = 1; // cleared
+  const decodedV1 = S.decodeAuction(v1, "EqzjTMhmXdqJBG43yhFwJadXNdhwJJLHp749p1WSyM9s");
+  assert.equal(decodedV1.id, 3n);
+  assert.equal(decodedV1.layoutVersion, 1);
+  assert.equal(decodedV1.minRaiseQuoteAmount, 0n);
+
+  const v2 = new Uint8Array(S.AUCTION_LEN_V2);
+  v2.set(v1, 0);
+  const dv2 = new DataView(v2.buffer);
+  dv2.setBigUint64(S.AUCTION_LEN, 250_000_000n, true);
+  const decodedV2 = S.decodeAuction(v2, "AuctionV2Addr");
+  assert.equal(decodedV2.id, 3n);
+  assert.equal(decodedV2.layoutVersion, 2);
+  assert.equal(decodedV2.minRaiseQuoteAmount, 250_000_000n);
+
+  assert.throws(() => S.decodeAuction(new Uint8Array(S.AUCTION_LEN + 4)), /Invalid Auction/);
+});
+
+test("buildCreateFairLaunchAtomicIx and buildCreateForwardLaunchIx encode optional V2 minRaiseQuoteAmount", async () => {
+  const seller = S.SOLANA_DEVNET_DEPLOYER;
+  const agent = S.SOLANA_DEVNET_PROGRAM_ID;
+  const launchMint = S.SPL_TOKEN_PROGRAM_ID;
+  const ata = S.ASSOCIATED_TOKEN_PROGRAM_ID;
+
+  const atomicV2 = await S.buildCreateFairLaunchAtomicIx({
+    seller,
+    auctionId: 9n,
+    launchMint,
+    sellerLaunchAta: ata,
+    saleSupply: 300_000n,
+    maxBudget: 100_000n,
+    commitDeadline: 1_800_000_100n,
+    revealDeadline: 1_800_000_200n,
+    lockedAmount: 700_000n,
+    cliffTs: 1_831_536_200n,
+    agentSpender: agent,
+    epochDurationSecs: 86_400n,
+    epochSpendCap: 10_000n,
+    minRaiseQuoteAmount: 500_000n,
+  });
+  assert.equal(atomicV2.data.length, 105);
+  assert.equal(atomicV2.data[0], 21);
+  const dvAtomic = new DataView(atomicV2.data.buffer, atomicV2.data.byteOffset, atomicV2.data.byteLength);
+  assert.equal(dvAtomic.getBigUint64(97, true), 500_000n);
+
+  const fwdV2 = await S.buildCreateForwardLaunchIx({
+    seller,
+    auctionId: 9n,
+    launchMint,
+    sellerLaunchAta: ata,
+    saleSupply: 300_000n,
+    maxBudget: 100_000n,
+    commitDeadline: 1_800_000_100n,
+    revealDeadline: 1_800_000_200n,
+    minRaiseQuoteAmount: 750_000n,
+  });
+  assert.equal(fwdV2.data.length, 41);
+  assert.equal(fwdV2.data[0], 2);
+  const dvFwd = new DataView(fwdV2.data.buffer, fwdV2.data.byteOffset, fwdV2.data.byteLength);
+  assert.equal(dvFwd.getBigUint64(33, true), 750_000n);
+
+  await assert.rejects(
+    () =>
+      S.buildCreateFairLaunchAtomicIx({
+        seller,
+        auctionId: 9n,
+        launchMint,
+        sellerLaunchAta: ata,
+        saleSupply: 300_000n,
+        maxBudget: 100_000n,
+        commitDeadline: 1_800_000_100n,
+        revealDeadline: 1_800_000_200n,
+        lockedAmount: 700_000n,
+        cliffTs: 1_831_536_200n,
+        agentSpender: agent,
+        epochDurationSecs: 86_400n,
+        epochSpendCap: 10_000n,
+        minRaiseQuoteAmount: -1n,
+      }),
+    /minRaiseQuoteAmount/,
+  );
+});
+
+test("buildSettleBidIx and buildClaimIx support permissionless third-party payer/caller while keeping bidder PDAs", async () => {
+  const bidder = S.SOLANA_DEVNET_DEPLOYER;
+  const crank = S.SOLANA_DEVNET_PROGRAM_ID;
+  const launchMint = S.SPL_TOKEN_PROGRAM_ID;
+  const bidderAta = S.ASSOCIATED_TOKEN_PROGRAM_ID;
+
+  const selfSettle = await S.buildSettleBidIx({ bidder, auctionId: 5n, launchMint });
+  const pushSettle = await S.buildSettleBidIx({ bidder, payer: crank, auctionId: 5n, launchMint });
+  assert.equal(pushSettle.keys[0].pubkey, crank);
+  assert.equal(pushSettle.keys[0].isSigner, true);
+  assert.equal(pushSettle.keys[0].isWritable, true);
+  // Bid & Credit PDAs remain strictly bound to bidder, identical to self-service settle.
+  assert.equal(pushSettle.keys[3].pubkey, selfSettle.keys[3].pubkey);
+  assert.equal(pushSettle.keys[4].pubkey, selfSettle.keys[4].pubkey);
+  assert.equal(pushSettle.keys[5].pubkey, selfSettle.keys[5].pubkey);
+
+  const selfClaim = await S.buildClaimIx({
+    owner: bidder,
+    auctionId: 5n,
+    mint: S.SOLANA_DEVNET_USDC_MINT,
+    destinationAta: bidderAta,
+  });
+  const pushClaim = await S.buildClaimIx({
+    owner: bidder,
+    caller: crank,
+    auctionId: 5n,
+    mint: S.SOLANA_DEVNET_USDC_MINT,
+    destinationAta: bidderAta,
+  });
+  assert.equal(pushClaim.keys[0].pubkey, crank);
+  assert.equal(pushClaim.keys[0].isSigner, true);
+  assert.equal(pushClaim.keys[3].pubkey, selfClaim.keys[3].pubkey);
+  assert.equal(pushClaim.keys[6].pubkey, bidderAta);
+});
+
+test("computeFairLaunchAllocation enforces >=20% auction share and cleanly reserves future LP allocation", () => {
+  const standard = S.computeFairLaunchAllocation({ mintSupply: 1_000_000n, saleSupply: 300_000n });
+  assert.equal(standard.auctionSupply, 300_000n);
+  assert.equal(standard.lockedTreasurySupply, 700_000n);
+  assert.equal(standard.lpReserveSupply, 0n);
+  assert.equal(standard.auctionShareBps, 3_000n);
+
+  const withLp = S.computeFairLaunchAllocation({
+    mintSupply: 1_000_000n,
+    saleSupply: 250_000n,
+    lpReserveSupply: 150_000n,
+  });
+  assert.equal(withLp.lockedTreasurySupply, 600_000n);
+  assert.equal(withLp.lpReserveSupply, 150_000n);
+
+  assert.throws(
+    () => S.computeFairLaunchAllocation({ mintSupply: 1_000_000n, saleSupply: 199_999n }),
+    /at least 20%/,
+  );
+  assert.throws(
+    () =>
+      S.computeFairLaunchAllocation({
+        mintSupply: 1_000_000n,
+        saleSupply: 500_000n,
+        lpReserveSupply: 500_000n,
+      }),
+    /greater than 0/,
+  );
+});
+
+test("computeCliffCountdown produces strictly read-only pre-cliff, post-cliff, and spent verification states", () => {
+  const cliffTs = 1_800_000_000n;
+  const nowPre = cliffTs - (365n * 86_400n + 3n * 3_600n + 15n * 60n + 42n);
+  const pre = computeCliffCountdown({
+    cliffTs,
+    nowUnixSecs: nowPre,
+    totalSpent: 0n,
+    lockedAmount: 500_000_000_000n,
+    liveVaultBalance: 500_000_000_000n,
+    decimals: 6,
+  });
+  assert.equal(pre.isLocked, true);
+  assert.equal(pre.days, 365);
+  assert.equal(pre.hours, 3);
+  assert.equal(pre.minutes, 15);
+  assert.equal(pre.seconds, 42);
+  assert.equal(pre.countdownLabel, "365d 03h 15m remaining");
+  assert.equal(pre.zeroSpentVerified, true);
+  assert.equal(pre.spentStatusLabel, "0 spent on-chain · Immutable 365-day cliff");
+  assert.equal(pre.lockedDisplay, "500,000");
+  assert.ok(pre.unlockUtc.endsWith(" UTC"));
+
+  const postUnspent = computeCliffCountdown({
+    cliffTs,
+    nowUnixSecs: cliffTs,
+    totalSpent: 0n,
+    lockedAmount: 500_000_000_000n,
+    decimals: 6,
+  });
+  assert.equal(postUnspent.isLocked, false);
+  assert.equal(postUnspent.remainingSecs, 0n);
+  assert.equal(postUnspent.countdownLabel, "Cliff reached (unlocked)");
+  assert.equal(postUnspent.zeroSpentVerified, true);
+  assert.equal(postUnspent.spentStatusLabel, "0 spent on-chain");
+
+  const postSpent = computeCliffCountdown({
+    cliffTs,
+    nowUnixSecs: cliffTs + 1000n,
+    totalSpent: 1_500_000n,
+    lockedAmount: 500_000_000_000n,
+    decimals: 6,
+  });
+  assert.equal(postSpent.zeroSpentVerified, false);
+  assert.equal(postSpent.spentStatusLabel, "1.5 tokens spent post-cliff");
+
+  assert.equal(
+    devnetExplorerAccountUrl("9qtdExamplePda"),
+    "https://explorer.solana.com/address/9qtdExamplePda?cluster=devnet",
+  );
+  assert.equal(
+    solscanDevnetAccountUrl("9qtdExamplePda"),
+    "https://solscan.io/account/9qtdExamplePda?cluster=devnet",
+  );
+});

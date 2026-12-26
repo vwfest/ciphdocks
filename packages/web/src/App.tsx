@@ -93,7 +93,6 @@ export function App() {
       <header className="topbar">
         <div className="brand">
           <strong>CiphDocks</strong>
-          <span className="muted small">Phase 1 + 2 · Base + Stellar + Solana</span>
         </div>
         <div className="row gap">
           <div className="segmented">

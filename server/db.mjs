@@ -255,7 +255,7 @@ export class FileWalStore {
       path: this.path,
       persistentAcrossRestarts: this.durable,
       note:
-        "Committed Phase 2 state (x402 challenges, nonces, on-chain tx hashes, Launch Packs, Scouts) is fsync'd and survives process restarts on the same filesystem. " +
+        "Committed x402 and agent state (x402 challenges, nonces, on-chain tx hashes, Launch Packs, Scouts) is fsync'd and survives process restarts on the same filesystem. " +
         "Render's free tier has an ephemeral filesystem: data is lost on redeploys, restarts onto a new container, and spin-down/spin-up unless a persistent disk (with CIPHDOCKS_DB_PATH on it) or an external database is attached.",
     };
   }
@@ -286,7 +286,7 @@ export class MemoryStore {
       engineDetail: "in-memory fallback",
       path: null,
       persistentAcrossRestarts: false,
-      note: "No writable storage location was available (" + String(this.reason ?? "unknown") + "); Phase 2 state resets on restart.",
+      note: "No writable storage location was available (" + String(this.reason ?? "unknown") + "); x402 and agent state resets on restart.",
     };
   }
 }

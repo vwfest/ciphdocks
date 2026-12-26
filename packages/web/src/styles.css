@@ -119,3 +119,11 @@ input[type="text"] { padding: 0.55rem 0.65rem; border-radius: 0.5rem; border: 1p
 .swap-execution { margin-top: 16px; display: grid; gap: 8px; }
 .swap-execution .swap-execute { width: 100%; }
 .swap-execution a { overflow-wrap: anywhere; }
+
+/* High-contrast links in both themes */
+a, a:link, a:visited { color: #1d4ed8; }
+a:hover { color: #1e40af; }
+.app.light a, .app.light a:link, .app.light a:visited { color: #1d4ed8; }
+.app.light a:hover { color: #1e40af; }
+.app.dark a, .app.dark a:link, .app.dark a:visited { color: #60a5fa; }
+.app.dark a:hover { color: #93c5fd; }

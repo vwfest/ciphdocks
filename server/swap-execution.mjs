@@ -45,7 +45,65 @@ function uint(v, max = U64, code = "upstream_bad_amount") {
 }
 const post = (body) => ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
-async function request(fetchImpl, url, init = {}, { allowError = false, timeout = 8000 } = {}) {
+export const UNSUPPORTED_FEE_NOTE = "0% platform fee on Token-2022 / unsupported fee routes";
+const unsupportedFee = () => ({ platformFeeBps: 0, platformFeeApplied: false, feeRecipient: null, feeAccount: null, feeNote: UNSUPPORTED_FEE_NOTE });
+
+export const JUPITER_ERROR_MESSAGES = Object.freeze({
+  insufficient_liquidity: "There is not enough liquidity for this swap. Try a smaller amount or a different token pair.",
+  swap_route_expired: "The swap route expired or the price moved. Refresh the quote and try again.",
+  token_2022_restriction: "Jupiter rejected this swap because of a Token-2022 restriction. Try a different token pair.",
+  insufficient_balance: "Insufficient balance for this swap and its network fees.",
+  token_not_tradable: "Jupiter cannot trade one of the selected tokens right now.",
+  swap_amount_too_small: "The swap amount is too small.",
+  rate_limited: "The swap service is receiving too many requests. Please wait a moment and try again.",
+  jupiter_swap_rejected: "Jupiter rejected this swap request. Refresh the quote or try a different amount or token pair.",
+});
+
+function jupiterFailure(status, data) {
+  const text = obj(data)
+    ? [data.errorCode, data.error, data.message].filter((v) => typeof v === "string").join(" ").slice(0, 2000).toLowerCase()
+    : "";
+  let code = null;
+  if (status === 429) code = "rate_limited";
+  else if (status >= 400 && status < 500) {
+    if (/insufficient[_ ]?(funds|balance|lamports)|not enough (sol|funds|balance)|no record of a prior credit/.test(text)) code = "insufficient_balance";
+    else if (/token[_ -]?2022|transfer[_ ]?hook|transfer[_ ]?fee|non[_ -]?transferable/.test(text)) code = "token_2022_restriction";
+    else if (/expir|blockhash|slippage|price (moved|changed)|stale/.test(text)) code = "swap_route_expired";
+    else if (/liquidity|no routes|could_not_find_any_route|could not find any route|no_routes|route.*not found/.test(text)) code = "insufficient_liquidity";
+    else if (/not[_ ]tradable|token_not_supported|unsupported token|invalid mint/.test(text)) code = "token_not_tradable";
+    else if (/too small|amount.*zero|dust/.test(text)) code = "swap_amount_too_small";
+    else code = "jupiter_swap_rejected";
+  }
+  const e = code
+    ? new SwapError(status === 429 ? 429 : 422, code, JUPITER_ERROR_MESSAGES[code])
+    : new SwapError(502, "swap_upstream_unavailable");
+  e.upstreamStatus = status;
+  e.jupiter = true;
+  if (code) e.details = { message: JUPITER_ERROR_MESSAGES[code] };
+  return e;
+}
+
+function canFallbackFee(e) {
+  return e instanceof SwapError && e.jupiter === true &&
+    [400, 404, 409, 410, 422].includes(e.upstreamStatus) &&
+    e.code !== "insufficient_balance";
+}
+
+async function request(fetchImpl, url, init = {}, options = {}) {
+  try {
+    return await requestOnce(fetchImpl, url, init, options);
+  } catch (e) {
+    // Only unsigned swap preparation and read-only Solana calls opt into retries.
+    if (!options.retry || !(e instanceof SwapError)) throw e;
+    const transient = [429, 502, 503, 504].includes(e.upstreamStatus) ||
+      (e.upstreamStatus === undefined && e.code === "swap_upstream_unavailable");
+    if (!transient || e.retryDelay > 2000) throw e;
+    await new Promise((resolve) => setTimeout(resolve, e.retryDelay ?? 400));
+    return requestOnce(fetchImpl, url, init, options);
+  }
+}
+
+async function requestOnce(fetchImpl, url, init = {}, { allowError = false, timeout = 8000, jupiter = false } = {}) {
   const u = new URL(url);
   if (u.protocol !== "https:" || !HOSTS.has(u.hostname) || u.username || u.password || u.port) throw new Error("upstream_not_allowed");
   let res;
@@ -54,7 +112,8 @@ async function request(fetchImpl, url, init = {}, { allowError = false, timeout 
       ...init, redirect: "error", signal: AbortSignal.timeout(timeout),
       headers: { accept: "application/json", ...(init.headers || {}) },
     });
-    if (!res.ok && !allowError) {
+    const jupiterError = jupiter && !res.ok;
+    if (!res.ok && !allowError && !jupiterError) {
       await res.body?.cancel?.().catch(() => {});
       const e = new SwapError(res.status === 404 ? 404 : 502, res.status === 404 ? "upstream_not_found" : "swap_upstream_unavailable");
       e.upstreamStatus = res.status;
@@ -79,18 +138,30 @@ async function request(fetchImpl, url, init = {}, { allowError = false, timeout 
       text = await res.text();
       if (text.length > limit) bad("upstream_too_large");
     }
+    if (jupiterError) {
+      let data = null;
+      try { data = JSON.parse(text); } catch {}
+      const e = jupiterFailure(res.status, data);
+      const retryAfter = res.headers?.get?.("retry-after");
+      if (retryAfter && /^[0-9]{1,6}$/.test(retryAfter)) e.retryDelay = Number(retryAfter) * 1000;
+      throw e;
+    }
     let data;
     try { data = JSON.parse(text); } catch { bad(); }
     return allowError ? { ok: res.ok, status: res.status, data } : data;
   } catch (e) {
-    if (e instanceof SwapError) throw e;
+    if (e instanceof SwapError) {
+      if (res && !res.ok && e.upstreamStatus === undefined) e.upstreamStatus = res.status;
+      throw e;
+    }
     if (e?.name === "TimeoutError" || e?.name === "AbortError") fail(504, "upstream_timeout");
     fail(502, "swap_upstream_unavailable");
   }
 }
 
 async function rpc(fetchImpl, url, method, params) {
-  const d = await request(fetchImpl, url, post({ jsonrpc: "2.0", id: 1, method, params }));
+  const readOnlySolana = url === SOL_RPC && ["getAccountInfo", "getMultipleAccounts", "getBalance", "getTokenAccountsByOwner"].includes(method);
+  const d = await request(fetchImpl, url, post({ jsonrpc: "2.0", id: 1, method, params }), { retry: readOnlySolana });
   if (!obj(d) || d.error || !Object.prototype.hasOwnProperty.call(d, "result")) {
     if (obj(d?.error)) {
       const text = JSON.stringify(d.error).toLowerCase();
@@ -404,6 +475,7 @@ export function createSwapExecution({ fetchImpl = (...args) => globalThis.fetch(
     const mint = to.address;
     let program = TOKEN_PROGRAM;
     if (!to.verified) program = (await mintInfo(mint)).program;
+    if (program === TOKEN_2022_PROGRAM) return unsupportedFee();
     const ata = deriveAssociatedTokenAccount(cfg.wallet, mint, program);
     const k = ["fee", cfg.wallet, mint, program].join(":");
     let exists = cacheGet(k);
@@ -436,7 +508,7 @@ export function createSwapExecution({ fetchImpl = (...args) => globalThis.fetch(
       slippageBps: String(p.slippageBps), swapMode: "ExactIn",
     });
     if (fee.platformFeeApplied) qs.set("platformFeeBps", String(fee.platformFeeBps));
-    const q = await request(fetchImpl, JUP + "/quote?" + qs);
+    const q = await request(fetchImpl, JUP + "/quote?" + qs, {}, { jupiter: true, retry: true });
     if (!obj(q) || q.inputMint !== p.from.address || q.outputMint !== p.to.address ||
         q.inAmount !== amountIn.toString() || q.swapMode !== "ExactIn" || q.slippageBps !== p.slippageBps) bad("jupiter_quote_mismatch");
     const out = uint(q.outAmount);
@@ -478,6 +550,16 @@ export function createSwapExecution({ fetchImpl = (...args) => globalThis.fetch(
     if (p.expectedPlatformFeeBps !== null && fee.platformFeeBps > p.expectedPlatformFeeBps) fail(409, "fee_changed");
   }
 
+  async function jupiterWithFallback(p, amountIn, fee) {
+    try {
+      return { ...(await jupiter(p, amountIn, fee)), fee };
+    } catch (e) {
+      if (!fee.platformFeeApplied || !canFallbackFee(e)) throw e;
+      const free = unsupportedFee();
+      return { ...(await jupiter(p, amountIn, free)), fee: free };
+    }
+  }
+
   async function buildSolana(p) {
     for (const side of ["from", "to"]) {
       const t = p[side];
@@ -489,8 +571,7 @@ export function createSwapExecution({ fetchImpl = (...args) => globalThis.fetch(
       }
     }
     const amountIn = parseAmount("solana", p.amount, p.from.decimals);
-    const fee = await solanaFee(p.to);
-    const { q, out, min } = await jupiter(p, amountIn, fee);
+    let { q, out, min, fee } = await jupiterWithFallback(p, amountIn, await solanaFee(p.to));
     checkUserLimits(p, min, fee);
 
     // Check spendable funds before asking the user to sign.
@@ -516,12 +597,24 @@ export function createSwapExecution({ fetchImpl = (...args) => globalThis.fetch(
       return lamports;
     })();
 
-    const body = {
+    const swapBody = () => ({
       quoteResponse: q, userPublicKey: p.user, wrapAndUnwrapSol: true,
       dynamicComputeUnitLimit: true, prioritizationFeeLamports: "auto",
       ...(fee.platformFeeApplied ? { feeAccount: fee.feeAccount } : {}),
-    };
-    const [lamports, s] = await Promise.all([balancePromise, request(fetchImpl, JUP + "/swap", post(body))]);
+    });
+    let lamports, s;
+    try {
+      [lamports, s] = await Promise.all([
+        balancePromise, request(fetchImpl, JUP + "/swap", post(swapBody()), { jupiter: true, retry: true }),
+      ]);
+    } catch (e) {
+      if (!fee.platformFeeApplied || !canFallbackFee(e)) throw e;
+      lamports = await balancePromise;
+      fee = unsupportedFee();
+      ({ q, out, min } = await jupiter(p, amountIn, fee));
+      checkUserLimits(p, min, fee);
+      s = await request(fetchImpl, JUP + "/swap", post(swapBody()), { jupiter: true, retry: true });
+    }
     if (!obj(s) || typeof s.swapTransaction !== "string" || !Number.isSafeInteger(s.lastValidBlockHeight) || s.lastValidBlockHeight <= 0) {
       bad("jupiter_bad_transaction");
     }
@@ -793,17 +886,19 @@ export function createSwapExecution({ fetchImpl = (...args) => globalThis.fetch(
     if (!q.live) return enrichQuote(q);
     const from = resolveToken("solana", input.fromToken);
     const to = resolveToken("solana", input.toToken);
-    const fee = await solanaFee(to);
-    if (!fee.platformFeeApplied) return { ...q, ...fee };
+    const initialFee = await solanaFee(to);
+    if (!initialFee.platformFeeApplied) return { ...q, ...initialFee };
     try {
       const p = { from, to, slippageBps: q.slippageBps };
-      const { q: live, out, min } = await jupiter(p, BigInt(q.amountIn), fee);
+      const { q: live, out, min, fee } = await jupiterWithFallback(p, BigInt(q.amountIn), initialFee);
       return {
         ...q, outAmount: out.toString(), outAmountFormatted: formatBaseUnits(out, q.toToken.decimals),
         minOutAmount: min.toString(), minOutAmountFormatted: formatBaseUnits(min, q.toToken.decimals),
         routeLabels: live.routePlan.slice(0, 8).map((r) => typeof r?.swapInfo?.label === "string" ? r.swapInfo.label.slice(0, 40) : "Jupiter"),
-        platformFeeAmount: String(live.platformFee.amount),
-        platformFeeAmountFormatted: formatBaseUnits(BigInt(live.platformFee.amount), q.toToken.decimals),
+        ...(fee.platformFeeApplied ? {
+          platformFeeAmount: String(live.platformFee.amount),
+          platformFeeAmountFormatted: formatBaseUnits(BigInt(live.platformFee.amount), q.toToken.decimals),
+        } : {}),
         ...fee,
       };
     } catch {

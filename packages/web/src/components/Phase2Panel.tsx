@@ -423,7 +423,7 @@ export function Phase2Panel() {
     <>
       <section className="card phase2-hero">
         <div className="card-head">
-          <h2>Phase 2: x402 &amp; AI Agents</h2>
+          <h2>x402 &amp; AI Agents</h2>
           <span className="pill">Testnet demo · play money only</span>
         </div>
         <p className="muted">

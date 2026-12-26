@@ -1,0 +1,13 @@
+[package]
+name = "ciphdocks-cpi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Composable zero-crutch Solana CPI client for the CiphDocks sealed-bid fair-launch and Raydium CPMM Auto-LP program"
+
+[dependencies]
+solana-program = "=2.2.1"
+
+[dev-dependencies]
+ciphdocks-solana = { path = "../contracts-solana" }

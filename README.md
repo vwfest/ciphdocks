@@ -12,6 +12,15 @@ Projects run sealed-bid token launches, whitelist drops, and OTC blocks where bi
 
 ---
 
+## Composable Solana CPI & 5-Minute Builder Starter Kit (Devnet)
+
+Build directly on top of the live Solana Devnet program (`8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm`) with zero off-chain crutches:
+
+- **Composable Rust CPI Crate (`packages/ciphdocks-cpi`):** Apache-2.0 `solana-program` CPI client with all 14 PDA helpers, all 25 wire-exact instruction builders, typed `invoke` / `invoke_signed` wrappers, pre-flight Toly fair-launch validators, and byte-parity tests. See [`packages/ciphdocks-cpi/README.md`](./packages/ciphdocks-cpi/README.md).
+- **5-Minute Builder Starter Kit (`examples/builder-starter-kit/`):** Zero-dependency TypeScript & Rust CPI quickstart that verifies live Devnet Auctions #3 & #4 (`500,000` locked, `0` spent, hard 365-day keyless `TreasuryVault` cliff) and compiles unsigned `60/20/20` fair-launch transactions. Run `pnpm --dir examples/builder-starter-kit run verify`. See [`examples/builder-starter-kit/README.md`](./examples/builder-starter-kit/README.md).
+
+---
+
 ## Live Deployments & Endpoints
 
 ### Web App & x402 API (`https://ciphdocks.onrender.com`)

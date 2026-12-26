@@ -9,8 +9,12 @@ import { CommitmentBuilder } from "./components/CommitmentBuilder";
 import { WalletBar, useWallets } from "./components/WalletBar";
 import { Phase2Panel } from "./components/Phase2Panel";
 import { isMainnetSwapEnabled, resolveAppTab } from "./mainnet-swap";
+import { LandingPage, type LandingDestination } from "./components/LandingPage";
+import "./components/landing.css";
 
 type Tab = "launches" | "agents" | "swap";
+type View = "overview" | Tab;
+type LaunchView = "launches" | "create" | "commitments";
 
 const MAINNET_SWAP_ENABLED = isMainnetSwapEnabled(import.meta.env.VITE_ENABLE_MAINNET_SWAP);
 
@@ -18,6 +22,11 @@ const TABS: readonly { id: Tab; label: string }[] = [
   { id: "launches", label: "Launches" },
   { id: "agents", label: "Agents" },
   ...(MAINNET_SWAP_ENABLED ? [{ id: "swap" as const, label: "Swap" }] : []),
+];
+
+const VIEWS: readonly { id: View; label: string }[] = [
+  { id: "overview", label: "Overview" },
+  ...TABS,
 ];
 
 const THEME_STORAGE_KEY = "ciphdocks-theme";
@@ -32,11 +41,21 @@ function readInitialTheme(): "dark" | "light" {
   return "dark";
 }
 
-function readTabFromUrl(): Tab {
-  if (typeof window === "undefined") return "launches";
+function readViewFromUrl(): View {
+  if (typeof window === "undefined") return "overview";
   try {
     const param = new URLSearchParams(window.location.search).get("tab");
+    if (!param || param.toLowerCase() === "overview") return "overview";
     return resolveAppTab(param, MAINNET_SWAP_ENABLED);
+  } catch {}
+  return "overview";
+}
+
+function readLaunchViewFromUrl(): LaunchView {
+  if (typeof window === "undefined") return "launches";
+  try {
+    const param = new URLSearchParams(window.location.search).get("view");
+    if (param === "create" || param === "commitments") return param;
   } catch {}
   return "launches";
 }
@@ -44,10 +63,14 @@ function readTabFromUrl(): Tab {
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">(readInitialTheme);
   const [chain, setChain] = useState<ChainId>("solana");
-  const [selectedTab, setTab] = useState<Tab>(readTabFromUrl);
-  const tab: Tab = selectedTab === "swap" && !MAINNET_SWAP_ENABLED ? "launches" : selectedTab;
+  const [selectedTab, setTab] = useState<View>(readViewFromUrl);
+  const [launchView, setLaunchView] = useState<LaunchView>(readLaunchViewFromUrl);
+  const [navigationCount, setNavigationCount] = useState(0);
+  const tab: View = selectedTab === "swap" && !MAINNET_SWAP_ENABLED ? "launches" : selectedTab;
+  const isOverview = tab === "overview";
   const wallets = useWallets();
-  const tabRefs = useRef<Record<Tab, HTMLButtonElement | null>>({
+  const tabRefs = useRef<Record<View, HTMLButtonElement | null>>({
+    overview: null,
     launches: null,
     agents: null,
     swap: null,
@@ -59,33 +82,58 @@ export function App() {
     } catch {}
   }, [theme]);
 
-  const selectTab = useCallback((requested: Tab) => {
-    const next = resolveAppTab(requested, MAINNET_SWAP_ENABLED);
+  const navigate = useCallback((requested: View | LandingDestination, fromLanding = false) => {
+    const next: View = requested === "overview"
+      ? "overview"
+      : resolveAppTab(requested === "create" || requested === "commitments" ? "launches" : requested, MAINNET_SWAP_ENABLED);
+    const nextLaunchView: LaunchView = requested === "create" || requested === "commitments" ? requested : "launches";
     setTab(next);
+    setLaunchView(nextLaunchView);
+    setNavigationCount((n) => n + 1);
+    if (fromLanding && next !== "swap") setChain("solana");
     if (typeof window !== "undefined") {
       try {
         const url = new URL(window.location.href);
-        url.searchParams.set("tab", next);
-        window.history.replaceState(null, "", url.toString());
+        if (next === "overview") url.searchParams.delete("tab");
+        else url.searchParams.set("tab", next);
+        if (next === "launches" && nextLaunchView !== "launches") url.searchParams.set("view", nextLaunchView);
+        else url.searchParams.delete("view");
+        url.hash = "";
+        if (url.toString() !== window.location.href) window.history.pushState(null, "", url.toString());
       } catch {}
     }
   }, []);
 
+  const selectTab = useCallback((requested: View) => navigate(requested), [navigate]);
+
   useEffect(() => {
-    const onPop = () => setTab(readTabFromUrl());
+    const onPop = () => {
+      setTab(readViewFromUrl());
+      setLaunchView(readLaunchViewFromUrl());
+      setNavigationCount((n) => n + 1);
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  useEffect(() => {
+    if (navigationCount === 0) return;
+    if (tab === "launches" && launchView === "commitments") {
+      document.getElementById("commitment-builder")?.scrollIntoView({ block: "start" });
+    } else {
+      window.scrollTo({ top: 0, behavior: "auto" });
+    }
+  }, [navigationCount, tab, launchView]);
+
   function onTabKeyDown(e: KeyboardEvent<HTMLButtonElement>, index: number) {
     let nextIdx: number | null = null;
-    if (e.key === "ArrowRight") nextIdx = (index + 1) % TABS.length;
-    else if (e.key === "ArrowLeft") nextIdx = (index - 1 + TABS.length) % TABS.length;
+    if (e.key === "ArrowRight") nextIdx = (index + 1) % VIEWS.length;
+    else if (e.key === "ArrowLeft") nextIdx = (index - 1 + VIEWS.length) % VIEWS.length;
     else if (e.key === "Home") nextIdx = 0;
-    else if (e.key === "End") nextIdx = TABS.length - 1;
+    else if (e.key === "End") nextIdx = VIEWS.length - 1;
     if (nextIdx !== null) {
       e.preventDefault();
-      const target = TABS[nextIdx].id;
+      const target = VIEWS[nextIdx].id;
       selectTab(target);
       tabRefs.current[target]?.focus();
     }
@@ -94,10 +142,14 @@ export function App() {
   const isMainnetView = MAINNET_SWAP_ENABLED && tab === "swap";
 
   return (
-    <div className={"app " + theme}>
+    <div className={"app " + (isOverview ? "dark landing-active" : theme)}>
+      <div className="site-header">
       <header className="topbar">
         <div className="brand">
-          <strong>CiphDocks</strong>
+          <button type="button" className="brand-home" onClick={() => selectTab("overview")} aria-label="CiphDocks Overview">
+            <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
+            <strong>CiphDocks</strong>
+          </button>
           <span
             className={"net-pill " + (isMainnetView ? "mainnet" : "testnet")}
             aria-label={isMainnetView ? "Mainnet execution mode" : "Testnet ZK mode"}
@@ -107,7 +159,7 @@ export function App() {
         </div>
 
         <div className="topbar-controls">
-          <div className="segmented" role="group" aria-label="Active chain">
+          {!isOverview && <div className="segmented" role="group" aria-label="Active chain">
             <button type="button" className={chain === "base" ? "active" : ""} aria-pressed={chain === "base"} onClick={() => setChain("base")}>
               Base
             </button>
@@ -117,23 +169,24 @@ export function App() {
             <button type="button" className={chain === "solana" ? "active" : ""} aria-pressed={chain === "solana"} onClick={() => setChain("solana")}>
               Solana
             </button>
-          </div>
+          </div>}
 
           <WalletBar wallets={wallets} chain={chain} />
 
-          <button
+          {!isOverview && <button
             type="button"
             className="btn subtle"
             aria-label={"Switch to " + (theme === "dark" ? "light" : "dark") + " theme"}
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           >
             {theme === "dark" ? "Light" : "Dark"}
-          </button>
+          </button>}
         </div>
       </header>
 
+      <div className="site-nav-row">
       <nav className="tabs" role="tablist" aria-label="CiphDocks sections">
-        {TABS.map((t, i) => {
+        {VIEWS.map((t, i) => {
           const active = tab === t.id;
           return (
             <button
@@ -154,7 +207,21 @@ export function App() {
           );
         })}
       </nav>
+      <span className="site-nav-hint">Open infrastructure · Solana Devnet</span>
+      </div>
+      {isOverview && (
+        <div className="landing-disclaimer" role="note">
+          <strong>Devnet / Testnet Only · Experimental &amp; Unaudited</strong>
+          <span>Use test funds only.</span>
+        </div>
+      )}
+      </div>
 
+      {isOverview ? (
+        <main className="landing-main">
+          <LandingPage onNavigate={(destination) => navigate(destination, true)} swapEnabled={MAINNET_SWAP_ENABLED} />
+        </main>
+      ) : (
       <main className="container">
         {!MAINNET_SWAP_ENABLED && (
           <div className="swap-warning" role="note" style={{ marginBottom: 16 }}>
@@ -186,8 +253,8 @@ export function App() {
 
         {tab === "launches" && (
           <div id="panel-launches" role="tabpanel" aria-labelledby="tab-launches" className="two-col">
-            <ForwardLaunchPanel chain={chain} onSelectChain={setChain} wallets={wallets} />
-            <CommitmentBuilder chain={chain} wallets={wallets.state} />
+            <ForwardLaunchPanel key={launchView} chain={chain} onSelectChain={setChain} wallets={wallets} initialMode={launchView === "create" ? "create" : "launches"} />
+            <div id="commitment-builder"><CommitmentBuilder chain={chain} wallets={wallets.state} /></div>
           </div>
         )}
 
@@ -207,12 +274,13 @@ export function App() {
           </div>
         )}
       </main>
+      )}
 
-      <footer className="footer">
+      {!isOverview && <footer className="footer">
         {MAINNET_SWAP_ENABLED
           ? "Non-custodial Circle USDC escrow · Browser-local ZK commitments · Client-verified swaps · Zero admin withdrawal"
           : "Devnet / Testnet Only · Experimental & Unaudited · Non-custodial Circle USDC escrow · Browser-local ZK commitments · Zero admin withdrawal"}
-      </footer>
+      </footer>}
     </div>
   );
 }

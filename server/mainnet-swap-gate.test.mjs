@@ -285,29 +285,43 @@ for (const value of [undefined, "true", "TRUE"]) {
     const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, "window");
     const oldWindow = globalThis.window;
     try {
-      for (const search of ["", "?tab=swap", "?tab=SWAP"]) {
+      for (const search of ["", "?tab=overview", "?tab=launches", "?tab=agents", "?tab=swap", "?tab=SWAP"]) {
         globalThis.window = {
           location: { search, href: "http://localhost/" + search },
           localStorage: { getItem: () => null, setItem: () => {} },
           matchMedia: () => ({ matches: false }),
         };
         const rendered = app.render();
+        const overview = search === "" || search === "?tab=overview";
+        assert.match(rendered, /id="tab-overview"/);
+        if (overview) {
+          assert.match(rendered, /id="panel-overview"/);
+          assert.doesNotMatch(rendered, /id="panel-launches"|id="panel-agents"|id="panel-swap"/);
+        }
         if (enabled) {
           assert.match(rendered, /id="tab-swap"/);
-          assert.match(rendered, /Verified Swaps/);
-          assert.match(rendered, /Client-verified swaps/);
-          assert.doesNotMatch(rendered, /Devnet \/ Testnet Only/);
-          if (search) {
+          if (!overview) {
+            assert.match(rendered, /Verified Swaps/);
+            assert.match(rendered, /Client-verified swaps/);
+          }
+          if (overview) {
+            assert.match(rendered, /Devnet \/ Testnet Only · Experimental &amp; Unaudited/);
+          } else {
+            assert.doesNotMatch(rendered, /Devnet \/ Testnet Only/);
+          }
+          if (search.toLowerCase() === "?tab=swap") {
             assert.match(rendered, /id="panel-swap"/);
             assert.match(rendered, /Mainnet · Swap/);
-          } else {
+          } else if (!overview && search !== "?tab=agents") {
             assert.match(rendered, /id="panel-launches"/);
           }
         } else {
           assert.doesNotMatch(rendered, /id="tab-swap"|id="panel-swap"|Mainnet · Swap/);
           assert.doesNotMatch(rendered, /Verified Swaps|Client-verified swaps|multi-chain swaps/i);
           assert.match(rendered, /Devnet \/ Testnet Only · Experimental &amp; Unaudited/);
-          assert.match(rendered, /id="panel-launches"/);
+          if (!overview) {
+            assert.match(rendered, search === "?tab=agents" ? /id="panel-agents"/ : /id="panel-launches"/);
+          }
         }
       }
     } finally {

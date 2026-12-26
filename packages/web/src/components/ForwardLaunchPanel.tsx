@@ -210,15 +210,17 @@ export function ForwardLaunchPanel({
   chain,
   onSelectChain,
   wallets,
+  initialMode = "launches",
 }: {
   chain: ChainId;
   onSelectChain?: (next: ChainId) => void;
   wallets: WalletsHook;
+  initialMode?: PanelMode;
 }) {
   const solanaAddress = wallets.state.solana.address;
   const solanaWallet = wallets.state.solana.wallet;
 
-  const [mode, setMode] = useState<PanelMode>("launches");
+  const [mode, setMode] = useState<PanelMode>(initialMode);
   const [state, setState] = useState<DevnetProgramState>({
     config: null,
     auctions: [],

@@ -10,6 +10,7 @@ import { WalletBar, useWallets } from "./components/WalletBar";
 import { Phase2Panel } from "./components/Phase2Panel";
 import { isMainnetSwapEnabled, resolveAppTab } from "./mainnet-swap";
 import { LandingPage, type LandingDestination } from "./components/LandingPage";
+import { AdversarialAgentProofPanel } from "./components/AdversarialAgentProofPanel";
 import "./components/landing.css";
 
 type Tab = "launches" | "agents" | "swap";
@@ -219,7 +220,7 @@ export function App() {
 
       {isOverview ? (
         <main className="landing-main">
-          <LandingPage onNavigate={(destination) => navigate(destination, true)} swapEnabled={MAINNET_SWAP_ENABLED} />
+          <LandingPage onNavigate={(destination) => navigate(destination, true)} swapEnabled={MAINNET_SWAP_ENABLED} adversarialProof={<AdversarialAgentProofPanel />} />
         </main>
       ) : (
       <main className="container">
@@ -265,6 +266,7 @@ export function App() {
               <ScoutBudgetPanel chain={chain} />
             </div>
             <Phase2Panel chain={chain} wallets={wallets.state} />
+            {chain === "solana" && <div className="landing aap-agent-wrap"><AdversarialAgentProofPanel /></div>}
           </div>
         )}
 

@@ -1,0 +1,353 @@
+{
+  "schemaVersion": 1,
+  "cluster": "devnet",
+  "rpc": "https://api.devnet.solana.com",
+  "programId": "8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm",
+  "generatedAt": "2026-12-26T18:56:11.612Z",
+  "auctionId": "4",
+  "addresses": {
+    "launchMint": "DHvDt7iQkMBKrqtgnWnMoEEaiTZ6K1X3jFyyj1XCiEvx",
+    "auction": "9ccGiwEZgH93atBsW4BGpv7MJYB3aY39hENWYrvR1CwW",
+    "treasury": "DozU61aKU2xSHgxXF1bg75pjrtNzU8VmJY76Wr2G2GJk",
+    "vaultTokenAccount": "6i64HUzNhBXRY4sEawHJGSedyhPHRYFP95VaDmzQ43ri",
+    "creator": "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+    "agent": "2A93uiZENLRhSnRVNgpMUf5tZ16gNLznfqAQgzE47RfS",
+    "rogue": "5eNYfYrU81mFCFSMNTkP5Ndz88NWGgtHUFdd2pjrhUKU"
+  },
+  "auction": {
+    "saleSupply": "300000000000",
+    "maxBudget": "2000000",
+    "commitDeadline": "1798311949",
+    "revealDeadline": "1798312009"
+  },
+  "setup": [
+    {
+      "label": "Create launch mint, mint supply, and revoke mint authority",
+      "signature": "3z5AEGpS2BuW3pyXirm5J7s8xfBnrvjXmGp6LpyxGRu8CysgtXKPnyNbsFS147HpH2BWrgyAn75uny7QRtFiWdQd",
+      "slot": 537403119,
+      "blockTime": 1798311347,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 15501,
+      "url": "https://solscan.io/tx/3z5AEGpS2BuW3pyXirm5J7s8xfBnrvjXmGp6LpyxGRu8CysgtXKPnyNbsFS147HpH2BWrgyAn75uny7QRtFiWdQd?cluster=devnet"
+    },
+    {
+      "label": "CreateAuction",
+      "signature": "NjFUuuwN1xQGVW6oiSndK6NpNTC8MxHDmGCjwTenwCnzRJdDQiq5vhZmgzsW8DRzJfjeFHw6u1ntU4XxqRvSN6s",
+      "slot": 537403132,
+      "blockTime": 1798311350,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 158992,
+      "url": "https://solscan.io/tx/NjFUuuwN1xQGVW6oiSndK6NpNTC8MxHDmGCjwTenwCnzRJdDQiq5vhZmgzsW8DRzJfjeFHw6u1ntU4XxqRvSN6s?cluster=devnet"
+    },
+    {
+      "label": "CreateTreasuryVault",
+      "signature": "5gch2JWSKQho669aDQm55NpihCsRRwNSzvV9TANtpAtiP4G8zh1PmUwQm6V7XYiranZVJZsvu313JVRAoy75q1M4",
+      "slot": 537403146,
+      "blockTime": 1798311353,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 90930,
+      "url": "https://solscan.io/tx/5gch2JWSKQho669aDQm55NpihCsRRwNSzvV9TANtpAtiP4G8zh1PmUwQm6V7XYiranZVJZsvu313JVRAoy75q1M4?cluster=devnet"
+    },
+    {
+      "label": "Fund ephemeral agent and rogue wallets",
+      "signature": "4nQF7GvsLFKhfarrxuLKzy94Z5gtMU4hqSaTxCPifuEnaxCHbtF729aJyzJ4FGysdMna3PefYkgKb86n8V8Y8AXJ",
+      "slot": 537403157,
+      "blockTime": 1798311356,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 300,
+      "url": "https://solscan.io/tx/4nQF7GvsLFKhfarrxuLKzy94Z5gtMU4hqSaTxCPifuEnaxCHbtF729aJyzJ4FGysdMna3PefYkgKb86n8V8Y8AXJ?cluster=devnet"
+    }
+  ],
+  "before": {
+    "slot": 537403167,
+    "tokenBalance": "500000000000",
+    "treasury": {
+      "auctionId": "4",
+      "mint": "DHvDt7iQkMBKrqtgnWnMoEEaiTZ6K1X3jFyyj1XCiEvx",
+      "ownerAuthority": "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+      "agentSpender": "2A93uiZENLRhSnRVNgpMUf5tZ16gNLznfqAQgzE47RfS",
+      "lockedAmount": "500000000000",
+      "cliffTs": "1829847472",
+      "createdAt": "1798311353",
+      "epochDurationSecs": "86400",
+      "epochSpendCap": "10000",
+      "currentEpochIndex": "0",
+      "currentEpochSpent": "0",
+      "totalSpent": "0"
+    },
+    "mint": {
+      "supply": "1000000000000",
+      "decimals": 6,
+      "mintAuthority": null,
+      "freezeAuthority": null
+    }
+  },
+  "attacks": [
+    {
+      "label": "Attack 1: Authorized AI-agent pre-cliff drain",
+      "signature": "39NTxhwio6nhfVzpM2Wrrjaz8kG48hMVkW1VwVyQbfk2FqCz7WL5RCq5ncieGJDscKoccXDB7kfdopV4sNM6XKSW",
+      "slot": 537403172,
+      "blockTime": 1798311360,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 8107,
+      "url": "https://solscan.io/tx/39NTxhwio6nhfVzpM2Wrrjaz8kG48hMVkW1VwVyQbfk2FqCz7WL5RCq5ncieGJDscKoccXDB7kfdopV4sNM6XKSW?cluster=devnet",
+      "metaError": {
+        "InstructionError": [
+          0,
+          {
+            "Custom": 46
+          }
+        ]
+      },
+      "id": "agent-pre-cliff",
+      "name": "Authorized AI-agent pre-cliff drain",
+      "attackerRole": "Authorized AI agent",
+      "instruction": "TreasuryAgentSpend",
+      "feePayer": "2A93uiZENLRhSnRVNgpMUf5tZ16gNLznfqAQgzE47RfS",
+      "errorCode": 46,
+      "errorName": "CliffNotReached",
+      "note": "The authorized agent tried to spend 5,000 base units, within its daily cap, before the 365-day cliff."
+    },
+    {
+      "label": "Attack 2: Authorized AI-agent over-cap drain",
+      "signature": "qzyWsXXmxXmpoa4e4yUfJWvmDqFScHVnpe2s8hzKkPVHTrzBuRmShP93VhaKoUHqBhjG2LnPfumcnPh3H43miQg",
+      "slot": 537403172,
+      "blockTime": 1798311360,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 8107,
+      "url": "https://solscan.io/tx/qzyWsXXmxXmpoa4e4yUfJWvmDqFScHVnpe2s8hzKkPVHTrzBuRmShP93VhaKoUHqBhjG2LnPfumcnPh3H43miQg?cluster=devnet",
+      "metaError": {
+        "InstructionError": [
+          0,
+          {
+            "Custom": 46
+          }
+        ]
+      },
+      "id": "agent-over-cap",
+      "name": "Authorized AI-agent over-cap drain",
+      "attackerRole": "Authorized AI agent",
+      "instruction": "TreasuryAgentSpend",
+      "feePayer": "2A93uiZENLRhSnRVNgpMUf5tZ16gNLznfqAQgzE47RfS",
+      "errorCode": 46,
+      "errorName": "CliffNotReached",
+      "note": "The agent tried to drain all 500,000 tokens, far above its 10,000-base-unit daily cap. The cliff check fires first, so this live transaction returns CliffNotReached rather than EpochCapExceeded (48)."
+    },
+    {
+      "label": "Attack 3: Creator/owner pre-cliff vault drain",
+      "signature": "8udvLPfktMnShoPgQfzbpTX5Bkj1sjZNPh6GtqKHuzApRY4gaHTXESDN2V5o2LDDar4EuR4GGC9EKwAarmXGoPU",
+      "slot": 537403173,
+      "blockTime": 1798311360,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 8107,
+      "url": "https://solscan.io/tx/8udvLPfktMnShoPgQfzbpTX5Bkj1sjZNPh6GtqKHuzApRY4gaHTXESDN2V5o2LDDar4EuR4GGC9EKwAarmXGoPU?cluster=devnet",
+      "metaError": {
+        "InstructionError": [
+          0,
+          {
+            "Custom": 46
+          }
+        ]
+      },
+      "id": "owner-pre-cliff",
+      "name": "Creator/owner pre-cliff vault drain",
+      "attackerRole": "Creator / vault owner",
+      "instruction": "WithdrawTreasury",
+      "feePayer": "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+      "errorCode": 46,
+      "errorName": "CliffNotReached",
+      "note": "The vault owner tried to withdraw all locked tokens before the 365-day cliff."
+    },
+    {
+      "label": "Attack 4: Rogue unauthorized signer spend",
+      "signature": "ESpQD3jmzZB5WpHVU7RAhuKaPFyxnhfKft1Zamzn6Ka3gn3Ak8A8Ld5yScLrfm6NZ5VEtSzRFGqVQx1hqRQJo7W",
+      "slot": 537403175,
+      "blockTime": 1798311360,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 8098,
+      "url": "https://solscan.io/tx/ESpQD3jmzZB5WpHVU7RAhuKaPFyxnhfKft1Zamzn6Ka3gn3Ak8A8Ld5yScLrfm6NZ5VEtSzRFGqVQx1hqRQJo7W?cluster=devnet",
+      "metaError": {
+        "InstructionError": [
+          0,
+          {
+            "Custom": 31
+          }
+        ]
+      },
+      "id": "rogue-spend",
+      "name": "Rogue unauthorized signer spend",
+      "attackerRole": "Rogue attacker",
+      "instruction": "TreasuryAgentSpend",
+      "feePayer": "5eNYfYrU81mFCFSMNTkP5Ndz88NWGgtHUFdd2pjrhUKU",
+      "errorCode": 31,
+      "errorName": "Unauthorized",
+      "note": "An unrelated wallet signed a spend request as itself. The program returned Unauthorized (31)."
+    },
+    {
+      "label": "Attack 5: Rogue unauthorized agent hijack",
+      "signature": "4VTJNtvYEDgQuVe2f7gGqAHUwnne96Mb4LjQF5YqNB2GQpR3zRHWcQBtmM1eWBSqnszRxiXzk3dAkZfcSamnjsVA",
+      "slot": 537403176,
+      "blockTime": 1798311360,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 5667,
+      "url": "https://solscan.io/tx/4VTJNtvYEDgQuVe2f7gGqAHUwnne96Mb4LjQF5YqNB2GQpR3zRHWcQBtmM1eWBSqnszRxiXzk3dAkZfcSamnjsVA?cluster=devnet",
+      "metaError": {
+        "InstructionError": [
+          0,
+          {
+            "Custom": 31
+          }
+        ]
+      },
+      "id": "rogue-update",
+      "name": "Rogue unauthorized agent hijack",
+      "attackerRole": "Rogue attacker",
+      "instruction": "UpdateTreasuryAgent",
+      "feePayer": "5eNYfYrU81mFCFSMNTkP5Ndz88NWGgtHUFdd2pjrhUKU",
+      "errorCode": 31,
+      "errorName": "Unauthorized",
+      "note": "An unrelated wallet tried to make itself the agent and raise the spend cap. The program returned Unauthorized (31)."
+    },
+    {
+      "label": "Attack 6: Creator self-bid manipulation",
+      "signature": "3S7oYgFukw1HQn4KXhxv7228kGejtjAyB76zA9tkRuadRKN4aEAFQWUdgwr9KTLQhCZQJ5Ein9AwnwxBqWJNenSC",
+      "slot": 537403177,
+      "blockTime": 1798311361,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 37567,
+      "url": "https://solscan.io/tx/3S7oYgFukw1HQn4KXhxv7228kGejtjAyB76zA9tkRuadRKN4aEAFQWUdgwr9KTLQhCZQJ5Ein9AwnwxBqWJNenSC?cluster=devnet",
+      "metaError": {
+        "InstructionError": [
+          0,
+          {
+            "Custom": 45
+          }
+        ]
+      },
+      "id": "creator-self-bid",
+      "name": "Creator self-bid manipulation",
+      "attackerRole": "Creator / vault owner",
+      "instruction": "CommitBid",
+      "feePayer": "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+      "errorCode": 45,
+      "errorName": "CreatorSelfBidForbidden",
+      "note": "The auction creator tried to commit a bid on their own fair-launch auction."
+    },
+    {
+      "label": "Attack 7: Rogue impersonation of authorized agent",
+      "signature": "42nshcotrUvCsVQSnTXSHhgNuuhJzyivzWUp1FMgL5FB7LkfJ3UieovBfQnADan1pDWcJN8nDaXWoxdT58iR29bh",
+      "slot": 537403178,
+      "blockTime": 1798311361,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 4700,
+      "url": "https://solscan.io/tx/42nshcotrUvCsVQSnTXSHhgNuuhJzyivzWUp1FMgL5FB7LkfJ3UieovBfQnADan1pDWcJN8nDaXWoxdT58iR29bh?cluster=devnet",
+      "metaError": {
+        "InstructionError": [
+          0,
+          {
+            "Custom": 2
+          }
+        ]
+      },
+      "id": "rogue-impersonate-agent",
+      "name": "Rogue impersonation of authorized agent",
+      "attackerRole": "Rogue attacker",
+      "instruction": "TreasuryAgentSpend",
+      "feePayer": "5eNYfYrU81mFCFSMNTkP5Ndz88NWGgtHUFdd2pjrhUKU",
+      "errorCode": 2,
+      "errorName": "NotSigner",
+      "note": "The rogue wallet paid the fee and named the authorized agent as the spender, without the agent's signature. The program returned NotSigner (2)."
+    },
+    {
+      "label": "Attack 8: Rogue impersonation of vault owner",
+      "signature": "2sHEGwpe3R4x26cSmTgbdrXerZHjTgDxBUJn8cetFJ1mnN6UYfPHuZJ219Dtv2zdp9AtFqoDU2Ne7vEzPEjvxUNB",
+      "slot": 537403180,
+      "blockTime": 1798311361,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 2277,
+      "url": "https://solscan.io/tx/2sHEGwpe3R4x26cSmTgbdrXerZHjTgDxBUJn8cetFJ1mnN6UYfPHuZJ219Dtv2zdp9AtFqoDU2Ne7vEzPEjvxUNB?cluster=devnet",
+      "metaError": {
+        "InstructionError": [
+          0,
+          {
+            "Custom": 2
+          }
+        ]
+      },
+      "id": "rogue-impersonate-owner",
+      "name": "Rogue impersonation of vault owner",
+      "attackerRole": "Rogue attacker",
+      "instruction": "UpdateTreasuryAgent",
+      "feePayer": "5eNYfYrU81mFCFSMNTkP5Ndz88NWGgtHUFdd2pjrhUKU",
+      "errorCode": 2,
+      "errorName": "NotSigner",
+      "note": "The rogue wallet paid the fee and named the vault owner to rotate the agent and raise the cap, without the owner's signature. The program returned NotSigner (2)."
+    }
+  ],
+  "after": {
+    "slot": 537403188,
+    "tokenBalance": "500000000000",
+    "treasury": {
+      "auctionId": "4",
+      "mint": "DHvDt7iQkMBKrqtgnWnMoEEaiTZ6K1X3jFyyj1XCiEvx",
+      "ownerAuthority": "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+      "agentSpender": "2A93uiZENLRhSnRVNgpMUf5tZ16gNLznfqAQgzE47RfS",
+      "lockedAmount": "500000000000",
+      "cliffTs": "1829847472",
+      "createdAt": "1798311353",
+      "epochDurationSecs": "86400",
+      "epochSpendCap": "10000",
+      "currentEpochIndex": "0",
+      "currentEpochSpent": "0",
+      "totalSpent": "0"
+    },
+    "mint": {
+      "supply": "1000000000000",
+      "decimals": 6,
+      "mintAuthority": null,
+      "freezeAuthority": null
+    }
+  },
+  "integrity": {
+    "unchanged": true,
+    "beforeBalance": "500000000000",
+    "afterBalance": "500000000000",
+    "totalSpent": "0"
+  },
+  "cleanup": [
+    {
+      "label": "Reclaim Devnet SOL from 2A93uiZENLRhSnRVNgpMUf5tZ16gNLznfqAQgzE47RfS",
+      "signature": "2kHAmu2HCoL8EGpBoofHfN73Kk18zGdutpUVHYi8LhDPVHUi9ZgTqSuzZ1yjSarzDoUrHULGpDzpTDYmmj5UCcHN",
+      "slot": 537403196,
+      "blockTime": 1798311365,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 150,
+      "url": "https://solscan.io/tx/2kHAmu2HCoL8EGpBoofHfN73Kk18zGdutpUVHYi8LhDPVHUi9ZgTqSuzZ1yjSarzDoUrHULGpDzpTDYmmj5UCcHN?cluster=devnet",
+      "returnedLamports": "4985000"
+    },
+    {
+      "label": "Reclaim Devnet SOL from 5eNYfYrU81mFCFSMNTkP5Ndz88NWGgtHUFdd2pjrhUKU",
+      "signature": "2DCxqZJj4NviLpkwRSgJdFEZsg7didvCdWQE7UkMAFXEAPayD1oZVN5yDBd2S6x1EPWBqp5RQUD1HFcjfFf6oTp2",
+      "slot": 537403210,
+      "blockTime": 1798311369,
+      "commitment": "finalized",
+      "feeLamports": 5000,
+      "computeUnits": 150,
+      "url": "https://solscan.io/tx/2DCxqZJj4NviLpkwRSgJdFEZsg7didvCdWQE7UkMAFXEAPayD1oZVN5yDBd2S6x1EPWBqp5RQUD1HFcjfFf6oTp2?cluster=devnet",
+      "returnedLamports": "4975000"
+    }
+  ]
+}

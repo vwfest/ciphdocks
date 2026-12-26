@@ -10,7 +10,10 @@
   },
   "scripts": {
     "circuit:build": "bash packages/circuits/setup.sh",
-    "test": "pnpm -r --if-present test"
+    "test": "pnpm -r --if-present test && node --experimental-strip-types --test server/server.test.mjs",
+    "build": "pnpm --filter @ciphdocks/web build && node scripts/bundle-server.mjs",
+    "start": "node server/bundle.mjs",
+    "test:server": "node --experimental-strip-types --test server/server.test.mjs"
   },
   "devDependencies": {
     "@ethereumjs/common": "^10.2.0",

@@ -1,0 +1,387 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { NETWORKS, X402Facilitator, decodePaymentHeader } from "../packages/x402-facilitator/src/index.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+const WEB_DIST = path.resolve(ROOT, "packages/web/dist");
+const STELLAR_DEPLOYMENT = path.resolve(ROOT, "deployments/stellar-testnet.json");
+const BASE_DEPLOYMENT = path.resolve(ROOT, "packages/web/src/deployments/base-sepolia.json");
+
+const MAX_BODY_BYTES = 32 * 1024;
+const MAX_URL_BYTES = 2048;
+const MAX_NONCES = 10_000;
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+};
+
+class BoundedNonceStore {
+  constructor(limit) {
+    this.limit = limit;
+    this.seen = new Set();
+  }
+  has(key) {
+    return this.seen.has(key);
+  }
+  add(key) {
+    if (this.seen.size >= this.limit && !this.seen.has(key)) {
+      const err = new Error("nonce_store_full");
+      err.code = "nonce_store_full";
+      throw err;
+    }
+    this.seen.add(key);
+  }
+}
+
+const facilitator = new X402Facilitator(new BoundedNonceStore(MAX_NONCES));
+
+function securityHeaders(extra = {}) {
+  return {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    ...extra,
+  };
+}
+
+function send(res, status, body, headers = {}) {
+  const payload = Buffer.isBuffer(body) ? body : Buffer.from(body ?? "");
+  res.writeHead(status, securityHeaders({
+    "Content-Length": String(payload.length),
+    ...headers,
+  }));
+  res.end(payload);
+}
+
+function sendJson(res, status, value, headers = {}) {
+  const text = JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+  send(res, status, text, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...headers,
+  });
+}
+
+function readJsonFile(filePath) {
+  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+function deploymentsPayload() {
+  const stellar = readJsonFile(STELLAR_DEPLOYMENT);
+  let base = null;
+  try {
+    base = readJsonFile(BASE_DEPLOYMENT);
+  } catch {
+    base = { network: "eip155:84532", deployed: false };
+  }
+  return {
+    service: "ciphdocks",
+    stellarTestnet: stellar,
+    baseSepolia: base,
+  };
+}
+
+function supportedPayload() {
+  const kinds = Object.values(NETWORKS).map((cfg) => ({
+    x402Version: 2,
+    scheme: "exact",
+    network: cfg.network,
+    asset: cfg.usdcAsset,
+    extra: {
+      name: cfg.usdcName,
+      version: cfg.usdcVersion,
+      decimals: cfg.decimals,
+    },
+  }));
+  return {
+    kinds,
+    service: "ciphdocks",
+    settlement: "local-verification",
+  };
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function extractPaymentAndRequirements(body) {
+  if (!isPlainObject(body)) return { error: "invalid_body" };
+  let payment = body.payment ?? body.paymentPayload ?? body.payload;
+  const requirements = body.requirements ?? body.paymentRequirements;
+  if (typeof payment === "string") {
+    payment = decodePaymentHeader(payment);
+    if (!payment) return { error: "invalid_payment_header" };
+  }
+  if (!isPlainObject(payment) || !isPlainObject(requirements)) {
+    return { error: "missing_payment_or_requirements" };
+  }
+  return { payment, requirements };
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const declared = req.headers["content-length"];
+    if (declared != null && declared !== "") {
+      const n = Number(declared);
+      if (!Number.isFinite(n) || n < 0 || n > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error("payload_too_large"), { status: 413 }));
+        req.resume();
+        return;
+      }
+    }
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    req.on("data", (chunk) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        done = true;
+        reject(Object.assign(new Error("payload_too_large"), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("error", (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    });
+  });
+}
+
+function safeStaticPath(urlPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(urlPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0") || decoded.includes("\\")) return null;
+  const relative = decoded.replace(/^\/+/, "");
+  const resolved = path.resolve(WEB_DIST, relative);
+  const root = path.resolve(WEB_DIST);
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) return null;
+  return resolved;
+}
+
+function insideRoot(candidate) {
+  let real;
+  let rootReal;
+  try {
+    real = fs.realpathSync(candidate);
+    rootReal = fs.realpathSync(WEB_DIST);
+  } catch {
+    return false;
+  }
+  return real === rootReal || real.startsWith(rootReal + path.sep);
+}
+
+function serveFile(req, res, filePath, cache) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return false;
+  }
+  if (!stat.isFile() || !insideRoot(filePath)) return false;
+  const ext = path.extname(filePath).toLowerCase();
+  const type = MIME[ext] || "application/octet-stream";
+  const data = fs.readFileSync(filePath);
+  const headers = {
+    "Content-Type": type,
+    "Cache-Control": cache,
+  };
+  if (req.method === "HEAD") {
+    res.writeHead(200, securityHeaders({ ...headers, "Content-Length": String(data.length) }));
+    res.end();
+    return true;
+  }
+  send(res, 200, data, headers);
+  return true;
+}
+
+function serveStatic(req, res, pathname) {
+  const target = safeStaticPath(pathname);
+  if (!target) {
+    sendJson(res, 400, { error: "bad_path" });
+    return;
+  }
+  if (pathname === "/" || pathname === "") {
+    if (serveFile(req, res, path.join(WEB_DIST, "index.html"), "no-cache")) return;
+    sendJson(res, 503, { error: "web_build_missing" });
+    return;
+  }
+  if (serveFile(req, res, target, pathname.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache")) {
+    return;
+  }
+  const ext = path.extname(pathname);
+  const acceptsHtml = String(req.headers.accept || "").includes("text/html");
+  if (!ext || acceptsHtml) {
+    if (serveFile(req, res, path.join(WEB_DIST, "index.html"), "no-cache")) return;
+  }
+  sendJson(res, 404, { error: "not_found" });
+}
+
+async function handleX402Post(req, res, kind) {
+  const ctype = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  if (ctype !== "application/json") {
+    sendJson(res, 415, { error: "unsupported_media_type" });
+    req.resume();
+    return;
+  }
+  let raw;
+  try {
+    raw = await readBody(req);
+  } catch (err) {
+    const status = err && err.status === 413 ? 413 : 400;
+    if (!res.headersSent) {
+      sendJson(res, status, { error: status === 413 ? "payload_too_large" : "bad_request" });
+    }
+    return;
+  }
+  let body;
+  try {
+    body = JSON.parse(raw.toString("utf8") || "null");
+  } catch {
+    sendJson(res, 400, { error: "invalid_json" });
+    return;
+  }
+  const extracted = extractPaymentAndRequirements(body);
+  if (extracted.error) {
+    sendJson(res, 400, { error: extracted.error });
+    return;
+  }
+  try {
+    if (kind === "verify") {
+      sendJson(res, 200, facilitator.verify(extracted.payment, extracted.requirements));
+      return;
+    }
+    sendJson(res, 200, facilitator.settle(extracted.payment, extracted.requirements));
+  } catch (err) {
+    if (err && err.code === "nonce_store_full") {
+      sendJson(res, 503, { error: "capacity_exceeded" });
+      return;
+    }
+    sendJson(res, 400, { error: "invalid_payment" });
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = req.url || "/";
+    if (Buffer.byteLength(url) > MAX_URL_BYTES) {
+      sendJson(res, 414, { error: "uri_too_long" });
+      return;
+    }
+    let pathname;
+    try {
+      pathname = new URL(url, "http://localhost").pathname;
+    } catch {
+      sendJson(res, 400, { error: "bad_path" });
+      return;
+    }
+
+    if (pathname === "/api/health") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        service: "ciphdocks",
+        chains: ["base-sepolia", "stellar-testnet"],
+      });
+      return;
+    }
+
+    if (pathname === "/api/deployments") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+        return;
+      }
+      try {
+        sendJson(res, 200, deploymentsPayload());
+      } catch {
+        sendJson(res, 500, { error: "deployments_unavailable" });
+      }
+      return;
+    }
+
+    if (pathname === "/api/x402/supported") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+        return;
+      }
+      sendJson(res, 200, supportedPayload());
+      return;
+    }
+
+    if (pathname === "/api/x402/verify" || pathname === "/api/x402/settle") {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "POST" });
+        return;
+      }
+      await handleX402Post(req, res, pathname.endsWith("/settle") ? "settle" : "verify");
+      return;
+    }
+
+    if (pathname.startsWith("/api/")) {
+      sendJson(res, 404, { error: "not_found" });
+      return;
+    }
+
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+      return;
+    }
+
+    serveStatic(req, res, pathname);
+  } catch {
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: "internal_error" });
+    } else {
+      res.end();
+    }
+  }
+});
+
+server.requestTimeout = 15_000;
+server.headersTimeout = 10_000;
+server.maxHeadersCount = 50;
+
+const port = Number(process.env.PORT || 3000);
+const host = "0.0.0.0";
+
+if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+  console.error("Invalid PORT");
+  process.exit(1);
+}
+
+server.listen(port, host, () => {
+  console.log("ciphdocks listening on " + host + ":" + port);
+});

@@ -35,6 +35,7 @@ export const ZERO_PUBKEY_BASE58 = "11111111111111111111111111111111";
 
 export const CONFIG_LEN = 83;
 export const AUCTION_LEN = 2235;
+export const AUCTION_LEN_V2 = 2243;
 export const BID_LEN = 108;
 export const CREDIT_LEN = 82;
 export const TREASURY_LEN = 171;
@@ -856,6 +857,10 @@ export interface OnChainAuction {
   creatorSettled: boolean;
   clearingDone: boolean;
   bidders: string[];
+  /** On-chain minimum USDC raise floor in micro-USDC (0n = no floor; V1 accounts decode as 0n). */
+  minRaiseQuoteAmount: bigint;
+  /** 1 for legacy 2235-byte V1 accounts (e.g. Devnet Auctions #3 & #4), 2 for 2243-byte V2 accounts. */
+  layoutVersion: 1 | 2;
 }
 
 export interface OnChainBid {
@@ -935,7 +940,8 @@ export function decodeConfig(data: Uint8Array): ProgramConfig {
 }
 
 export function decodeAuction(data: Uint8Array, address = ""): OnChainAuction {
-  if (data.length !== AUCTION_LEN || data[0] !== TAG_AUCTION) {
+  const isV2 = data.length === AUCTION_LEN_V2;
+  if ((data.length !== AUCTION_LEN && !isV2) || data[0] !== TAG_AUCTION) {
     throw new Error("Invalid Auction account data.");
   }
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -980,6 +986,8 @@ export function decodeAuction(data: Uint8Array, address = ""): OnChainAuction {
     creatorSettled: creatorSettledByte === 1,
     clearingDone: clearingDoneByte === 1,
     bidders,
+    minRaiseQuoteAmount: isV2 ? dv.getBigUint64(AUCTION_LEN, true) : 0n,
+    layoutVersion: isV2 ? 2 : 1,
   };
 }
 
@@ -1151,8 +1159,13 @@ export async function buildCreateForwardLaunchIx(params: {
   maxBudget: bigint;
   commitDeadline: bigint;
   revealDeadline: bigint;
+  minRaiseQuoteAmount?: bigint;
   programId?: string;
 }): Promise<SolanaInstruction> {
+  const minRaise = params.minRaiseQuoteAmount ?? 0n;
+  if (minRaise < 0n || minRaise > U64_MAX) {
+    throw new Error("minRaiseQuoteAmount must be within 0..=u64::MAX.");
+  }
   const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
   if (params.launchMint === SOLANA_DEVNET_USDC_MINT) {
     throw new Error("Launch token mint cannot be Devnet USDC.");
@@ -1183,6 +1196,7 @@ export async function buildCreateForwardLaunchIx(params: {
       u64le(params.maxBudget),
       i64le(params.commitDeadline),
       i64le(params.revealDeadline),
+      ...(minRaise > 0n ? [u64le(minRaise)] : []),
     ]),
   };
 }
@@ -1300,11 +1314,14 @@ export async function buildEmergencyCancelIx(params: {
 
 export async function buildSettleBidIx(params: {
   bidder: string;
+  /** Optional third-party crank/creator paying rent; defaults to `params.bidder`. */
+  payer?: string;
   auctionId: bigint;
   launchMint: string;
   programId?: string;
 }): Promise<SolanaInstruction> {
   const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const payer = params.payer ?? params.bidder;
   const [[config], [auction], [bid], [creditUsdc], [creditLaunch]] = await Promise.all([
     configPda(programId),
     auctionPda(params.auctionId, programId),
@@ -1315,7 +1332,7 @@ export async function buildSettleBidIx(params: {
   return {
     programId,
     keys: [
-      { pubkey: params.bidder, isSigner: true, isWritable: true },
+      { pubkey: payer, isSigner: true, isWritable: true },
       { pubkey: config, isSigner: false, isWritable: false },
       { pubkey: auction, isSigner: false, isWritable: false },
       { pubkey: bid, isSigner: false, isWritable: true },
@@ -1356,12 +1373,15 @@ export async function buildSettleCreatorIx(params: {
 
 export async function buildClaimIx(params: {
   owner: string;
+  /** Optional third-party crank/creator pushing funds to `owner`'s ATA; defaults to `params.owner`. */
+  caller?: string;
   auctionId: bigint;
   mint: string;
   destinationAta: string;
   programId?: string;
 }): Promise<SolanaInstruction> {
   const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const caller = params.caller ?? params.owner;
   const isLaunch = params.mint !== SOLANA_DEVNET_USDC_MINT;
   const [[config], [auction], [credit], [vault], [launchVault]] = await Promise.all([
     configPda(programId),
@@ -1373,7 +1393,7 @@ export async function buildClaimIx(params: {
   return {
     programId,
     keys: [
-      { pubkey: params.owner, isSigner: true, isWritable: false },
+      { pubkey: caller, isSigner: true, isWritable: false },
       { pubkey: config, isSigner: false, isWritable: false },
       { pubkey: auction, isSigner: false, isWritable: false },
       { pubkey: credit, isSigner: false, isWritable: true },
@@ -1488,8 +1508,13 @@ export async function buildCreateFairLaunchAtomicIx(params: {
   agentSpender: string;
   epochDurationSecs: bigint;
   epochSpendCap: bigint;
+  minRaiseQuoteAmount?: bigint;
   programId?: string;
 }): Promise<SolanaInstruction> {
+  const minRaise = params.minRaiseQuoteAmount ?? 0n;
+  if (minRaise < 0n || minRaise > U64_MAX) {
+    throw new Error("minRaiseQuoteAmount must be within 0..=u64::MAX.");
+  }
   const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
   if (params.launchMint === SOLANA_DEVNET_USDC_MINT) {
     throw new Error("Launch token mint cannot be Devnet USDC.");
@@ -1550,6 +1575,7 @@ export async function buildCreateFairLaunchAtomicIx(params: {
       decodePubkey(params.agentSpender),
       i64le(params.epochDurationSecs),
       u64le(params.epochSpendCap),
+      ...(minRaise > 0n ? [u64le(minRaise)] : []),
     ]),
   };
 }
@@ -1909,7 +1935,7 @@ export async function fetchDevnetProgramState(
     const data = fromBase64(b64);
     if (data.length === CONFIG_LEN && data[0] === TAG_CONFIG) {
       try { config = decodeConfig(data); } catch {}
-    } else if (data.length === AUCTION_LEN && data[0] === TAG_AUCTION) {
+    } else if ((data.length === AUCTION_LEN || data.length === AUCTION_LEN_V2) && data[0] === TAG_AUCTION) {
       try {
         const a = decodeAuction(data, item.pubkey);
         if (a.kind === "forward_launch") auctions.push(a);
@@ -2224,4 +2250,48 @@ export async function signAndSendDevnetTx(params: {
     await new Promise((r) => setTimeout(r, 1500));
   }
   return { signature, confirmed: false };
+}
+
+/**
+ * Fair-launch supply allocation breakdown (PR #16 prep hook).
+ *
+ * In PR #15, `lpReserveSupply` defaults to `0n` and the on-chain `CreateFairLaunchAtomic`
+ * invariant strictly enforces `auctionSupply + lockedTreasurySupply === mintSupply`
+ * (0% unlocked in creator wallet on Day 1) with `auctionSupply >= 20%` of `mintSupply`.
+ * PR #16's native Raydium CPMM CPI Auto-LP Seeder can cleanly carve out `lpReserveSupply`
+ * alongside the 365-day team cliff `TreasuryVault` without changing the accounting model.
+ */
+export interface AtomicLaunchSupplyPlan {
+  mintSupply: bigint;
+  auctionSupply: bigint;
+  lockedTreasurySupply: bigint;
+  lpReserveSupply: bigint;
+  auctionShareBps: bigint;
+}
+
+export function computeFairLaunchAllocation(params: {
+  mintSupply: bigint;
+  saleSupply: bigint;
+  lpReserveSupply?: bigint;
+}): AtomicLaunchSupplyPlan {
+  const { mintSupply, saleSupply } = params;
+  const lpReserveSupply = params.lpReserveSupply ?? 0n;
+  if (mintSupply <= 0n || saleSupply <= 0n || lpReserveSupply < 0n) {
+    throw new Error("Supply allocation parameters must be non-negative with positive mintSupply and saleSupply.");
+  }
+  const auctionShareBps = (saleSupply * 10_000n) / mintSupply;
+  if (saleSupply * 10_000n < mintSupply * FAIR_LAUNCH_MIN_AUCTION_BPS) {
+    throw new Error("Day-1 auction supply must be at least 20% (2000 bps) of total mint supply.");
+  }
+  const lockedTreasurySupply = mintSupply - saleSupply - lpReserveSupply;
+  if (lockedTreasurySupply <= 0n) {
+    throw new Error("Remaining locked treasury supply must be greater than 0.");
+  }
+  return {
+    mintSupply,
+    auctionSupply: saleSupply,
+    lockedTreasurySupply,
+    lpReserveSupply,
+    auctionShareBps,
+  };
 }

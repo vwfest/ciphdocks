@@ -165,7 +165,7 @@ export function App() {
 
         {tab === "launches" && (
           <div id="panel-launches" role="tabpanel" aria-labelledby="tab-launches" className="two-col">
-            <ForwardLaunchPanel chain={chain} onSelectChain={setChain} />
+            <ForwardLaunchPanel chain={chain} onSelectChain={setChain} wallets={wallets} />
             <CommitmentBuilder chain={chain} wallets={wallets.state} />
           </div>
         )}

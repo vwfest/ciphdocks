@@ -32,6 +32,7 @@ import {
   buildInitializeMint2Ix,
   buildMintToIx,
   buildRevealBidIx,
+  buildRevokeMintAuthorityIx,
   buildSettleBidIx,
   buildSettleCreatorIx,
   bytesToHex,
@@ -48,6 +49,7 @@ import {
   decodeSplMint,
   deriveLaunchPhase,
   encodeBase58,
+  extractVerifiedSignedTx,
   formatBaseUnits,
   fromBase64,
   generateCanonicalSalt,
@@ -60,11 +62,16 @@ import {
   vaultPda,
 } from "../packages/web/src/solana/devnet.ts";
 import {
+  clearPendingBidReceipt,
   exportReceiptJson,
   loadBidReceipt,
+  loadPendingBidReceipt,
   parseAndVerifyReceiptJson,
+  pendingReceiptStorageKey,
+  promotePendingBidReceipt,
   receiptStorageKey,
   saveBidReceipt,
+  savePendingBidReceipt,
 } from "../packages/web/src/solana/receipts.ts";
 
 // 1. Exact Rust Poseidon commitment vectors from packages/contracts-solana/tests/vectors.rs
@@ -264,10 +271,15 @@ test("parseDecimalToBaseUnits and formatBaseUnits are exact with zero float roun
   assert.throws(() => parseDecimalToBaseUnits("18446744073709551616", 0), /u64 maximum/);
   // Excess decimals must throw
   assert.throws(() => parseDecimalToBaseUnits("1.0000001", 6), /Too many decimal places/);
-  // Negative or malformed must throw
-  assert.throws(() => parseDecimalToBaseUnits("-5", 6));
-  assert.throws(() => parseDecimalToBaseUnits("1e6", 6));
-  assert.throws(() => parseDecimalToBaseUnits("abc", 6));
+  // Negative, radix-prefixed, or non-decimal strings must throw (escaped decimal dot regression)
+  assert.throws(() => parseDecimalToBaseUnits("-5", 6), /valid non-negative decimal/i);
+  for (const bad of ["0x10", "0b101", "0o77", "1a2", "1e6", "abc"]) {
+    assert.throws(
+      () => parseDecimalToBaseUnits(bad, 6),
+      /valid non-negative decimal/i,
+      `Expected "${bad}" to be rejected`,
+    );
+  }
   assert.throws(() => parseDecimalToBaseUnits("1", 10), /between 0 and 9/);
 
   assert.equal(formatBaseUnits(1n, 6), "0.000001");
@@ -491,5 +503,108 @@ test("Solana Devnet launchpad client never sends bids/salts to backend APIs or l
     assert.doesNotMatch(src, /\/api\//, `${rel} must not call CiphDocks backend /api/ routes`);
     assert.doesNotMatch(src, /console\.(log|info|debug|warn|error)/, `${rel} must not log sensitive state`);
     assert.doesNotMatch(src, /pump\.fun|cdock|vwfest|mobsters/i, `${rel} must not contain forbidden references`);
+  }
+});
+
+// 10. Regression (Fix #2): :pending receipt -> promote flow & salt clobber protection
+test("pending receipt lifecycle promotes on broadcast and never clobbers an existing committed salt", () => {
+  const bidder = SOLANA_DEVNET_DEPLOYER;
+  const launchPdaAddr = "EkZ1yGT7HM7WEe8Nd64NBZwhANTxH58DPQEKvaUVM8zD";
+  const store = new Map();
+  const storage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+
+  const receipt1 = {
+    version: 1,
+    network: "solana:devnet",
+    programId: SOLANA_DEVNET_PROGRAM_ID,
+    auctionId: "1",
+    launchPda: launchPdaAddr,
+    bidder,
+    bidAmountBaseUnits: "400000",
+    maxBudgetBaseUnits: "50000000",
+    saltHex: "11".repeat(32),
+    commitmentHex: "0x" + "22".repeat(32),
+    savedAt: "2026-12-26T16:20:00.000Z",
+  };
+
+  // Pre-broadcast writes only to :pending, leaving primary empty
+  savePendingBidReceipt(receipt1, storage);
+  assert.equal(loadBidReceipt(SOLANA_DEVNET_PROGRAM_ID, launchPdaAddr, bidder, storage), null);
+  assert.deepEqual(loadPendingBidReceipt(SOLANA_DEVNET_PROGRAM_ID, launchPdaAddr, bidder, storage), receipt1);
+  assert.ok(store.has(pendingReceiptStorageKey(SOLANA_DEVNET_PROGRAM_ID, launchPdaAddr, bidder)));
+
+  // Wallet rejection / pre-broadcast failure clears :pending cleanly
+  clearPendingBidReceipt(SOLANA_DEVNET_PROGRAM_ID, launchPdaAddr, bidder, storage);
+  assert.equal(loadPendingBidReceipt(SOLANA_DEVNET_PROGRAM_ID, launchPdaAddr, bidder, storage), null);
+
+  // Re-save :pending and promote after broadcast
+  savePendingBidReceipt(receipt1, storage);
+  const promoted = promotePendingBidReceipt(
+    SOLANA_DEVNET_PROGRAM_ID,
+    launchPdaAddr,
+    bidder,
+    "5MockDevnetSig111",
+    storage,
+  );
+  assert.equal(promoted.commitTxSig, "5MockDevnetSig111");
+  assert.equal(loadPendingBidReceipt(SOLANA_DEVNET_PROGRAM_ID, launchPdaAddr, bidder, storage), null);
+  assert.equal(
+    loadBidReceipt(SOLANA_DEVNET_PROGRAM_ID, launchPdaAddr, bidder, storage)?.commitTxSig,
+    "5MockDevnetSig111",
+  );
+
+  // Attempt to overwrite committed receipt with a different salt MUST throw
+  const receipt2 = { ...receipt1, saltHex: "33".repeat(32), commitmentHex: "0x" + "44".repeat(32) };
+  assert.throws(() => savePendingBidReceipt(receipt2, storage), /Refusing to overwrite/i);
+  assert.throws(() => saveBidReceipt(receipt2, storage), /Refusing to overwrite/i);
+  // Original salt remains intact
+  assert.equal(
+    loadBidReceipt(SOLANA_DEVNET_PROGRAM_ID, launchPdaAddr, bidder, storage)?.saltHex,
+    "11".repeat(32),
+  );
+});
+
+// 11. Regression (Fix #3): SPL Token SetAuthority(MintTokens, None) instruction layout
+test("buildRevokeMintAuthorityIx encodes exact SPL Token SetAuthority(MintTokens, None)", () => {
+  const mint = encodeBase58(new Uint8Array(32).fill(42));
+  const authority = SOLANA_DEVNET_DEPLOYER;
+  const ix = buildRevokeMintAuthorityIx({ mint, currentAuthority: authority });
+  assert.equal(ix.programId, SPL_TOKEN_PROGRAM_ID);
+  assert.deepEqual(Array.from(ix.data), [6, 0, 0]);
+  assert.equal(ix.keys.length, 2);
+  assert.deepEqual(ix.keys[0], { pubkey: mint, isSigner: false, isWritable: true });
+  assert.deepEqual(ix.keys[1], { pubkey: authority, isSigner: true, isWritable: false });
+});
+
+// 12. Regression (Fix #5): extractVerifiedSignedTx enforces bytes[0] === 1 signature-count header
+test("extractVerifiedSignedTx rejects forged signature-count headers (bytes[0] !== 1)", () => {
+  const seller = SOLANA_DEVNET_DEPLOYER;
+  const mint = encodeBase58(new Uint8Array(32).fill(42));
+  const ix = buildRevokeMintAuthorityIx({ mint, currentAuthority: seller });
+  const blockhash = encodeBase58(new Uint8Array(32).fill(5));
+  const unsignedBase64 = compileLegacyTransaction({
+    feePayer: seller,
+    recentBlockhash: blockhash,
+    instructions: [ix],
+  });
+
+  // Valid signed bytes (bytes[0] === 1, non-zero 64-byte sig, identical message)
+  const valid = fromBase64(unsignedBase64);
+  valid.fill(0xab, 1, 65);
+  assert.equal(extractVerifiedSignedTx(valid, unsignedBase64)[0], 1);
+
+  // Forged bytes[0] !== 1 MUST be rejected
+  for (const badCount of [0, 2, 128, 255]) {
+    const forged = valid.slice();
+    forged[0] = badCount;
+    assert.throws(
+      () => extractVerifiedSignedTx(forged, unsignedBase64),
+      /invalid signature-count header/i,
+      `Expected bytes[0]=${badCount} to be rejected`,
+    );
   }
 });

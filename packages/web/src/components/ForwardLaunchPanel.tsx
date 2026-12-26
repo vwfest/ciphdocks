@@ -22,6 +22,7 @@ import {
   buildInitializeMint2Ix,
   buildMintToIx,
   buildRevealBidIx,
+  buildRevokeMintAuthorityIx,
   buildSettleBidIx,
   buildSettleCreatorIx,
   bytesToHex,
@@ -30,7 +31,9 @@ import {
   deriveLaunchPhase,
   devnetAddressExplorerUrl,
   devnetTxExplorerUrl,
+  fetchBidAccountExists,
   fetchDevnetProgramState,
+  fetchLiveConfigPda,
   fetchSplMintAndBalance,
   formatBaseUnits,
   generateCanonicalSalt,
@@ -47,10 +50,14 @@ import {
   type SolanaInstruction,
 } from "../solana/devnet.ts";
 import {
+  clearPendingBidReceipt,
   exportReceiptJson,
   loadBidReceipt,
+  loadPendingBidReceipt,
   parseAndVerifyReceiptJson,
+  promotePendingBidReceipt,
   saveBidReceipt,
+  savePendingBidReceipt,
   type SealedBidReceipt,
 } from "../solana/receipts.ts";
 
@@ -208,13 +215,14 @@ export function ForwardLaunchPanel({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [lastTx, setLastTx] = useState<{ label: string; sig: string } | null>(null);
+  const [lastTx, setLastTx] = useState<{ label: string; sig: string; confirmed: boolean } | null>(null);
 
   const [tokenSource, setTokenSource] = useState<TokenSourceMode>("mint_new");
   const [newName, setNewName] = useState("CiphTest Token");
   const [newSymbol, setNewSymbol] = useState("CTEST");
   const [newDecimals, setNewDecimals] = useState("6");
   const [newSupply, setNewSupply] = useState("1000000");
+  const [revokeMintAuthority, setRevokeMintAuthority] = useState(true);
   const [mintTxSig, setMintTxSig] = useState<string | null>(null);
 
   const [mintInput, setMintInput] = useState("");
@@ -234,6 +242,7 @@ export function ForwardLaunchPanel({
 
   const [bidPriceUsdc, setBidPriceUsdc] = useState("0.01");
   const [activeReceipt, setActiveReceipt] = useState<SealedBidReceipt | null>(null);
+  const [pendingReceipt, setPendingReceipt] = useState<SealedBidReceipt | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -301,10 +310,13 @@ export function ForwardLaunchPanel({
   useEffect(() => {
     if (!selectedAuction || !solanaAddress) {
       setActiveReceipt(null);
+      setPendingReceipt(null);
       return;
     }
     const saved = loadBidReceipt(SOLANA_DEVNET_PROGRAM_ID, selectedAuction.address, solanaAddress);
+    const pending = loadPendingBidReceipt(SOLANA_DEVNET_PROGRAM_ID, selectedAuction.address, solanaAddress);
     setActiveReceipt(saved);
+    setPendingReceipt(pending);
   }, [selectedAuction, solanaAddress]);
 
   const inspectMintAddress = useCallback(
@@ -406,8 +418,16 @@ export function ForwardLaunchPanel({
           amount: totalSupplyBase,
         }),
       ];
+      if (revokeMintAuthority) {
+        ixs.push(
+          buildRevokeMintAuthorityIx({
+            mint: mintAddress,
+            currentAuthority: solanaAddress,
+          }),
+        );
+      }
 
-      const sig = await signAndSendDevnetTx({
+      const { signature: sig, confirmed } = await signAndSendDevnetTx({
         instructions: ixs,
         signerPubkey: solanaAddress,
         preferredWallet: solanaWallet,
@@ -423,7 +443,7 @@ export function ForwardLaunchPanel({
       setTokenMeta((prev) => ({ ...prev, [mintAddress]: meta }));
       setMintDecimalsMap((prev) => ({ ...prev, [mintAddress]: dec }));
       setMintTxSig(sig);
-      setLastTx({ label: "Minted Devnet SPL Token", sig });
+      setLastTx({ label: revokeMintAuthority ? "Minted Fixed-Supply Devnet SPL Token" : "Minted Devnet SPL Token", sig, confirmed });
       setMintInput(mintAddress);
       setSaleSupplyInput(newSupply.trim());
       setMintInspection({
@@ -524,8 +544,24 @@ export function ForwardLaunchPanel({
     setActionError(null);
     setBusyAction("create");
     try {
+      setStatusMsg("Checking live Devnet program config status…");
+      const liveConfig = await fetchLiveConfigPda(SOLANA_DEVNET_PROGRAM_ID);
+      const liveNeedsInit = liveConfig === null;
+      const liveAuctionId = liveConfig ? liveConfig.nextId : 1n;
+      if (liveAuctionId !== reviewSummary.auctionId) {
+        setReviewSummary(null);
+        setStatusMsg(null);
+        await refreshOnChain();
+        setActionError(
+          "Another Devnet launch was created while you were reviewing (next launch ID is now #" +
+            liveAuctionId.toString() +
+            "). Please review and confirm again.",
+        );
+        return;
+      }
+
       const ixs: SolanaInstruction[] = [];
-      if (reviewSummary.needsInitialize) {
+      if (liveNeedsInit) {
         ixs.push(
           await buildInitializeIx({
             payer: solanaAddress,
@@ -536,7 +572,7 @@ export function ForwardLaunchPanel({
       ixs.push(
         await buildCreateForwardLaunchIx({
           seller: solanaAddress,
-          auctionId: reviewSummary.auctionId,
+          auctionId: liveAuctionId,
           launchMint: reviewSummary.launchMint,
           sellerLaunchAta: reviewSummary.sellerLaunchAta,
           saleSupply: reviewSummary.saleSupplyBase,
@@ -546,16 +582,16 @@ export function ForwardLaunchPanel({
         }),
       );
 
-      const sig = await signAndSendDevnetTx({
+      const { signature: sig, confirmed } = await signAndSendDevnetTx({
         instructions: ixs,
         signerPubkey: solanaAddress,
         preferredWallet: solanaWallet,
         onStatus: setStatusMsg,
       });
 
-      const createdId = reviewSummary.auctionId.toString();
+      const createdId = liveAuctionId.toString();
       setReviewSummary(null);
-      setLastTx({ label: "Created Devnet Launch #" + createdId, sig });
+      setLastTx({ label: "Created Devnet Launch #" + createdId, sig, confirmed });
       setStatusMsg(null);
       setSelectedId(createdId);
       setMode("launches");
@@ -591,7 +627,40 @@ export function ForwardLaunchPanel({
     }
 
     setBusyAction("commit");
+    let launchPdaAddr: string | null = null;
+    let broadcastSig: string | null = null;
     try {
+      const [derivedLaunchPda] = await auctionPda(selectedAuction.id);
+      launchPdaAddr = derivedLaunchPda;
+
+      // Guard 1: never clobber an existing committed localStorage receipt
+      const existingCommitted = loadBidReceipt(SOLANA_DEVNET_PROGRAM_ID, derivedLaunchPda, solanaAddress);
+      if (existingCommitted) {
+        setActiveReceipt(existingCommitted);
+        throw new Error(
+          "A committed sealed-bid receipt is already saved in this browser for this launch. Refusing to overwrite your salt.",
+        );
+      }
+
+      // Guard 2: never silently overwrite an interrupted :pending receipt
+      const existingPending = loadPendingBidReceipt(SOLANA_DEVNET_PROGRAM_ID, derivedLaunchPda, solanaAddress);
+      if (existingPending) {
+        setPendingReceipt(existingPending);
+        throw new Error(
+          "A pending sealed-bid salt from an interrupted attempt exists for this launch. Download a backup or discard it below before starting a new commit.",
+        );
+      }
+
+      // Guard 3: live on-chain bidPda check via Devnet RPC
+      setStatusMsg("Checking on-chain bid status on Solana Devnet…");
+      const alreadyOnChain = await fetchBidAccountExists(selectedAuction.id, solanaAddress);
+      if (alreadyOnChain) {
+        await refreshOnChain();
+        throw new Error(
+          "An on-chain Bid account already exists for your wallet on this launch. Refusing to generate a new salt.",
+        );
+      }
+
       setStatusMsg("Computing sealed BN254 Poseidon commitment locally in your browser…");
       const salt = generateCanonicalSalt();
       const commitment = await computeSolanaBidCommitment({
@@ -600,13 +669,12 @@ export function ForwardLaunchPanel({
         amount: bidPriceBase,
         salt,
       });
-      const [launchPdaAddr] = await auctionPda(selectedAuction.id);
       const receipt: SealedBidReceipt = {
         version: 1,
         network: "solana:devnet",
         programId: SOLANA_DEVNET_PROGRAM_ID,
         auctionId: selectedAuction.id.toString(),
-        launchPda: launchPdaAddr,
+        launchPda: derivedLaunchPda,
         bidder: solanaAddress,
         bidAmountBaseUnits: bidPriceBase.toString(),
         maxBudgetBaseUnits: selectedAuction.maxBudget.toString(),
@@ -614,8 +682,9 @@ export function ForwardLaunchPanel({
         commitmentHex: "0x" + bytesToHex(commitment),
         savedAt: new Date().toISOString(),
       };
-      saveBidReceipt(receipt);
-      setActiveReceipt(receipt);
+      // Write pre-broadcast receipt to :pending key only
+      savePendingBidReceipt(receipt);
+      setPendingReceipt(receipt);
 
       const bidderUsdcAta = await associatedTokenAddress(solanaAddress, SOLANA_DEVNET_USDC_MINT);
       const ix = await buildCommitBidIx({
@@ -625,20 +694,36 @@ export function ForwardLaunchPanel({
         bidderUsdcAta,
       });
 
-      const sig = await signAndSendDevnetTx({
+      const { signature: sig, confirmed } = await signAndSendDevnetTx({
         instructions: [ix],
         signerPubkey: solanaAddress,
         preferredWallet: solanaWallet,
         onStatus: setStatusMsg,
+        onBroadcast: (sentSig) => {
+          broadcastSig = sentSig;
+          const promoted = promotePendingBidReceipt(
+            SOLANA_DEVNET_PROGRAM_ID,
+            derivedLaunchPda,
+            solanaAddress,
+            sentSig,
+          );
+          setActiveReceipt(promoted);
+          setPendingReceipt(null);
+        },
       });
 
-      const confirmedReceipt: SealedBidReceipt = { ...receipt, commitTxSig: sig };
-      saveBidReceipt(confirmedReceipt);
-      setActiveReceipt(confirmedReceipt);
-      setLastTx({ label: "Committed Sealed Bid on Launch #" + selectedAuction.id.toString(), sig });
+      setLastTx({
+        label: "Committed Sealed Bid on Launch #" + selectedAuction.id.toString(),
+        sig,
+        confirmed,
+      });
       setStatusMsg(null);
       await refreshOnChain();
     } catch (e) {
+      if (!broadcastSig && launchPdaAddr) {
+        clearPendingBidReceipt(SOLANA_DEVNET_PROGRAM_ID, launchPdaAddr, solanaAddress);
+        setPendingReceipt(null);
+      }
       setActionError(walletErrMessage(e));
       setStatusMsg(null);
     } finally {
@@ -666,13 +751,13 @@ export function ForwardLaunchPanel({
         amount,
         salt,
       });
-      const sig = await signAndSendDevnetTx({
+      const { signature: sig, confirmed } = await signAndSendDevnetTx({
         instructions: [ix],
         signerPubkey: solanaAddress,
         preferredWallet: solanaWallet,
         onStatus: setStatusMsg,
       });
-      setLastTx({ label: "Revealed Bid on Launch #" + selectedAuction.id.toString(), sig });
+      setLastTx({ label: "Revealed Bid on Launch #" + selectedAuction.id.toString(), sig, confirmed });
       setStatusMsg(null);
       await refreshOnChain();
     } catch (e) {
@@ -696,13 +781,13 @@ export function ForwardLaunchPanel({
         auctionId: selectedAuction.id,
         biddersInCommitOrder: selectedAuction.bidders,
       });
-      const sig = await signAndSendDevnetTx({
+      const { signature: sig, confirmed } = await signAndSendDevnetTx({
         instructions: [ix],
         signerPubkey: solanaAddress,
         preferredWallet: solanaWallet,
         onStatus: setStatusMsg,
       });
-      setLastTx({ label: "Cleared Launch #" + selectedAuction.id.toString(), sig });
+      setLastTx({ label: "Cleared Launch #" + selectedAuction.id.toString(), sig, confirmed });
       setStatusMsg(null);
       await refreshOnChain();
     } catch (e) {
@@ -722,13 +807,13 @@ export function ForwardLaunchPanel({
         caller: solanaAddress,
         auctionId: selectedAuction.id,
       });
-      const sig = await signAndSendDevnetTx({
+      const { signature: sig, confirmed } = await signAndSendDevnetTx({
         instructions: [ix],
         signerPubkey: solanaAddress,
         preferredWallet: solanaWallet,
         onStatus: setStatusMsg,
       });
-      setLastTx({ label: "Cancelled Launch #" + selectedAuction.id.toString(), sig });
+      setLastTx({ label: "Cancelled Launch #" + selectedAuction.id.toString(), sig, confirmed });
       setStatusMsg(null);
       await refreshOnChain();
     } catch (e) {
@@ -812,13 +897,13 @@ export function ForwardLaunchPanel({
         return;
       }
 
-      const sig = await signAndSendDevnetTx({
+      const { signature: sig, confirmed } = await signAndSendDevnetTx({
         instructions: ixs,
         signerPubkey: solanaAddress,
         preferredWallet: solanaWallet,
         onStatus: setStatusMsg,
       });
-      setLastTx({ label: "Claimed Proceeds on Launch #" + selectedAuction.id.toString(), sig });
+      setLastTx({ label: "Claimed Proceeds on Launch #" + selectedAuction.id.toString(), sig, confirmed });
       setStatusMsg(null);
       await refreshOnChain();
     } catch (e) {
@@ -901,13 +986,13 @@ export function ForwardLaunchPanel({
         return;
       }
 
-      const sig = await signAndSendDevnetTx({
+      const { signature: sig, confirmed } = await signAndSendDevnetTx({
         instructions: ixs,
         signerPubkey: solanaAddress,
         preferredWallet: solanaWallet,
         onStatus: setStatusMsg,
       });
-      setLastTx({ label: "Claimed Creator Proceeds on Launch #" + selectedAuction.id.toString(), sig });
+      setLastTx({ label: "Claimed Creator Proceeds on Launch #" + selectedAuction.id.toString(), sig, confirmed });
       setStatusMsg(null);
       await refreshOnChain();
     } catch (e) {
@@ -931,7 +1016,7 @@ export function ForwardLaunchPanel({
         launchPda: selectedAuction.address,
         bidder: solanaAddress,
       });
-      saveBidReceipt(verified);
+      saveBidReceipt(verified, undefined, { overwrite: true });
       setActiveReceipt(verified);
     } catch (err) {
       setActionError(walletErrMessage(err));
@@ -1105,8 +1190,11 @@ export function ForwardLaunchPanel({
         </p>
       )}
       {lastTx && (
-        <p className="notice ok">
+        <p className={lastTx.confirmed ? "notice ok" : "notice warn"} role={lastTx.confirmed ? undefined : "alert"}>
           <strong>{lastTx.label}:</strong>{" "}
+          {lastTx.confirmed
+            ? "Confirmed on Solana Devnet. "
+            : "Submitted to Solana Devnet, but not yet confirmed within 45s — check Explorer before retrying. "}
           <a
             href={devnetTxExplorerUrl(lastTx.sig)}
             target="_blank"
@@ -1186,6 +1274,14 @@ export function ForwardLaunchPanel({
                   />
                 </label>
               </div>
+              <label className="row gap small" style={{ cursor: "pointer", alignItems: "center" }}>
+                <input
+                  type="checkbox"
+                  checked={revokeMintAuthority}
+                  onChange={(e) => setRevokeMintAuthority(e.target.checked)}
+                />
+                <span>Revoke mint authority (fixed supply — prevents post-launch dilution)</span>
+              </label>
               <button
                 type="button"
                 className="btn primary"
@@ -1490,6 +1586,39 @@ export function ForwardLaunchPanel({
                       </button>
                     </>
                   )}
+                </div>
+              )}
+
+              {pendingReceipt && solanaAddress && selectedAuction && (
+                <div className="notice warn small" style={{ display: "grid", gap: 6 }}>
+                  <div>
+                    <strong>Pending salt receipt from an interrupted commit</strong> (commitment{" "}
+                    <span className="mono">{pendingReceipt.commitmentHex.slice(0, 12)}…</span>). Download a backup if your wallet may have submitted the transaction, or discard it to commit again.
+                  </div>
+                  <div className="row gap">
+                    <button
+                      type="button"
+                      className="btn subtle"
+                      onClick={() =>
+                        triggerJsonDownload(
+                          "ciphdocks-devnet-launch-" + pendingReceipt.auctionId + "-pending-receipt.json",
+                          exportReceiptJson(pendingReceipt),
+                        )
+                      }
+                    >
+                      Download Pending Salt (.json)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn subtle"
+                      onClick={() => {
+                        clearPendingBidReceipt(SOLANA_DEVNET_PROGRAM_ID, selectedAuction.address, solanaAddress);
+                        setPendingReceipt(null);
+                      }}
+                    >
+                      Discard Pending
+                    </button>
+                  </div>
                 </div>
               )}
 

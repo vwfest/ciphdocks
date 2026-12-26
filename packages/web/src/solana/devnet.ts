@@ -356,7 +356,7 @@ export function parseDecimalToBaseUnits(input: string, decimals: number): bigint
     throw new Error("Token decimals must be an integer between 0 and 9.");
   }
   const trimmed = input.trim().replace(/,/g, "");
-  if (!/^(0|[1-9][0-9]*)(.[0-9]+)?$/.test(trimmed)) {
+  if (!/^(0|[1-9][0-9]*)(\.[0-9]+)?$/.test(trimmed)) {
     throw new Error("Enter a valid non-negative decimal number.");
   }
   const [wholeStr, fracStr = ""] = trimmed.split(".");
@@ -1087,6 +1087,24 @@ export function buildMintToIx(params: {
   };
 }
 
+/**
+ * SPL Token SetAuthority(AuthorityType::MintTokens = 0, new_authority = COption::None).
+ * Permanently revokes mint authority so the newly created launch token has a fixed, non-dilutable supply.
+ */
+export function buildRevokeMintAuthorityIx(params: {
+  mint: string;
+  currentAuthority: string;
+}): SolanaInstruction {
+  return {
+    programId: SPL_TOKEN_PROGRAM_ID,
+    keys: [
+      { pubkey: params.mint, isSigner: false, isWritable: true },
+      { pubkey: params.currentAuthority, isSigner: true, isWritable: false },
+    ],
+    data: new Uint8Array([6, 0, 0]), // SetAuthority(6), MintTokens(0), COption::None(0)
+  };
+}
+
 // ---------------- Legacy Solana Transaction Compiler ----------------
 
 function encodeCompactU16(value: number): Uint8Array {
@@ -1311,6 +1329,38 @@ export async function getMinimumRentForMint(rpcUrl = SOLANA_DEVNET_RPC): Promise
   return BigInt(lamports);
 }
 
+export async function fetchLiveConfigPda(
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+  rpcUrl = SOLANA_DEVNET_RPC,
+): Promise<ProgramConfig | null> {
+  const [cfgAddr] = await configPda(programId);
+  const info = await devnetRpc<{ value: { owner: string; data: [string, string] } | null }>(
+    "getAccountInfo",
+    [cfgAddr, { encoding: "base64", commitment: "confirmed" }],
+    rpcUrl,
+  );
+  if (!info?.value) return null;
+  if (info.value.owner !== programId) {
+    throw new Error(`Unexpected Config PDA owner: ${info.value.owner}.`);
+  }
+  return decodeConfig(fromBase64(info.value.data[0]));
+}
+
+export async function fetchBidAccountExists(
+  auctionId: bigint,
+  bidder: string,
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+  rpcUrl = SOLANA_DEVNET_RPC,
+): Promise<boolean> {
+  const [bidAddr] = await bidPda(auctionId, bidder, programId);
+  const info = await devnetRpc<{ value: { owner: string; data: [string, string] } | null }>(
+    "getAccountInfo",
+    [bidAddr, { encoding: "base64", commitment: "confirmed" }],
+    rpcUrl,
+  );
+  return Boolean(info?.value);
+}
+
 export function devnetTxExplorerUrl(signature: string): string {
   return `https://explorer.solana.com/tx/${encodeURIComponent(signature)}?cluster=devnet`;
 }
@@ -1367,7 +1417,7 @@ function buildWalletTxAdapter(unsignedBase64: string) {
   };
 }
 
-function extractVerifiedSignedTx(result: any, unsignedBase64: string): Uint8Array {
+export function extractVerifiedSignedTx(result: any, unsignedBase64: string): Uint8Array {
   const original = fromBase64(unsignedBase64);
   let bytes: Uint8Array;
   if (result instanceof Uint8Array) bytes = result;
@@ -1380,6 +1430,9 @@ function extractVerifiedSignedTx(result: any, unsignedBase64: string): Uint8Arra
     bytes.set(sig, 1);
   } else {
     throw new Error("Wallet did not return a signed transaction.");
+  }
+  if (bytes.length < 66 || bytes[0] !== 1) {
+    throw new Error("Wallet returned an invalid signature-count header. Broadcast aborted.");
   }
   if (bytes.length !== original.length || !equalBytes(bytes.slice(65), original.slice(65))) {
     throw new Error("Wallet returned a modified transaction message. Broadcast aborted.");
@@ -1419,13 +1472,19 @@ function findWalletStandard(provider: any): any | null {
  * Signs a compiled Devnet legacy transaction with Phantom or Solflare and submits it
  * directly to Solana Devnet RPC (never Mainnet, never CiphDocks backend).
  */
+export interface DevnetTxResult {
+  signature: string;
+  confirmed: boolean;
+}
+
 export async function signAndSendDevnetTx(params: {
   instructions: SolanaInstruction[];
   signerPubkey: string;
   preferredWallet: "Phantom" | "Solflare" | null;
   onStatus?: (msg: string) => void;
+  onBroadcast?: (signature: string) => void;
   rpcUrl?: string;
-}): Promise<string> {
+}): Promise<DevnetTxResult> {
   const rpcUrl = params.rpcUrl ?? SOLANA_DEVNET_RPC;
   const provider = getInjectedSolanaProvider(params.preferredWallet);
   if (!provider) {
@@ -1472,6 +1531,8 @@ export async function signAndSendDevnetTx(params: {
     rpcUrl,
   );
 
+  params.onBroadcast?.(signature);
+
   params.onStatus?.("Confirming transaction on Solana Devnet…");
   for (let i = 0; i < 30; i++) {
     const st = await devnetRpc<{ value: Array<{ confirmationStatus?: string; err?: unknown } | null> }>(
@@ -1484,9 +1545,9 @@ export async function signAndSendDevnetTx(params: {
       throw new Error(`Solana Devnet transaction failed on-chain: ${JSON.stringify(entry.err)}`);
     }
     if (entry?.confirmationStatus === "confirmed" || entry?.confirmationStatus === "finalized") {
-      return signature;
+      return { signature, confirmed: true };
     }
     await new Promise((r) => setTimeout(r, 1500));
   }
-  return signature;
+  return { signature, confirmed: false };
 }

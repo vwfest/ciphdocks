@@ -4,6 +4,12 @@
  * Plaintext bid amounts and secret salts are stored ONLY in the user's browser
  * localStorage (keyed by programId + launchPda + bidderPubkey) and exportable as a
  * local JSON backup file. They are NEVER logged and NEVER transmitted to any backend API.
+ *
+ * Clobber protection:
+ * - Pre-broadcast receipts are written to "<primaryKey>:pending".
+ * - Only after the commit transaction is broadcast to Solana Devnet is ":pending"
+ *   promoted to "<primaryKey>" and removed from ":pending".
+ * - An existing committed receipt at "<primaryKey>" can NEVER be silently overwritten.
  */
 
 import {
@@ -31,27 +37,26 @@ export interface SealedBidReceipt {
   savedAt: string;
 }
 
+export type ReceiptStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+function defaultStorage(): ReceiptStorage | null {
+  return typeof window !== "undefined" ? window.localStorage : null;
+}
+
 export function receiptStorageKey(programId: string, launchPda: string, bidder: string): string {
-  return `ciphdocks:solana-devnet:receipt:${programId}:${launchPda}:${bidder}`;
+  return "ciphdocks:solana-devnet:receipt:" + programId + ":" + launchPda + ":" + bidder;
 }
 
-export function saveBidReceipt(
-  receipt: SealedBidReceipt,
-  storage: Pick<Storage, "setItem"> | null = typeof window !== "undefined" ? window.localStorage : null,
-): void {
-  if (!storage) return;
-  const key = receiptStorageKey(receipt.programId, receipt.launchPda, receipt.bidder);
-  storage.setItem(key, JSON.stringify(receipt));
+export function pendingReceiptStorageKey(programId: string, launchPda: string, bidder: string): string {
+  return receiptStorageKey(programId, launchPda, bidder) + ":pending";
 }
 
-export function loadBidReceipt(
+function parseStoredReceipt(
+  raw: string | null,
   programId: string,
   launchPda: string,
   bidder: string,
-  storage: Pick<Storage, "getItem"> | null = typeof window !== "undefined" ? window.localStorage : null,
 ): SealedBidReceipt | null {
-  if (!storage) return null;
-  const raw = storage.getItem(receiptStorageKey(programId, launchPda, bidder));
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<SealedBidReceipt>;
@@ -71,6 +76,122 @@ export function loadBidReceipt(
   } catch {
     return null;
   }
+}
+
+export function loadBidReceipt(
+  programId: string,
+  launchPda: string,
+  bidder: string,
+  storage: Pick<Storage, "getItem"> | null = defaultStorage(),
+): SealedBidReceipt | null {
+  if (!storage) return null;
+  return parseStoredReceipt(
+    storage.getItem(receiptStorageKey(programId, launchPda, bidder)),
+    programId,
+    launchPda,
+    bidder,
+  );
+}
+
+export function loadPendingBidReceipt(
+  programId: string,
+  launchPda: string,
+  bidder: string,
+  storage: Pick<Storage, "getItem"> | null = defaultStorage(),
+): SealedBidReceipt | null {
+  if (!storage) return null;
+  return parseStoredReceipt(
+    storage.getItem(pendingReceiptStorageKey(programId, launchPda, bidder)),
+    programId,
+    launchPda,
+    bidder,
+  );
+}
+
+/**
+ * Saves a committed receipt to the primary key.
+ * Refuses to silently overwrite an existing committed receipt with a different commitment
+ * unless options.overwrite === true (e.g. explicit verified JSON import).
+ */
+export function saveBidReceipt(
+  receipt: SealedBidReceipt,
+  storage: Pick<Storage, "getItem" | "setItem"> | null = defaultStorage(),
+  options: { overwrite?: boolean } = {},
+): void {
+  if (!storage) return;
+  const key = receiptStorageKey(receipt.programId, receipt.launchPda, receipt.bidder);
+  if (!options.overwrite) {
+    const existing = parseStoredReceipt(
+      storage.getItem(key),
+      receipt.programId,
+      receipt.launchPda,
+      receipt.bidder,
+    );
+    if (existing && existing.commitmentHex.toLowerCase() !== receipt.commitmentHex.toLowerCase()) {
+      throw new Error(
+        "A committed sealed-bid receipt already exists for this wallet and launch. Refusing to overwrite your saved salt.",
+      );
+    }
+  }
+  storage.setItem(key, JSON.stringify(receipt));
+}
+
+/**
+ * Writes a pre-broadcast receipt to "<primaryKey>:pending".
+ * Refuses if a committed primary receipt already exists for (programId, launchPda, bidder).
+ */
+export function savePendingBidReceipt(
+  receipt: SealedBidReceipt,
+  storage: Pick<Storage, "getItem" | "setItem"> | null = defaultStorage(),
+): void {
+  if (!storage) return;
+  const existingPrimary = loadBidReceipt(receipt.programId, receipt.launchPda, receipt.bidder, storage);
+  if (existingPrimary) {
+    throw new Error(
+      "A committed sealed-bid receipt already exists for this wallet and launch. Refusing to overwrite your saved salt.",
+    );
+  }
+  const key = pendingReceiptStorageKey(receipt.programId, receipt.launchPda, receipt.bidder);
+  storage.setItem(key, JSON.stringify(receipt));
+}
+
+/**
+ * Promotes a ":pending" receipt to the primary key once broadcast succeeds, then removes ":pending".
+ */
+export function promotePendingBidReceipt(
+  programId: string,
+  launchPda: string,
+  bidder: string,
+  commitTxSig: string,
+  storage: ReceiptStorage | null = defaultStorage(),
+): SealedBidReceipt {
+  if (!storage) {
+    throw new Error("Browser storage is unavailable.");
+  }
+  const existingPrimary = loadBidReceipt(programId, launchPda, bidder, storage);
+  if (existingPrimary) {
+    throw new Error(
+      "A committed sealed-bid receipt already exists for this wallet and launch. Refusing to overwrite your saved salt.",
+    );
+  }
+  const pending = loadPendingBidReceipt(programId, launchPda, bidder, storage);
+  if (!pending) {
+    throw new Error("No pending sealed-bid receipt found to promote.");
+  }
+  const promoted: SealedBidReceipt = { ...pending, commitTxSig };
+  storage.setItem(receiptStorageKey(programId, launchPda, bidder), JSON.stringify(promoted));
+  storage.removeItem(pendingReceiptStorageKey(programId, launchPda, bidder));
+  return promoted;
+}
+
+export function clearPendingBidReceipt(
+  programId: string,
+  launchPda: string,
+  bidder: string,
+  storage: Pick<Storage, "removeItem"> | null = defaultStorage(),
+): void {
+  if (!storage) return;
+  storage.removeItem(pendingReceiptStorageKey(programId, launchPda, bidder));
 }
 
 export function exportReceiptJson(receipt: SealedBidReceipt): string {
@@ -114,7 +235,7 @@ export async function parseAndVerifyReceiptJson(
   }
   const auctionId = BigInt(raw.auctionId);
   if (expected?.auctionId !== undefined && auctionId !== expected.auctionId) {
-    throw new Error(`Receipt is for launch #${auctionId}, not launch #${expected.auctionId}.`);
+    throw new Error("Receipt is for launch #" + auctionId + ", not launch #" + expected.auctionId + ".");
   }
   const amount = BigInt(raw.bidAmountBaseUnits);
   if (amount <= 0n || amount > U64_MAX) {

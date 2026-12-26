@@ -1,0 +1,31 @@
+{
+  "network": "solana:devnet",
+  "chainId": 900,
+  "status": "local-verified-ready-for-devnet",
+  "programId": null,
+  "deployerPubkey": "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+  "usdcMint": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+  "usdcDecimals": 6,
+  "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "rejectedTokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "artifact": {
+    "target": "sbpfv3-solana-solana",
+    "sha256": "2ad3445ca0f23f2439c78461cd6c06b33d0acaee65bc7c08e5d7c57c051a9894",
+    "bytes": 258368
+  },
+  "localVerification": {
+    "nativeTests": "44 passed, 0 failed",
+    "localValidator": "SBPFv3 program deployed and exercised: initialize, forward launch, commit, reveal, pause, clear, settle, claim while paused, agent init",
+    "localProgramId": "69jd9qRvtjfEpS3TW7uyGb42StTunDb8Dz3H1DcQ6nma"
+  },
+  "devnetAttempt": {
+    "faucet": "free devnet airdrop failed (rate limited) on two attempts",
+    "deployerBalance": "0 SOL",
+    "reason": "No devnet SOL available to pay program deployment rent; deploy not attempted."
+  },
+  "commitmentBinding": {
+    "program": "SHA-256(\"ciphdocks-solana-program-v1\" || program_id)[..31]",
+    "bidder": "SHA-256(\"ciphdocks-solana-bidder-v1\" || bidder_pubkey)[..31]",
+    "undeployedContractId": 0
+  }
+}

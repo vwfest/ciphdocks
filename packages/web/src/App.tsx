@@ -91,7 +91,7 @@ export function App() {
       <header className="topbar">
         <div className="brand">
           <strong>CiphDocks</strong>
-          <span className="muted small">Phase 1 · Base + Stellar</span>
+          <span className="muted small">Phase 1 · Base + Stellar + Solana</span>
         </div>
         <div className="row gap">
           {tourEnabled && (
@@ -111,6 +111,9 @@ export function App() {
             </button>
             <button className={chain === "stellar" ? "active" : ""} onClick={() => setChain("stellar")}>
               Stellar
+            </button>
+            <button className={chain === "solana" ? "active" : ""} onClick={() => setChain("solana")}>
+              Solana
             </button>
           </div>
           <button

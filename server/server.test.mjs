@@ -85,7 +85,7 @@ test("health and deployments and supported return 200", async () => {
   const h = JSON.parse(health.body);
   assert.equal(h.ok, true);
   assert.equal(h.service, "ciphdocks");
-  assert.deepEqual(h.chains, ["base-sepolia", "stellar-testnet"]);
+  assert.deepEqual(h.chains, ["base-sepolia", "stellar-testnet", "solana-devnet"]);
 
   const dep = await request("GET", "/api/deployments");
   assert.equal(dep.status, 200);
@@ -377,4 +377,117 @@ test("commit enforces body size, content type and method", async () => {
   const get = await request("GET", "/api/commit");
   assert.equal(get.status, 405);
   assert.equal(get.headers.allow, "POST");
+});
+
+// ---------------------------------------------------------------------------
+// Solana Devnet (chainId 900)
+// ---------------------------------------------------------------------------
+import { decodeSolanaPubkey, solanaBinding } from "./commit.mjs";
+import { buildPoseidon as buildPoseidonForSolana } from "circomlibjs";
+
+const SOLANA_BIDDER = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const SOLANA_USDC_MINT = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+const solanaReq = {
+  chainId: 900,
+  auctionId: "1",
+  bidder: SOLANA_BIDDER,
+  bidAmount: "25000000",
+  maxBudget: "100000000",
+  salt: SALT,
+};
+
+test("deployments expose the Solana Devnet record and Circle Devnet USDC mint", async () => {
+  const dep = await request("GET", "/api/deployments");
+  assert.equal(dep.status, 200);
+  const d = JSON.parse(dep.body);
+  assert.equal(d.solanaDevnet.chainId, 900);
+  assert.equal(d.solanaDevnet.usdcMint, SOLANA_USDC_MINT);
+  assert.ok(["deployed", "local-verified-ready-for-devnet"].includes(d.solanaDevnet.status));
+});
+
+test("commit returns the domain-bound Poseidon commitment for Solana Devnet", async () => {
+  const res = await commit(solanaReq);
+  assert.equal(res.status, 200, res.body);
+  const j = JSON.parse(res.body);
+  assert.equal(j.chainId, 900);
+  assert.equal(j.network, "solana:devnet");
+  assert.equal(j.usdcMint, SOLANA_USDC_MINT);
+  assert.equal(j.verified, true);
+  assert.equal(j.proofGenerated, false);
+  assert.equal(j.publicSignals[1], "900");
+  const bidderHash = solanaBinding("ciphdocks-solana-bidder-v1", decodeSolanaPubkey(SOLANA_BIDDER));
+  assert.equal(j.publicSignals[5], bidderHash.toString());
+  const poseidon = await buildPoseidonForSolana();
+  const expected = BigInt(poseidon.F.toString(poseidon([
+    900n,
+    BigInt(j.publicSignals[2]),
+    1n,
+    bidderHash,
+    25000000n,
+    BigInt(SALT),
+  ])));
+  assert.equal(j.commitment, expected.toString());
+  assert.equal(res.body.includes(SALT), false);
+  const again = JSON.parse((await commit(solanaReq)).body);
+  assert.equal(again.commitment, j.commitment);
+});
+
+test("commit rejects invalid Solana Base58 / length pubkeys", async () => {
+  const bad = [
+    "0OIl" + SOLANA_BIDDER.slice(4), // characters outside the Base58 alphabet
+    SOLANA_BIDDER.slice(0, 31), // too short
+    SOLANA_BIDDER + "1", // decodes to more than 32 bytes
+    "1" + SOLANA_BIDDER, // leading zero byte -> 33 bytes
+    "11111111111111111111111111111111", // all-zero system program id
+    "0x4C29d58Ab6f62aE5F8037EF820a2557A8B130123",
+    STELLAR_BIDDER,
+    " " + SOLANA_BIDDER,
+    "<script>alert(1)</script>",
+  ];
+  for (const bidder of bad) {
+    const res = await commit({ ...solanaReq, bidder });
+    assert.equal(res.status, 400, bidder + " " + res.body);
+    assert.equal(JSON.parse(res.body).error, "invalid_bidder", bidder);
+    assert.equal(res.body.includes("<script>"), false);
+  }
+  for (const bidder of [123, null, {}, [SOLANA_BIDDER]]) {
+    const res = await commit({ ...solanaReq, bidder });
+    assert.equal(res.status, 400);
+  }
+});
+
+test("cross-chain replay: Solana commitment differs from Stellar and Base for the same bid", async () => {
+  const sol = JSON.parse((await commit(solanaReq)).body);
+  const stel = JSON.parse((await commit({ ...solanaReq, chainId: 2001, bidder: STELLAR_BIDDER })).body);
+  const base = JSON.parse((await commit({ ...solanaReq, chainId: 84532, bidder: EVM_BIDDER })).body);
+  assert.notEqual(sol.commitment, stel.commitment);
+  assert.notEqual(sol.commitment, base.commitment);
+  assert.notEqual(sol.nullifier, stel.nullifier);
+  assert.notEqual(sol.nullifier, base.nullifier);
+  // Solana bidder cannot be replayed onto other chains and vice versa.
+  assert.equal((await commit({ ...solanaReq, chainId: 2001 })).status, 400);
+  assert.equal((await commit({ ...solanaReq, chainId: 84532 })).status, 400);
+  assert.equal((await commit({ ...solanaReq, bidder: STELLAR_BIDDER })).status, 400);
+  assert.equal((await commit({ ...solanaReq, bidder: EVM_BIDDER })).status, 400);
+  // Different auction id changes the commitment.
+  const other = JSON.parse((await commit({ ...solanaReq, auctionId: "2" })).body);
+  assert.notEqual(sol.commitment, other.commitment);
+});
+
+test("Solana commit rejects bid > maxBudget and other invalid ranges", async () => {
+  const cases = [
+    [{ bidAmount: "100000001" }, "bid_exceeds_max_budget"],
+    [{ bidAmount: "0" }, "bid_amount_not_positive"],
+    [{ bidAmount: "-1" }, "invalid_bid_amount"],
+    [{ maxBudget: "0" }, "invalid_max_budget"],
+    [{ salt: "0" }, "weak_salt"],
+    [{ auctionId: "0" }, "invalid_auction_id"],
+  ];
+  for (const [patch, code] of cases) {
+    const res = await commit({ ...solanaReq, ...patch });
+    assert.equal(res.status, 400, JSON.stringify(patch));
+    assert.equal(JSON.parse(res.body).error, code, JSON.stringify(patch));
+  }
+  const ok = await commit({ ...solanaReq, bidAmount: "100000000" });
+  assert.equal(ok.status, 200);
 });

@@ -1,0 +1,517 @@
+//! Fixed little-endian account layouts and instruction codec shared by the state machine
+//! and the SBF entrypoint. Every decoder rejects wrong lengths and unknown tags.
+
+use crate::error::Error;
+
+pub type Pubkey = [u8; 32];
+
+pub const CONFIG_LEN: usize = 1 + 1 + 32 + 32 + 8 + 8 + 1; // 83
+pub const AUCTION_LEN: usize = 185 + 1 + 1 + 32 * 64; // 2235, includes settled flags and bidder list
+pub const BID_LEN: usize = 1 + 8 + 32 + 32 + 8 + 1 + 8 + 8 + 8 + 1 + 1; // 108
+pub const CREDIT_LEN: usize = 1 + 8 + 32 + 32 + 8 + 1; // 82
+pub const AGENT_LEN: usize = 1 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 32 + 1 + 8 + 25 * 16 + 1; // 567
+
+pub const TAG_CONFIG: u8 = 1;
+pub const TAG_AUCTION: u8 = 2;
+pub const TAG_BID: u8 = 3;
+pub const TAG_CREDIT: u8 = 4;
+pub const TAG_AGENT: u8 = 5;
+
+pub struct Reader<'a> {
+    b: &'a [u8],
+    o: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(b: &'a [u8]) -> Self {
+        Reader { b, o: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let end = self.o.checked_add(n).ok_or(Error::InvalidInstruction)?;
+        if end > self.b.len() {
+            return Err(Error::InvalidInstruction);
+        }
+        let s = &self.b[self.o..end];
+        self.o = end;
+        Ok(s)
+    }
+    pub fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+    pub fn bool(&mut self) -> Result<bool, Error> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::InvalidAccountData),
+        }
+    }
+    pub fn u32(&mut self) -> Result<u32, Error> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    pub fn u64(&mut self) -> Result<u64, Error> {
+        let s = self.take(8)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(s);
+        Ok(u64::from_le_bytes(a))
+    }
+    pub fn i64(&mut self) -> Result<i64, Error> {
+        Ok(self.u64()? as i64)
+    }
+    pub fn key(&mut self) -> Result<Pubkey, Error> {
+        let s = self.take(32)?;
+        let mut a = [0u8; 32];
+        a.copy_from_slice(s);
+        Ok(a)
+    }
+    pub fn done(&self) -> bool {
+        self.o == self.b.len()
+    }
+}
+
+#[derive(Default)]
+pub struct Writer {
+    pub b: Vec<u8>,
+}
+impl Writer {
+    pub fn u8(&mut self, v: u8) {
+        self.b.push(v);
+    }
+    pub fn bool(&mut self, v: bool) {
+        self.b.push(if v { 1 } else { 0 });
+    }
+    pub fn u32(&mut self, v: u32) {
+        self.b.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn u64(&mut self, v: u64) {
+        self.b.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn i64(&mut self, v: i64) {
+        self.b.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn key(&mut self, v: &Pubkey) {
+        self.b.extend_from_slice(v);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub bump: u8,
+    pub pause_authority: Pubkey,
+    pub usdc_mint: Pubkey,
+    pub chain_id: u64,
+    pub next_id: u64,
+    pub paused_new: bool,
+}
+
+impl Config {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(TAG_CONFIG);
+        w.u8(self.bump);
+        w.key(&self.pause_authority);
+        w.key(&self.usdc_mint);
+        w.u64(self.chain_id);
+        w.u64(self.next_id);
+        w.bool(self.paused_new);
+        w.b
+    }
+    pub fn decode(d: &[u8]) -> Result<Self, Error> {
+        if d.len() != CONFIG_LEN || d[0] != TAG_CONFIG {
+            return Err(Error::InvalidAccountData);
+        }
+        let mut r = Reader::new(d);
+        r.u8()?;
+        Ok(Config {
+            bump: r.u8()?,
+            pause_authority: r.key()?,
+            usdc_mint: r.key()?,
+            chain_id: r.u64()?,
+            next_id: r.u64()?,
+            paused_new: r.bool()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    ForwardLaunch = 0,
+    ReverseAgent = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Open = 0,
+    Cleared = 1,
+    Cancelled = 2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Auction {
+    pub id: u64,
+    pub kind: Kind,
+    pub status: Status,
+    pub creator: Pubkey,
+    pub launch_mint: Pubkey,
+    pub max_budget: u64,
+    pub sale_supply: u64,
+    pub commit_deadline: i64,
+    pub reveal_deadline: i64,
+    pub cancel_after: i64,
+    pub clearing_price: u64,
+    pub raised: u64,
+    pub sold: u64,
+    pub winner: Pubkey,
+    pub winning_bid: u64,
+    pub bump: u8,
+    pub vault_bump: u8,
+    pub bidder_count: u32,
+    pub creator_settled: bool,
+    pub clearing_done: bool,
+    pub bidders: Vec<Pubkey>,
+}
+
+pub const ZERO_KEY: Pubkey = [0u8; 32];
+
+impl Auction {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(TAG_AUCTION);
+        w.u64(self.id);
+        w.u8(self.kind as u8);
+        w.u8(self.status as u8);
+        w.key(&self.creator);
+        w.key(&self.launch_mint);
+        w.u64(self.max_budget);
+        w.u64(self.sale_supply);
+        w.i64(self.commit_deadline);
+        w.i64(self.reveal_deadline);
+        w.i64(self.cancel_after);
+        w.u64(self.clearing_price);
+        w.u64(self.raised);
+        w.u64(self.sold);
+        w.key(&self.winner);
+        w.u64(self.winning_bid);
+        w.u8(self.bump);
+        w.u8(self.vault_bump);
+        w.u32(self.bidder_count);
+        w.bool(self.creator_settled);
+        w.bool(self.clearing_done);
+        for i in 0..64 {
+            let k = self.bidders.get(i).copied().unwrap_or(ZERO_KEY);
+            w.key(&k);
+        }
+        w.b
+    }
+    pub fn decode(d: &[u8]) -> Result<Self, Error> {
+        if d.len() != AUCTION_LEN || d[0] != TAG_AUCTION {
+            return Err(Error::InvalidAccountData);
+        }
+        let mut r = Reader::new(d);
+        r.u8()?;
+        let id = r.u64()?;
+        let kind = match r.u8()? {
+            0 => Kind::ForwardLaunch,
+            1 => Kind::ReverseAgent,
+            _ => return Err(Error::InvalidAccountData),
+        };
+        let status = match r.u8()? {
+            0 => Status::Open,
+            1 => Status::Cleared,
+            2 => Status::Cancelled,
+            _ => return Err(Error::InvalidAccountData),
+        };
+        Ok(Auction {
+            id,
+            kind,
+            status,
+            creator: r.key()?,
+            launch_mint: r.key()?,
+            max_budget: r.u64()?,
+            sale_supply: r.u64()?,
+            commit_deadline: r.i64()?,
+            reveal_deadline: r.i64()?,
+            cancel_after: r.i64()?,
+            clearing_price: r.u64()?,
+            raised: r.u64()?,
+            sold: r.u64()?,
+            winner: r.key()?,
+            winning_bid: r.u64()?,
+            bump: r.u8()?,
+            vault_bump: r.u8()?,
+            bidder_count: r.u32()?,
+            creator_settled: r.bool()?,
+            clearing_done: r.bool()?,
+            bidders: {
+                let mut v = Vec::with_capacity(64);
+                for _ in 0..64 {
+                    v.push(r.key()?);
+                }
+                v
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bid {
+    pub auction_id: u64,
+    pub bidder: Pubkey,
+    pub commitment: [u8; 32],
+    pub escrowed: u64,
+    pub revealed: bool,
+    pub amount: u64,
+    pub allocation: u64,
+    pub payment: u64,
+    pub settled: bool,
+    pub bump: u8,
+}
+
+impl Bid {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(TAG_BID);
+        w.u64(self.auction_id);
+        w.key(&self.bidder);
+        w.key(&self.commitment);
+        w.u64(self.escrowed);
+        w.bool(self.revealed);
+        w.u64(self.amount);
+        w.u64(self.allocation);
+        w.u64(self.payment);
+        w.bool(self.settled);
+        w.u8(self.bump);
+        w.b
+    }
+    pub fn decode(d: &[u8]) -> Result<Self, Error> {
+        if d.len() != BID_LEN || d[0] != TAG_BID {
+            return Err(Error::InvalidAccountData);
+        }
+        let mut r = Reader::new(d);
+        r.u8()?;
+        Ok(Bid {
+            auction_id: r.u64()?,
+            bidder: r.key()?,
+            commitment: r.key()?,
+            escrowed: r.u64()?,
+            revealed: r.bool()?,
+            amount: r.u64()?,
+            allocation: r.u64()?,
+            payment: r.u64()?,
+            settled: r.bool()?,
+            bump: r.u8()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credit {
+    pub auction_id: u64,
+    pub owner: Pubkey,
+    pub mint: Pubkey,
+    pub amount: u64,
+    pub bump: u8,
+}
+
+impl Credit {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(TAG_CREDIT);
+        w.u64(self.auction_id);
+        w.key(&self.owner);
+        w.key(&self.mint);
+        w.u64(self.amount);
+        w.u8(self.bump);
+        w.b
+    }
+    pub fn decode(d: &[u8]) -> Result<Self, Error> {
+        if d.len() != CREDIT_LEN || d[0] != TAG_CREDIT {
+            return Err(Error::InvalidAccountData);
+        }
+        let mut r = Reader::new(d);
+        r.u8()?;
+        Ok(Credit {
+            auction_id: r.u64()?,
+            owner: r.key()?,
+            mint: r.key()?,
+            amount: r.u64()?,
+            bump: r.u8()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HourBucket {
+    pub hour_id: u64,
+    pub amount: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Agent {
+    pub owner: Pubkey,
+    pub authority: Pubkey,
+    pub usdc_mint: Pubkey,
+    pub per_call_cap: u64,
+    pub daily_cap: u64,
+    pub nonce: u64,
+    pub rotation_count: u32,
+    pub pq_policy: [u8; 32],
+    pub pq_required: bool,
+    pub total_spent: u64,
+    pub buckets: Vec<HourBucket>,
+    pub bump: u8,
+}
+
+impl Agent {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(TAG_AGENT);
+        w.key(&self.owner);
+        w.key(&self.authority);
+        w.key(&self.usdc_mint);
+        w.u64(self.per_call_cap);
+        w.u64(self.daily_cap);
+        w.u64(self.nonce);
+        w.u32(self.rotation_count);
+        w.key(&self.pq_policy);
+        w.bool(self.pq_required);
+        w.u64(self.total_spent);
+        for b in self.buckets.iter() {
+            w.u64(b.hour_id);
+            w.u64(b.amount);
+        }
+        w.u8(self.bump);
+        w.b
+    }
+    pub fn decode(d: &[u8]) -> Result<Self, Error> {
+        if d.len() != AGENT_LEN || d[0] != TAG_AGENT {
+            return Err(Error::InvalidAccountData);
+        }
+        let mut r = Reader::new(d);
+        r.u8()?;
+        let owner = r.key()?;
+        let authority = r.key()?;
+        let usdc_mint = r.key()?;
+        let per_call_cap = r.u64()?;
+        let daily_cap = r.u64()?;
+        let nonce = r.u64()?;
+        let rotation_count = r.u32()?;
+        let pq_policy = r.key()?;
+        let pq_required = r.bool()?;
+        let total_spent = r.u64()?;
+        let mut buckets = Vec::with_capacity(25);
+        for _ in 0..25 {
+            buckets.push(HourBucket { hour_id: r.u64()?, amount: r.u64()? });
+        }
+        let bump = r.u8()?;
+        Ok(Agent {
+            owner,
+            authority,
+            usdc_mint,
+            per_call_cap,
+            daily_cap,
+            nonce,
+            rotation_count,
+            pq_policy,
+            pq_required,
+            total_spent,
+            buckets,
+            bump,
+        })
+    }
+}
+
+/// Instruction set. Tag byte followed by fixed-width little-endian arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Instruction {
+    /// payer(s,w), config(w, PDA ["config"]), usdc_mint, token_program, system_program; args: pause_authority
+    Initialize { pause_authority: Pubkey },
+    /// pause_authority(s), config(w); args: paused
+    SetPauseNew { paused: bool },
+    /// seller(s,w), config(w), auction(w), vault(w), launch_vault(w), seller_launch_ata, launch_mint, usdc_mint, token_program, system_program
+    CreateForwardLaunch { sale_supply: u64, max_budget: u64, commit_deadline: i64, reveal_deadline: i64 },
+    /// poster(s,w), config(w), auction(w), vault(w), poster_usdc_ata, usdc_mint, token_program, system_program
+    CreateReverseAuction { max_budget: u64, commit_deadline: i64, reveal_deadline: i64 },
+    /// bidder(s,w), config, auction(w), bid(w), vault(w), bidder_usdc_ata, usdc_mint, token_program, system_program
+    CommitBid { auction_id: u64, commitment: [u8; 32] },
+    /// bidder(s), config, auction, bid(w)
+    RevealBid { auction_id: u64, amount: u64, salt: [u8; 32] },
+    /// caller, config, auction(w), vault(w), launch_vault(w)
+    ClearAuction { auction_id: u64 },
+    /// caller, config, auction(w)
+    EmergencyCancel { auction_id: u64 },
+    /// owner(s), config, auction, bid(w), credit(w), system_program
+    SettleBid { auction_id: u64 },
+    SettleCreator { auction_id: u64 },
+    /// owner(s,w), config, auction, credit(w), vault(w), launch_vault(w), destination, mint, token_program
+    Claim { auction_id: u64 },
+    /// owner(s,w), agent(w), usdc_mint, token_program, system_program
+    InitAgent { authority: Pubkey, per_call_cap: u64, daily_cap: u64 },
+    /// authority(s), agent(w), agent_vault, vault_authority(PDA), destination, usdc_mint, token_program
+    AgentSpend { amount: u64, nonce: u64, pq_policy: [u8; 32] },
+    /// authority(s), agent(w)
+    RotateAuthority { new_authority: Pubkey },
+    /// authority(s), agent(w)
+    SetCaps { per_call_cap: u64, daily_cap: u64 },
+    /// authority(s), agent(w)
+    SetPqPolicy { policy: [u8; 32], required: bool },
+    /// owner(s), agent, agent_vault, vault_authority(PDA), destination, usdc_mint, token_program
+    AgentOwnerWithdraw { amount: u64 },
+}
+
+fn exact(r: &Reader) -> Result<(), Error> {
+    if r.done() { Ok(()) } else { Err(Error::InvalidInstruction) }
+}
+
+impl Instruction {
+    pub fn decode(data: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(data);
+        let tag = r.u8()?;
+        let ix = match tag {
+            0 => Instruction::Initialize { pause_authority: r.key()? },
+            1 => {
+                let paused = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::InvalidInstruction),
+                };
+                Instruction::SetPauseNew { paused }
+            }
+            2 => Instruction::CreateForwardLaunch {
+                sale_supply: r.u64()?,
+                max_budget: r.u64()?,
+                commit_deadline: r.i64()?,
+                reveal_deadline: r.i64()?,
+            },
+            3 => Instruction::CreateReverseAuction {
+                max_budget: r.u64()?,
+                commit_deadline: r.i64()?,
+                reveal_deadline: r.i64()?,
+            },
+            4 => Instruction::CommitBid { auction_id: r.u64()?, commitment: r.key()? },
+            5 => Instruction::RevealBid { auction_id: r.u64()?, amount: r.u64()?, salt: r.key()? },
+            6 => Instruction::ClearAuction { auction_id: r.u64()? },
+            7 => Instruction::EmergencyCancel { auction_id: r.u64()? },
+            8 => Instruction::SettleBid { auction_id: r.u64()? },
+            16 => Instruction::SettleCreator { auction_id: r.u64()? },
+            9 => Instruction::Claim { auction_id: r.u64()? },
+            10 => Instruction::InitAgent { authority: r.key()?, per_call_cap: r.u64()?, daily_cap: r.u64()? },
+            11 => Instruction::AgentSpend { amount: r.u64()?, nonce: r.u64()?, pq_policy: r.key()? },
+            12 => Instruction::RotateAuthority { new_authority: r.key()? },
+            13 => Instruction::SetCaps { per_call_cap: r.u64()?, daily_cap: r.u64()? },
+            14 => {
+                let policy = r.key()?;
+                let required = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::InvalidInstruction),
+                };
+                Instruction::SetPqPolicy { policy, required }
+            }
+            15 => Instruction::AgentOwnerWithdraw { amount: r.u64()? },
+            _ => return Err(Error::InvalidInstruction),
+        };
+        exact(&r)?;
+        Ok(ix)
+    }
+}

@@ -1,8 +1,8 @@
-export type ChainId = "base" | "stellar";
+export type ChainId = "base" | "stellar" | "solana";
 
 export interface SwapQuoteRequest {
   chain: ChainId;
-  venue: "uniswap-v2" | "aerodrome" | "stellar-sdex";
+  venue: "uniswap-v2" | "aerodrome" | "stellar-sdex" | "jupiter";
   tokenIn: string;
   tokenOut: string;
   amountIn: number;
@@ -28,6 +28,7 @@ const REFERENCE_PRICES: Record<string, number> = {
   ORBIT: 0.25,
   XLM: 0.42,
   AERO: 1.35,
+  SOL: 180.0,
 };
 
 export function quoteSwap(req: SwapQuoteRequest): SwapQuote {
@@ -45,7 +46,9 @@ export function quoteSwap(req: SwapQuoteRequest): SwapQuote {
       ? "Aerodrome Finance (Base)"
       : req.venue === "uniswap-v2"
         ? "Uniswap V2 (Base)"
-        : "Stellar DEX (SDEX Path Payment)";
+        : req.venue === "jupiter"
+          ? "Jupiter Aggregator (Solana)"
+          : "Stellar DEX (SDEX Path Payment)";
 
   const route =
     req.tokenIn === "USDC" || req.tokenOut === "USDC"
@@ -61,7 +64,12 @@ export function quoteSwap(req: SwapQuoteRequest): SwapQuote {
     minOut: Number(minOut.toFixed(4)),
     priceImpactBps,
     feeLabel: `${(feeBps / 100).toFixed(2)}%`,
-    settlementAsset: req.chain === "base" ? "Circle USDC (Base)" : "Circle USDC (Stellar SAC)",
+    settlementAsset:
+      req.chain === "base"
+        ? "Circle USDC (Base)"
+        : req.chain === "solana"
+          ? "Circle USDC (Solana Devnet SPL)"
+          : "Circle USDC (Stellar SAC)",
     isPreviewEstimate: true,
   };
 }

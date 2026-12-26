@@ -1,8 +1,32 @@
 import stellar from "../deployments/stellar-testnet.json";
 import base from "../deployments/base-sepolia.json";
+import solana from "../deployments/solana-devnet.json";
 import type { ChainId } from "../dex/quotes";
 
 export function DeploymentBanner({ chain }: { chain: ChainId }) {
+  if (chain === "solana") {
+    const deployed = solana.status === "deployed" && typeof solana.programId === "string";
+    return (
+      <section className="card" aria-label="Deployment status">
+        <div className="card-head">
+          <h2>Network status</h2>
+          <span className="badge">{deployed ? "Live Devnet" : "Local Preview · Devnet"}</span>
+        </div>
+        <p className="muted small">
+          {deployed
+            ? "The CiphDocks Solana program is deployed on Solana Devnet."
+            : "Solana program is built and verified locally (SBPFv3) and ready for Devnet. The free Devnet faucet was rate limited, so it is not deployed yet. This screen does not submit transactions."}
+        </p>
+        <div className="quote-box">
+          <div className="row between"><span>Chain ID</span><span>900 · solana:devnet</span></div>
+          <div className="row between"><span>Program</span><span className="mono">{deployed ? solana.programId : "Not deployed yet"}</span></div>
+          <div className="row between"><span>Circle Devnet USDC mint</span><span className="mono">{solana.usdcMint}</span></div>
+          <div className="row between"><span>Token program</span><span>Classic SPL Token only (Token-2022 rejected)</span></div>
+        </div>
+      </section>
+    );
+  }
+
   if (chain === "stellar") {
     const auction = stellar.contracts["ciphdocks-auction"];
     const account = stellar.contracts["ciphdocks-mldsa-account"];

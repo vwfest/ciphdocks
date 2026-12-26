@@ -27,6 +27,56 @@ import { buildPoseidon } from "circomlibjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STELLAR_DEPLOYMENT = path.resolve(ROOT, "deployments/stellar-testnet.json");
 const BASE_DEPLOYMENT = path.resolve(ROOT, "packages/web/src/deployments/base-sepolia.json");
+const SOLANA_DEPLOYMENT = path.resolve(ROOT, "deployments/solana-devnet.json");
+
+export const SOLANA_CHAIN_ID = 900n;
+export const SOLANA_DEVNET_USDC_MINT = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+const SOLANA_PROGRAM_DOMAIN = "ciphdocks-solana-program-v1";
+const SOLANA_BIDDER_DOMAIN = "ciphdocks-solana-bidder-v1";
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/** Strict Base58 decode. Returns bytes or null on invalid characters. */
+export function base58Decode(str) {
+  if (typeof str !== "string" || str.length === 0 || str.length > 44) return null;
+  let n = 0n;
+  for (const c of str) {
+    const idx = B58.indexOf(c);
+    if (idx < 0) return null;
+    n = n * 58n + BigInt(idx);
+  }
+  let hex = n.toString(16);
+  if (hex.length % 2) hex = "0" + hex;
+  let bytes = n === 0n ? Buffer.alloc(0) : Buffer.from(hex, "hex");
+  let zeros = 0;
+  for (const c of str) {
+    if (c === "1") zeros++;
+    else break;
+  }
+  return Buffer.concat([Buffer.alloc(zeros), bytes]);
+}
+
+/** Strict Solana public key: Base58 that decodes to exactly 32 bytes. */
+export function decodeSolanaPubkey(str) {
+  if (typeof str !== "string" || str.length < 32 || str.length > 44) return null;
+  if (!/^[1-9A-HJ-NP-Za-km-z]+$/.test(str)) return null;
+  const b = base58Decode(str);
+  if (!b || b.length !== 32) return null;
+  return b;
+}
+
+/** SHA-256(domain || key)[..31] as a field element; matches packages/contracts-solana bindings. */
+export function solanaBinding(domain, keyBytes) {
+  const digest = createHash("sha256").update(domain).update(keyBytes).digest();
+  return BigInt("0x" + digest.subarray(0, 31).toString("hex"));
+}
+
+export function readSolanaDeployment() {
+  try {
+    return JSON.parse(fs.readFileSync(SOLANA_DEPLOYMENT, "utf8"));
+  } catch {
+    return null;
+  }
+}
 
 export const COMMIT_MAX_BODY_BYTES = 4 * 1024;
 const U64_MAX = (1n << 64n) - 1n;
@@ -166,6 +216,23 @@ export function resolveChain(chainId) {
       usdcDecimals: 7,
     };
   }
+  if (chainId === SOLANA_CHAIN_ID) {
+    const dep = readSolanaDeployment();
+    const programId = dep && typeof dep.programId === "string" ? decodeSolanaPubkey(dep.programId) : null;
+    const deployed = Boolean(programId) && dep.status === "deployed";
+    return {
+      chainId,
+      network: "solana:devnet",
+      family: "solana",
+      contract: deployed ? dep.programId : null,
+      // Undeployed program binds to 0, mirroring Base Sepolia before deployment.
+      contractId: deployed ? solanaBinding(SOLANA_PROGRAM_DOMAIN, programId) : 0n,
+      contractDeployed: deployed,
+      usdcSac: null,
+      usdcMint: SOLANA_DEVNET_USDC_MINT,
+      usdcDecimals: 6,
+    };
+  }
   if (chainId === 84532n) {
     let dep = null;
     try {
@@ -218,6 +285,10 @@ export function validateCommitRequest(body) {
     if (!/^0x[0-9a-fA-F]{40}$/.test(body.bidder)) throw new CommitError("invalid_bidder");
     if (/^0x0{40}$/i.test(body.bidder)) throw new CommitError("invalid_bidder");
     bidderHash = BigInt(body.bidder);
+  } else if (chain.family === "solana") {
+    const key = decodeSolanaPubkey(body.bidder);
+    if (!key || key.every((b) => b === 0)) throw new CommitError("invalid_bidder");
+    bidderHash = solanaBinding(SOLANA_BIDDER_DOMAIN, key);
   } else {
     if (!decodeStellarStrkey(body.bidder, "any")) throw new CommitError("invalid_bidder");
     bidderHash = stellarAddressBinding(body.bidder);
@@ -262,6 +333,7 @@ export async function buildCommitResponse(body) {
     auctionContract: v.chain.contract,
     contractDeployed: v.chain.contractDeployed,
     usdcSac: v.chain.usdcSac,
+    ...(v.chain.family === "solana" ? { usdcMint: v.chain.usdcMint } : {}),
     verified,
     proofGenerated: false,
   };

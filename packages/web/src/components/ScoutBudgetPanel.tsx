@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { ChainId } from "../dex/quotes";
+import { PresetRow } from "./Presets";
 
 export function ScoutBudgetPanel({ chain }: { chain: ChainId }) {
   const [totalBudget, setTotalBudget] = useState<number>(12);
@@ -12,7 +13,7 @@ export function ScoutBudgetPanel({ chain }: { chain: ChainId }) {
 
   function savePolicy() {
     setSavedMsg(
-      `Scout Agent wallet policy locked on ${chain === "base" ? "Base (EIP-3009 x402)" : "Stellar (ML-DSA-65 v2 + x402)"}: $${totalBudget} USDC total, $${clampedPerCall} per-call cap, $${clampedDaily} rolling 24h cap.`
+      `Scout Agent wallet policy locked on ${chain === "base" ? "Base (EIP-3009 x402)" : chain === "solana" ? "Solana Devnet (spend-capped agent account)" : "Stellar (ML-DSA-65 v2 + x402)"}: $${totalBudget} USDC total, $${clampedPerCall} per-call cap, $${clampedDaily} rolling 24h cap.`
     );
   }
 
@@ -63,6 +64,37 @@ export function ScoutBudgetPanel({ chain }: { chain: ChainId }) {
           />
         </label>
       </div>
+
+      <PresetRow
+        label="Scout budget"
+        current={String(totalBudget)}
+        onPick={(v) => setTotalBudget(Number(v))}
+        options={[
+          { label: "$5", value: "5" },
+          { label: "$12", value: "12", recommended: true },
+          { label: "$20", value: "20" },
+        ]}
+      />
+      <PresetRow
+        label="Per-call cap"
+        current={String(perCallCap)}
+        onPick={(v) => setPerCallCap(Number(v))}
+        options={[
+          { label: "$1", value: "1" },
+          { label: "$2", value: "2", recommended: true },
+          { label: "$5", value: "5" },
+        ]}
+      />
+      <PresetRow
+        label="Daily cap"
+        current={String(dailyCap)}
+        onPick={(v) => setDailyCap(Number(v))}
+        options={[
+          { label: "$3", value: "3" },
+          { label: "$6", value: "6", recommended: true },
+          { label: "$10", value: "10" },
+        ]}
+      />
 
       <button className="btn primary" onClick={savePolicy}>
         Apply On-Chain Spend Caps

@@ -4,8 +4,8 @@
 
 Projects run sealed-bid token launches, whitelist drops, and OTC blocks where bids remain hidden until clearing. Launching teams can hire built-in AI agents through sealed reverse auctions, and buyers can fund spend-capped personal scout agents via x402.
 
-- **Phase 1 chains:** Base (EVM) + Stellar (Soroban)
-- **Phase 2 queue:** Solana (proof formatter included in `packages/prover`)
+- **Phase 1 chains:** Base (EVM) + Stellar (Soroban) + Solana (Devnet program, locally verified)
+- **Phase 2 queue:** Solana mainnet hardening and multi-party trusted setup
 - **Live Preview (Render Free Tier):** https://ciphdocks.onrender.com
 
 > Note: Render free-tier web services sleep after ~15 minutes of inactivity, so the first request after idle may take a few seconds to wake.
@@ -18,9 +18,9 @@ Projects run sealed-bid token launches, whitelist drops, and OTC blocks where bi
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /` | Mobile-first React 19 UI (Base / Stellar switcher, sealed-bid auction console, AI agents, preview DEX swap widget) |
+| `GET /` | Mobile-first React 19 UI (Base / Stellar / Solana switcher, one-tap amount and slippage presets, sealed-bid auction console, AI agents, preview DEX swap widget) |
 | `GET /api/health` | Service health check and configured chain list |
-| `GET /api/deployments` | Live testnet deployment metadata (`deployments/stellar-testnet.json`) |
+| `GET /api/deployments` | Live testnet deployment metadata (`deployments/stellar-testnet.json`, `deployments/solana-devnet.json`) |
 | `GET /api/x402/supported` | Supported x402 v2 payment schemes (`eip155:8453`, `eip155:84532`, `stellar:pubnet`, `stellar:testnet`) |
 | `POST /api/x402/verify` | Verify Base EIP-3009 or Stellar Ed25519 x402 payment payloads |
 | `POST /api/x402/settle` | Local signature verification and nonce replay tracking (on-chain USDC broadcast not yet wired) |
@@ -152,3 +152,19 @@ cd packages/contracts-stellar && cargo test
 - **`POST /api/commit`** body: `{ chainId, auctionId, bidder, bidAmount, maxBudget, salt }` where amounts are integer base units (decimal strings preferred). `chainId` must be `2001` (Stellar Testnet) or `84532` (Base Sepolia), and the bidder address family must match the chain (Stellar strkey with valid checksum, or `0x` EVM address). Enforces `0 < bidAmount <= maxBudget`, `0 < salt < 2^248`, rejects unknown fields, and never returns `salt` or `bidAmount`. Response: `{ commitment, commitmentHex, nullifier, publicSignals, publicSignalOrder, chainId, network, auctionContract, contractDeployed, usdcSac, verified, proofGenerated }`. `verified` means the commitment was computed with the `packages/prover` Poseidon builder and the range/domain checks passed; `proofGenerated` is `false`.
 - Commitment: `Poseidon(chain_id, contract_id, auction_id, bidder_hash, bid_amount, salt)`, with `contract_id`/`bidder_hash` bound exactly as the on-chain verifiers do (Stellar: `SHA-256(XDR(ScVal::Address))[..31]`; Base: `uint160(address)`, contract binding `0` until Base Sepolia is deployed).
 - Nullifier tag: `Poseidon(domain, chain_id, contract_id, auction_id, bidder_hash, salt)`. It is an application-level tag (the circuit has no nullifier output) and excludes the bid amount.
+
+
+### Solana Devnet (Phase 1)
+
+Recorded in `deployments/solana-devnet.json`.
+
+| Item | Value |
+| --- | --- |
+| Chain ID | `900` (`solana:devnet`) |
+| Program status | `local-verified-ready-for-devnet` — SBPFv3 binary built and exercised on a local validator; Devnet deploy not completed because the free Devnet faucet was rate limited (deployer balance 0 SOL) |
+| Circle Devnet USDC mint | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` (6 decimals, classic SPL Token) |
+| Program source | `packages/contracts-solana` (AGPL-3.0-only) |
+
+`POST /api/commit` accepts `chainId: 900` with a strict Base58 Solana pubkey (must decode to exactly 32 bytes, not the all-zero key). The commitment is `Poseidon(900, program_binding, auction_id, bidder_binding, bid_amount, salt)`, where `program_binding = SHA-256("ciphdocks-solana-program-v1" || program_id)[..31]` (0 until the program is deployed) and `bidder_binding = SHA-256("ciphdocks-solana-bidder-v1" || bidder)[..31]`.
+
+The web app adds a Solana chain option, Phantom / Solflare connect (truncated Base58 address and a Devnet badge), and one-tap presets: swap slippage 0.5% / 1% / 2% (0.5% recommended and prefilled), USDC pay amounts, sealed bid amounts, per-bidder caps, reverse-auction max budget and deadline, and scout spend caps. Recommended values are prefilled on load and highlighted.

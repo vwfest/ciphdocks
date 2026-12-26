@@ -113,3 +113,22 @@ All findings below were identified via adversarial line-by-line review, remediat
 - **Approvals**: router allowance is zeroed before setting a new allowance and reset to zero after `addLiquidity`.
 - **Reentrancy**: `nonReentrant` on both entry points.
 - **Regression tests** (`packages/contracts-evm/test/seeder.test.mjs`): residual return, unauthorized caller, zero-LP router, USDC alias pair, slippage breach, expired deadline, reentrant callback.
+
+
+## Solana Phase 1 — `packages/contracts-solana`
+
+Native state-machine tests: 44 passed, 0 failed (`cargo test`: 28 auction, 14 agent, 2 vector). The SBPFv3 build was deployed to a local validator and exercised end to end (initialize, forward launch, commit, duplicate commit rejection, wrong-salt reveal rejection `0x19`, reveal via the Poseidon syscall at about 43k CU, pause, clear, settle, claim while paused, double-claim rejection, agent init). Devnet status: `local-verified-ready-for-devnet`.
+
+| Threat | Control | Regression |
+| --- | --- | --- |
+| PDA spoofing / wrong bump / wrong owner | Canonical seeds `auction`, `vault`, `bid`, `credit`, `agent`; stored bump; program-owner checks | `exploit_pda_spoofing_wrong_auction_account_rejected`, `exploit_wrong_bump_or_non_canonical_pda_rejected`, `exploit_wrong_owner_program_account_rejected`, `exploit_substituted_vault_pda_rejected`, `exploit_bid_pda_for_other_bidder_rejected` |
+| Wrong SPL mint / fake token program / Token-2022 | Circle USDC mint pinned; classic Token program only | `exploit_wrong_spl_mint_rejected`, `exploit_fake_token_program_or_token2022_substitution_rejected`, `exploit_initialize_with_non_circle_mint_rejected` |
+| Commitment replay across chain, program, auction, bidder | Domain-bound Poseidon inputs including chain 900 and bidder | `exploit_cross_chain_program_auction_bidder_replay_rejected`, `exploit_duplicate_commit_rejected`, `exploit_reveal_with_wrong_amount_or_salt_rejected_and_double_reveal_rejected` |
+| Admin withdrawal | No withdraw/sweep instruction; unknown tags rejected | `exploit_admin_withdrawal_instruction_does_not_exist` |
+| Pause blocking exits | Pause gates only new auction creation | `pause_blocks_only_new_auctions_never_withdraw_claim_or_refund` |
+| Missing signer / stolen claim | Signer checks; claim destination must be owned by the claimant | `exploit_missing_signer_cannot_commit_reveal_or_claim_for_others`, `exploit_claim_requires_owner_signature_and_owner_destination` |
+| Fee-on-transfer / balance spoofing | Vault balance delta must equal the requested amount | `exploit_fee_on_transfer_delta_mismatch_detected` |
+| Rounding / dust / overflow | Checked arithmetic; pro-rata floor; zero and dust bids rejected | `pro_rata_rounding_never_oversells_supply`, `zero_overflow_and_dust_bid_edges`, `forward_launch_clears_and_pull_claims_conserve_funds` |
+| Agent spend-cap bypass | Per-call cap, conservative 25-bucket rolling window, monotonic nonce, owner-only caps and rotation, PQ policy hook | `exploit_per_call_cap_overflow_rejected`, `daily_cap_is_rolling_24h_with_conservative_25h_window`, `exploit_replay_nonce_reuse_rejected`, `exploit_unauthorized_key_rotation_rejected`, `exploit_agent_cannot_raise_its_own_caps`, `post_quantum_policy_hook_enforced_when_required` |
+
+Server: `POST /api/commit` for chain 900 rejects invalid Base58, wrong decoded length, the all-zero key, address-family confusion with Stellar/Base, and bids above max budget. Covered in `server/server.test.mjs`.

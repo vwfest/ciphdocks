@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ChainId } from "../dex/quotes";
 import type { WalletState } from "./WalletBar";
+import { PresetRow } from "./Presets";
 
 interface CommitResult {
   commitment: string;
@@ -13,6 +14,7 @@ interface CommitResult {
   auctionContract: string | null;
   contractDeployed: boolean;
   usdcSac: string | null;
+  usdcMint?: string | null;
   verified: boolean;
 }
 
@@ -23,15 +25,25 @@ interface Deployments {
     contracts?: Record<string, { contractId?: string }>;
   };
   baseSepolia?: { deployed?: boolean };
+  solanaDevnet?: { status?: string; programId?: string | null; usdcMint?: string };
 }
 
 const DEMO_BIDDERS: Record<ChainId, string> = {
   base: "0x000000000000000000000000000000000000dEaD",
   stellar: "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7",
+  solana: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
 };
 
-const CHAIN_IDS: Record<ChainId, number> = { base: 84532, stellar: 2001 };
-const DECIMALS: Record<ChainId, number> = { base: 6, stellar: 7 };
+const CHAIN_IDS: Record<ChainId, number> = { base: 84532, stellar: 2001, solana: 900 };
+const DECIMALS: Record<ChainId, number> = { base: 6, stellar: 7, solana: 6 };
+
+const DEFAULT_CAP: Record<ChainId, string> = { base: "2500", stellar: "1000", solana: "1000" };
+
+const CHAIN_LABEL: Record<ChainId, string> = {
+  base: "Base Sepolia · chain 84532",
+  stellar: "Stellar Testnet · chain 2001",
+  solana: "Solana Devnet · chain 900",
+};
 
 /** Convert a human USDC amount ("12.5") to integer base units without floating point. */
 export function usdcToBaseUnits(input: string, decimals: number): string | null {
@@ -60,7 +72,7 @@ const ERROR_TEXT: Record<string, string> = {
 
 export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets: WalletState }) {
   const [amount, setAmount] = useState("25");
-  const [maxBudget, setMaxBudget] = useState(chain === "base" ? "2500" : "1000");
+  const [maxBudget, setMaxBudget] = useState(DEFAULT_CAP[chain]);
   const [auctionId, setAuctionId] = useState("1");
   const [result, setResult] = useState<CommitResult | null>(null);
   const [saltUsed, setSaltUsed] = useState<string | null>(null);
@@ -85,10 +97,11 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
     setResult(null);
     setError(null);
     setSaltUsed(null);
-    setMaxBudget(chain === "base" ? "2500" : "1000");
+    setMaxBudget(DEFAULT_CAP[chain]);
   }, [chain]);
 
-  const connected = chain === "base" ? wallets.base.address : wallets.stellar.address;
+  const connected =
+    chain === "base" ? wallets.base.address : chain === "solana" ? wallets.solana.address : wallets.stellar.address;
   const bidder = connected ?? DEMO_BIDDERS[chain];
 
   async function generate() {
@@ -142,7 +155,7 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
     <section className="card" aria-label="Live sealed-bid commitment builder">
       <div className="card-head">
         <h2>Live Sealed-Bid Commitment</h2>
-        <span className="pill">{chain === "base" ? "Base Sepolia · chain 84532" : "Stellar Testnet · chain 2001"}</span>
+        <span className="pill">{CHAIN_LABEL[chain]}</span>
       </div>
       <p className="muted small">
         Computes the real BN254 Poseidon commitment Poseidon(chain_id, contract_id, auction_id, bidder_hash, bid_amount, salt)
@@ -156,12 +169,24 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
           <span className="mono">{bidder}</span>
         </div>
         {!connected && (
-          <div className="muted small">Demo bidder (wallet not connected). Connect {chain === "base" ? "a Base wallet" : "Freighter"} above to bind your own address.</div>
+          <div className="muted small">Demo bidder (wallet not connected). Connect {chain === "base" ? "a Base wallet" : chain === "solana" ? "Phantom or Solflare" : "Freighter"} above to bind your own address.</div>
         )}
         {chain === "stellar" ? (
           <>
             <div className="row between"><span>Auction escrow (live)</span><span className="mono">{escrow ?? "loading…"}</span></div>
             <div className="row between"><span>Circle Testnet USDC SAC</span><span className="mono">{stellar?.usdcSac ?? "loading…"}</span></div>
+          </>
+        ) : chain === "solana" ? (
+          <>
+            <div className="row between">
+              <span>Program</span>
+              <span className="mono">
+                {deployments?.solanaDevnet?.status === "deployed" && deployments.solanaDevnet.programId
+                  ? deployments.solanaDevnet.programId
+                  : "Not deployed to Devnet yet (program binding = 0)"}
+              </span>
+            </div>
+            <div className="row between"><span>Circle Devnet USDC mint</span><span className="mono">4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU</span></div>
           </>
         ) : (
           <div className="row between">
@@ -185,6 +210,35 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
           <input type="text" inputMode="numeric" autoComplete="off" value={auctionId} onChange={(e) => setAuctionId(e.target.value)} />
         </label>
       </div>
+      <PresetRow
+        label="Bid amount"
+        current={amount}
+        onPick={setAmount}
+        options={[
+          { label: "$10", value: "10" },
+          { label: "$25", value: "25", recommended: true },
+          { label: "$50", value: "50" },
+          { label: "$100", value: "100" },
+        ]}
+      />
+      <PresetRow
+        label="Per-bidder cap"
+        current={maxBudget}
+        onPick={setMaxBudget}
+        options={
+          chain === "base"
+            ? [
+                { label: "$1,000", value: "1000" },
+                { label: "$2,500", value: "2500", recommended: true },
+                { label: "$5,000", value: "5000" },
+              ]
+            : [
+                { label: "$500", value: "500" },
+                { label: "$1,000", value: "1000", recommended: true },
+                { label: "$2,500", value: "2500" },
+              ]
+        }
+      />
       <button className="btn primary" onClick={generate} disabled={loading}>
         {loading ? "Computing…" : "Generate Groth16 Commitment"}
       </button>

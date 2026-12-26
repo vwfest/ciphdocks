@@ -10,6 +10,7 @@ const ROOT = path.resolve(__dirname, "..");
 const WEB_DIST = path.resolve(ROOT, "packages/web/dist");
 const STELLAR_DEPLOYMENT = path.resolve(ROOT, "deployments/stellar-testnet.json");
 const BASE_DEPLOYMENT = path.resolve(ROOT, "packages/web/src/deployments/base-sepolia.json");
+const SOLANA_DEPLOYMENT = path.resolve(ROOT, "deployments/solana-devnet.json");
 
 const MAX_BODY_BYTES = 32 * 1024;
 const MAX_URL_BYTES = 2048;
@@ -93,10 +94,17 @@ function deploymentsPayload() {
   } catch {
     base = { network: "eip155:84532", deployed: false };
   }
+  let solana = null;
+  try {
+    solana = readJsonFile(SOLANA_DEPLOYMENT);
+  } catch {
+    solana = { network: "solana:devnet", chainId: 900, status: "local-verified-ready-for-devnet" };
+  }
   return {
     service: "ciphdocks",
     stellarTestnet: stellar,
     baseSepolia: base,
+    solanaDevnet: solana,
   };
 }
 
@@ -379,7 +387,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         service: "ciphdocks",
-        chains: ["base-sepolia", "stellar-testnet"],
+        chains: ["base-sepolia", "stellar-testnet", "solana-devnet"],
       });
       return;
     }

@@ -1,16 +1,28 @@
 import { useMemo, useState } from "react";
 import { quoteSwap, type ChainId } from "../dex/quotes";
+import { PresetRow } from "./Presets";
 
 export function DexSwapWidget({ chain }: { chain: ChainId }) {
-  const [venue, setVenue] = useState<"uniswap-v2" | "aerodrome" | "stellar-sdex">(
-    chain === "base" ? "aerodrome" : "stellar-sdex"
+  const [venue, setVenue] = useState<"uniswap-v2" | "aerodrome" | "stellar-sdex" | "jupiter">(
+    chain === "base" ? "aerodrome" : chain === "solana" ? "jupiter" : "stellar-sdex"
   );
+  // Recommended defaults, prefilled on load: 100 USDC and 0.5% slippage.
   const [amountIn, setAmountIn] = useState<string>("100");
-  const [slippageBps, setSlippageBps] = useState<number>(50);
+  const [slippagePct, setSlippagePct] = useState<string>("0.5");
 
-  const effectiveVenue = chain === "stellar" ? "stellar-sdex" : venue === "stellar-sdex" ? "aerodrome" : venue;
+  const effectiveVenue =
+    chain === "stellar"
+      ? "stellar-sdex"
+      : chain === "solana"
+        ? "jupiter"
+        : venue === "stellar-sdex" || venue === "jupiter"
+          ? "aerodrome"
+          : venue;
   const tokenIn = "USDC";
-  const tokenOut = chain === "base" ? "ORBIT" : "XLM";
+  const tokenOut = chain === "base" ? "ORBIT" : chain === "solana" ? "SOL" : "XLM";
+  const slippageNum = Number(slippagePct);
+  const slippageValid = Number.isFinite(slippageNum) && slippageNum >= 0.05 && slippageNum <= 5;
+  const slippageBps = slippageValid ? Math.round(slippageNum * 100) : 50;
 
   const quote = useMemo(
     () =>
@@ -29,7 +41,7 @@ export function DexSwapWidget({ chain }: { chain: ChainId }) {
     <section className="card">
       <div className="card-head">
         <h2>In-App DEX Swap</h2>
-        <span className="pill">{chain === "base" ? "Base DEX" : "Stellar SDEX"}</span>
+        <span className="pill">{chain === "base" ? "Base DEX" : chain === "solana" ? "Solana · Jupiter" : "Stellar SDEX"}</span>
       </div>
 
       {chain === "base" && (
@@ -61,17 +73,43 @@ export function DexSwapWidget({ chain }: { chain: ChainId }) {
           />
         </label>
         <label>
-          Slippage (bps)
+          Slippage tolerance (%)
           <input
             type="number"
-            min="5"
-            max="500"
-            step="5"
-            value={slippageBps}
-            onChange={(e) => setSlippageBps(Number(e.target.value))}
+            inputMode="decimal"
+            min="0.05"
+            max="5"
+            step="0.05"
+            value={slippagePct}
+            onChange={(e) => setSlippagePct(e.target.value)}
           />
         </label>
       </div>
+
+      <PresetRow
+        label="Pay amount"
+        current={amountIn}
+        onPick={setAmountIn}
+        options={[
+          { label: "$25", value: "25" },
+          { label: "$100", value: "100", recommended: true },
+          { label: "$250", value: "250" },
+          { label: "$500", value: "500" },
+        ]}
+      />
+      <PresetRow
+        label="Slippage"
+        current={slippagePct}
+        onPick={setSlippagePct}
+        options={[
+          { label: "0.5%", value: "0.5", recommended: true },
+          { label: "1%", value: "1" },
+          { label: "2%", value: "2" },
+        ]}
+      />
+      {!slippageValid && (
+        <div className="receipt error" role="alert">Slippage must be between 0.05% and 5%. Quote uses the recommended 0.5% until fixed.</div>
+      )}
 
       <div className="quote-box">
         <div className="row between"><span>Venue</span><strong>{quote.venueLabel}</strong></div>

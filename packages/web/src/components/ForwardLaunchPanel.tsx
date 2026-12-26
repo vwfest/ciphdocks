@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { ChainId } from "../dex/quotes";
+import { PresetRow } from "./Presets";
 
 interface LaunchItem {
   id: number;
@@ -39,6 +40,18 @@ const SAMPLE_LAUNCHES: LaunchItem[] = [
     phase: "Reveal Open",
     endsIn: "01h 42m",
   },
+  {
+    id: 3,
+    name: "SolDock",
+    symbol: "SDOCK",
+    chain: "solana",
+    supply: "750,000 SDOCK",
+    maxBidUsdc: 1000,
+    lpBps: 0,
+    lpMode: "None",
+    phase: "Commit Open",
+    endsIn: "06h 00m",
+  },
 ];
 
 export function ForwardLaunchPanel({ chain }: { chain: ChainId }) {
@@ -60,7 +73,7 @@ export function ForwardLaunchPanel({ chain }: { chain: ChainId }) {
     <section className="card">
       <div className="card-head">
         <h2>Sealed-Bid Forward Launches</h2>
-        <span className="pill">{chain === "base" ? "Base · Circle USDC" : "Stellar · Soroban"}</span>
+        <span className="pill">{chain === "base" ? "Base · Circle USDC" : chain === "solana" ? "Solana · Devnet SPL USDC" : "Stellar · Soroban"}</span>
       </div>
       <p className="muted">
         Bids stay hidden via BN254 Groth16 proofs until reveal. Uniform clearing price with pro-rata marginal fill and pull-based refunds.
@@ -100,6 +113,17 @@ export function ForwardLaunchPanel({ chain }: { chain: ChainId }) {
               Generate Proof &amp; Commit
             </button>
           </div>
+          <PresetRow
+            label="Limit price"
+            current={bidPrice}
+            onPick={setBidPrice}
+            options={[
+              { label: "$0.10", value: "0.10" },
+              { label: "$0.25", value: "0.25", recommended: true },
+              { label: "$0.50", value: "0.50" },
+              { label: "$1.00", value: "1.00" },
+            ]}
+          />
 
           {receipt && <div className="receipt">{receipt}</div>}
         </div>

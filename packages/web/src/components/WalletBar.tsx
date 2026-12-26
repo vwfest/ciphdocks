@@ -3,12 +3,21 @@ import { useCallback, useEffect, useState } from "react";
 export interface WalletState {
   base: { address: string | null; chainId: string | null };
   stellar: { address: string | null; network: string | null };
+  solana: { address: string | null; wallet: "Phantom" | "Solflare" | null };
 }
 
 interface Eip1193Provider {
   request(args: { method: string; params?: unknown[] }): Promise<unknown>;
   on?(event: string, handler: (...args: unknown[]) => void): void;
   removeListener?(event: string, handler: (...args: unknown[]) => void): void;
+}
+
+interface SolanaProvider {
+  isPhantom?: boolean;
+  isSolflare?: boolean;
+  publicKey?: { toString(): string } | null;
+  connect(opts?: { onlyIfTrusted?: boolean }): Promise<{ publicKey?: { toString(): string } } | void>;
+  on?(event: string, handler: (...args: unknown[]) => void): void;
 }
 
 interface FreighterBridge {
@@ -23,12 +32,35 @@ declare global {
     ethereum?: Eip1193Provider;
     freighterApi?: FreighterBridge;
     freighter?: FreighterBridge;
+    solana?: SolanaProvider;
+    solflare?: SolanaProvider;
   }
 }
 
 export const BASE_SEPOLIA_HEX = "0x14a34";
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const STELLAR_ADDRESS = /^[GC][A-Z2-7]{55}$/;
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/** True only when value is Base58 that decodes to exactly 32 bytes and is not the all-zero key. */
+export function isSolanaAddress(value: unknown): value is string {
+  if (typeof value !== "string" || value.length < 32 || value.length > 44) return false;
+  let n = 0n;
+  for (const c of value) {
+    const i = B58.indexOf(c);
+    if (i < 0) return false;
+    n = n * 58n + BigInt(i);
+  }
+  let leading = 0;
+  for (const c of value) {
+    if (c === "1") leading++;
+    else break;
+  }
+  let hex = n.toString(16);
+  if (hex.length % 2) hex = "0" + hex;
+  const body = n === 0n ? 0 : hex.length / 2;
+  return leading + body === 32 && !(leading === 32);
+}
 
 export function truncate(addr: string): string {
   return addr.length > 12 ? addr.slice(0, 6) + "…" + addr.slice(-4) : addr;
@@ -73,7 +105,10 @@ export function useWallets() {
   const [stellarNetwork, setStellarNetwork] = useState<string | null>(null);
   const [baseHint, setBaseHint] = useState<string | null>(null);
   const [stellarHint, setStellarHint] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"base" | "stellar" | null>(null);
+  const [solanaAddress, setSolanaAddress] = useState<string | null>(null);
+  const [solanaWallet, setSolanaWallet] = useState<"Phantom" | "Solflare" | null>(null);
+  const [solanaHint, setSolanaHint] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"base" | "stellar" | "solana" | null>(null);
 
   useEffect(() => {
     const eth = window.ethereum;
@@ -152,16 +187,41 @@ export function useWallets() {
     }
   }, []);
 
+  const connectSolana = useCallback(async () => {
+    const phantom = window.solana && typeof window.solana.connect === "function" ? window.solana : null;
+    const solflare = window.solflare && typeof window.solflare.connect === "function" ? window.solflare : null;
+    const provider = phantom ?? solflare;
+    if (!provider) {
+      setSolanaHint("install");
+      return;
+    }
+    setBusy("solana");
+    setSolanaHint(null);
+    try {
+      const res = await provider.connect();
+      const key = res && typeof res === "object" && res.publicKey ? res.publicKey : provider.publicKey;
+      const address = key && typeof key.toString === "function" ? key.toString() : null;
+      if (!isSolanaAddress(address)) throw new Error("bad_account");
+      setSolanaAddress(address);
+      setSolanaWallet(provider === phantom ? "Phantom" : "Solflare");
+    } catch {
+      setSolanaHint("rejected");
+    } finally {
+      setBusy(null);
+    }
+  }, []);
+
   const state: WalletState = {
     base: { address: baseAddress, chainId: baseChain },
     stellar: { address: stellarAddress, network: stellarNetwork },
+    solana: { address: solanaAddress, wallet: solanaWallet },
   };
 
-  return { state, baseHint, stellarHint, busy, connectBase, connectStellar, switchToBaseSepolia };
+  return { state, baseHint, stellarHint, solanaHint, busy, connectBase, connectStellar, connectSolana, switchToBaseSepolia };
 }
 
 export function WalletBar({ wallets }: { wallets: ReturnType<typeof useWallets> }) {
-  const { state, baseHint, stellarHint, busy, connectBase, connectStellar, switchToBaseSepolia } = wallets;
+  const { state, baseHint, stellarHint, solanaHint, busy, connectBase, connectStellar, connectSolana, switchToBaseSepolia } = wallets;
   const onBaseSepolia = state.base.chainId !== null && Number.parseInt(state.base.chainId, 16) === 84532;
   const stellarIsTestnet = state.stellar.network === null || /testnet/i.test(state.stellar.network);
 
@@ -213,6 +273,30 @@ export function WalletBar({ wallets }: { wallets: ReturnType<typeof useWallets> 
           </span>
         )}
         {stellarHint === "rejected" && <span className="muted small">Freighter connection was cancelled or failed.</span>}
+      </div>
+
+      <div className="wallet-slot">
+        {state.solana.address ? (
+          <>
+            <span className="wallet-addr" title={state.solana.address}>
+              Solana{state.solana.wallet ? " · " + state.solana.wallet : ""} · {truncate(state.solana.address)}
+            </span>
+            <span className="badge">Devnet</span>
+          </>
+        ) : (
+          <button className="btn subtle small-btn" onClick={connectSolana} disabled={busy === "solana"}>
+            {busy === "solana" ? "Connecting…" : "Connect Solana (Phantom / Solflare)"}
+          </button>
+        )}
+        {solanaHint === "install" && (
+          <span className="muted small">
+            No Solana wallet detected. Install{" "}
+            <a href="https://phantom.com/download" target="_blank" rel="noopener noreferrer">Phantom</a>
+            {" "}or{" "}
+            <a href="https://solflare.com/download" target="_blank" rel="noopener noreferrer">Solflare</a>.
+          </span>
+        )}
+        {solanaHint === "rejected" && <span className="muted small">Solana wallet connection was cancelled or failed.</span>}
       </div>
     </div>
   );

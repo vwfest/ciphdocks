@@ -229,7 +229,7 @@ async function main() {
   fixture(usdc, TOKEN, mintData(creator, 0n));
   fixture(launch, TOKEN, mintData(creator, 0n));
 
-  // Auction 2 gets a post-cliff treasury fixture. The real 30-day cliff remains
+  // Auction 2 gets a post-cliff treasury fixture. The real 365-day cliff remains
   // unchanged in the program. Tokens are minted below into this fixture vault.
   const id = 1n, fixtureId = 2n;
   const [ft, ftBump] = await S.treasuryPda(fixtureId, launch, programId);
@@ -313,13 +313,13 @@ async function main() {
   await send("CreateAuction", creator, await create(id, 300_000n), {
     measure: true, scenario: "Forward launch; 300,000 of 1,000,000 tokens",
   });
-  await send("CreateAuction (fixture auction)", creator, await create(fixtureId, 100_000n));
+  await send("CreateAuction (fixture auction)", creator, await create(fixtureId, 200_000n));
 
   await send("CreateTreasuryVault", creator, await S.buildCreateTreasuryVaultIx({
     ownerAuthority: creator.address, auctionId: id, mint: launch, ownerTokenAta: tokens.get(creator).l,
-    lockedAmount: 500_000n, cliffTs: (await chainTime()) + S.MIN_TREASURY_CLIFF_SECS + 5n,
+    lockedAmount: 400_000n, cliffTs: (await chainTime()) + S.MIN_TREASURY_CLIFF_SECS + 5n,
     agentSpender: agent.address, epochDurationSecs: 86_400n, epochSpendCap: 10_000n, programId,
-  }), { measure: true, scenario: "New treasury; 30-day cliff; 500,000 tokens locked" });
+  }), { measure: true, scenario: "New treasury; 365-day cliff; 400,000 tokens locked" });
 
   const spend = (auctionId, amount) => S.buildTreasuryAgentSpendIx({
     agentSpender: agent.address, auctionId, mint: launch, destination: tokens.get(agent).l, amount, programId,
@@ -328,10 +328,10 @@ async function main() {
     ownerAuthority: creator.address, auctionId, mint: launch, destination: tokens.get(creator).l, amount, programId,
   });
   await send("TreasuryAgentSpend (pre-cliff)", agent, await spend(id, 1_000n), {
-    measure: true, expectedError: 46, scenario: "Rejected before the real 30-day cliff",
+    measure: true, expectedError: 46, scenario: "Rejected before the real 365-day cliff",
   });
   await send("WithdrawTreasury (pre-cliff)", creator, await withdraw(id, 1_000n), {
-    measure: true, expectedError: 46, scenario: "Rejected before the real 30-day cliff",
+    measure: true, expectedError: 46, scenario: "Rejected before the real 365-day cliff",
   });
 
   const bids = [[bidder, 400_000n], [bidder2, 300_000n]];
@@ -401,10 +401,11 @@ async function main() {
   const [tv] = await S.treasuryVaultPda(id, launch, programId);
   assert.equal(await balance(v), 0n);
   assert.equal(await balance(lv), 0n);
-  assert.equal(await balance(tv), 500_000n);
-  // 1,000,000 / 400,000 = 2 tokens; 1,000,000 / 300,000 = 3 tokens.
-  assert.equal(await balance(tokens.get(bidder).l), 2n);
-  assert.equal(await balance(tokens.get(bidder2).l), 3n);
+  assert.equal(await balance(tv), 400_000n);
+  // Uniform pro-rata allocation on 300,000 tokens (bids: 400,000 + 300,000 = 700,000):
+  // floor(300,000 * 400,000 / 700,000) = 171,428; floor(300,000 * 300,000 / 700,000) = 128,571.
+  assert.equal(await balance(tokens.get(bidder).l), 171_428n);
+  assert.equal(await balance(tokens.get(bidder2).l), 128_571n);
 
   const order = ["CreateAuction", "CommitBid", "RevealBid", "ClearAuction", "SettleBid", "SettleCreator",
     "Claim", "CreateTreasuryVault", "TreasuryAgentSpend", "WithdrawTreasury", "UpdateTreasuryAgent"];

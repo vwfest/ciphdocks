@@ -23,7 +23,9 @@ pub const HOUR_SECS: i64 = 3_600;
 pub const WINDOW_HOURS: u64 = 25;
 pub const FAIR_LAUNCH_MIN_AUCTION_BPS: u128 = 2_000; // >= 20% Day-1 circulating auction supply
 pub const BPS_DENOM: u128 = 10_000;
-pub const MIN_TREASURY_CLIFF_SECS: i64 = 30 * 24 * 60 * 60; // 30-day hard on-chain floor
+pub const MIN_TREASURY_CLIFF_SECS: i64 = 365 * 24 * 60 * 60; // 365-day hard on-chain floor (31,536,000s)
+/// Fixed-point scale for `Auction.clearing_price` (USDC base units per launch-token base unit * PRICE_SCALE).
+pub const PRICE_SCALE: u128 = 1_000_000_000;
 
 /// SPL Token program (classic). Token-2022 is deliberately NOT accepted.
 pub const TOKEN_PROGRAM_ID: Pubkey = [
@@ -272,6 +274,35 @@ fn check_mint(a: &AccountData, decimals: Option<u8>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Validate a classic SPL Token launch mint for fair-launch invariants:
+/// - Classic SPL Token program (rejects Token-2022), 82-byte initialized mint
+/// - `mint_authority` revoked (`COption::None` at bytes `0..4`)
+/// - `freeze_authority` revoked (`COption::None` at bytes `46..50`)
+/// - Non-zero on-chain `supply` and `sale_supply / supply >= 20%` (`FAIR_LAUNCH_MIN_AUCTION_BPS`)
+fn check_fair_launch_mint(a: &AccountData, sale_supply: u64) -> Result<u64, Error> {
+    check_mint(a, None)?;
+    if a.data[0..4] != [0, 0, 0, 0] {
+        return Err(Error::MintAuthorityNotRevoked);
+    }
+    if a.data[46..50] != [0, 0, 0, 0] {
+        return Err(Error::FreezeAuthorityNotRevoked);
+    }
+    let mut supply_bytes = [0u8; 8];
+    supply_bytes.copy_from_slice(&a.data[36..44]);
+    let mint_supply = u64::from_le_bytes(supply_bytes);
+    if mint_supply == 0 {
+        return Err(Error::InvalidMint);
+    }
+    let lhs = (sale_supply as u128).checked_mul(BPS_DENOM).ok_or(Error::Overflow)?;
+    let rhs = (mint_supply as u128)
+        .checked_mul(FAIR_LAUNCH_MIN_AUCTION_BPS)
+        .ok_or(Error::Overflow)?;
+    if lhs < rhs {
+        return Err(Error::FairLaunchShareTooLow);
+    }
+    Ok(mint_supply)
+}
+
 fn check_deadlines(now: i64, commit: i64, reveal: i64) -> Result<i64, Error> {
     if commit <= now || reveal <= commit {
         return Err(Error::InvalidDeadlines);
@@ -454,7 +485,7 @@ fn create_forward(
     if launch_mint == circle_devnet_usdc_mint() {
         return Err(Error::InvalidMint);
     }
-    check_mint(ctx.get(6)?, None)?;
+    check_fair_launch_mint(ctx.get(6)?, sale_supply)?;
     let src = ctx.token_account(5, &launch_mint, Some(&seller))?;
     if src.amount < sale_supply {
         return Err(Error::InsufficientFunds);
@@ -718,73 +749,77 @@ fn clear_auction(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
 }
 
 fn clear_forward(ctx: &mut Ctx, a: &mut Auction, bids: &[(usize, Bid)]) -> Result<(), Error> {
-    // Revealed bids sorted by price desc, bidder asc.
-    let mut rb: Vec<(Pubkey, u64, u64)> = Vec::new();
+    let supply = a.sale_supply;
+    let supply_u128 = supply as u128;
+    if supply == 0 {
+        return Err(Error::InvalidAmount);
+    }
+
+    // Order-independent sum of revealed USDC spend commitments in u128.
+    let mut total_demand: u128 = 0;
     for (_, b) in bids.iter() {
         if b.revealed {
-            if b.amount == 0 {
+            if b.amount == 0 || b.amount > b.escrowed {
                 return Err(Error::InvalidReveal);
             }
-            rb.push((b.bidder, b.amount, b.escrowed / b.amount));
+            total_demand = total_demand.checked_add(b.amount as u128).ok_or(Error::Overflow)?;
         }
     }
-    rb.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
-    let mut total_demand: u64 = 0;
-    for r in rb.iter() {
-        total_demand = total_demand.checked_add(r.2).ok_or(Error::Overflow)?;
+
+    if total_demand == 0 {
+        for (idx, b0) in bids.iter() {
+            let mut b = b0.clone();
+            b.allocation = 0;
+            b.payment = 0;
+            ctx.writable(*idx)?;
+            ctx.store(*idx, b.encode());
+        }
+        a.clearing_price = 0;
+        a.raised = 0;
+        a.sold = 0;
+        return Ok(());
     }
-    let supply = a.sale_supply;
-    let mut clearing: u64 = 0;
-    let mut allocs: Vec<(Pubkey, u64)> = Vec::new();
-    if total_demand > 0 && total_demand <= supply {
-        clearing = rb.last().map(|r| r.1).unwrap_or(0);
-        for r in rb.iter() {
-            allocs.push((r.0, r.2));
-        }
-    } else if total_demand > supply {
-        let mut cum: u64 = 0;
-        for r in rb.iter() {
-            cum = cum.checked_add(r.2).ok_or(Error::Overflow)?;
-            if cum >= supply {
-                clearing = r.1;
-                break;
-            }
-        }
-        let mut above: u64 = 0;
-        let mut at: u64 = 0;
-        for r in rb.iter() {
-            if r.1 > clearing {
-                above = above.checked_add(r.2).ok_or(Error::Overflow)?;
-            } else if r.1 == clearing {
-                at = at.checked_add(r.2).ok_or(Error::Overflow)?;
-            }
-        }
-        let remaining = supply.checked_sub(above).ok_or(Error::Overflow)?;
-        for r in rb.iter() {
-            let tokens = if r.1 > clearing {
-                r.2
-            } else if r.1 == clearing {
-                if at == 0 {
-                    0
-                } else {
-                    let prod = (remaining as u128).checked_mul(r.2 as u128).ok_or(Error::Overflow)?;
-                    u64::try_from(prod / at as u128).map_err(|_| Error::Overflow)?
-                }
-            } else {
-                0
-            };
-            allocs.push((r.0, tokens));
-        }
-    }
+
+    // Uniform pro-rata allocation and ceiling-rounded payment at the exact uniform clearing price:
+    //   tokens_i = floor(supply * amount_i / total_demand)
+    //   pay_i    = ceil(tokens_i * total_demand / supply)   (0 when tokens_i == 0)
+    // Guarantees:
+    //   - sum(tokens_i) <= supply (zero over-allocation; unsold dust returned to creator)
+    //   - pay_i <= amount_i <= escrowed (exact integer bound)
+    //   - tokens_i > 0 => pay_i >= 1 (zero free-token dust drain)
     let mut sold: u64 = 0;
     let mut raised: u64 = 0;
     for (idx, b0) in bids.iter() {
         let mut b = b0.clone();
-        let tokens = allocs.iter().find(|(addr, _)| *addr == b.bidder).map(|(_, t)| *t).unwrap_or(0);
-        let pay = tokens.checked_mul(clearing).ok_or(Error::Overflow)?;
-        if pay > b.escrowed {
-            return Err(Error::Overflow);
-        }
+        let (tokens, pay) = if b.revealed {
+            let num_tokens = supply_u128
+                .checked_mul(b.amount as u128)
+                .ok_or(Error::Overflow)?;
+            let t_u128 = num_tokens / total_demand;
+            let tokens = u64::try_from(t_u128).map_err(|_| Error::Overflow)?;
+            let pay = if tokens == 0 {
+                0u64
+            } else {
+                let num_pay = t_u128
+                    .checked_mul(total_demand)
+                    .ok_or(Error::Overflow)?;
+                let q = num_pay / supply_u128;
+                let r = num_pay % supply_u128;
+                let p_u128 = if r == 0 {
+                    q
+                } else {
+                    q.checked_add(1).ok_or(Error::Overflow)?
+                };
+                let p = u64::try_from(p_u128).map_err(|_| Error::Overflow)?;
+                if p > b.amount || p > b.escrowed {
+                    return Err(Error::Overflow);
+                }
+                p
+            };
+            (tokens, pay)
+        } else {
+            (0u64, 0u64)
+        };
         b.allocation = tokens;
         b.payment = pay;
         ctx.writable(*idx)?;
@@ -795,6 +830,17 @@ fn clear_forward(ctx: &mut Ctx, a: &mut Auction, bids: &[(usize, Bid)]) -> Resul
     if sold > supply {
         return Err(Error::Overflow);
     }
+
+    let clearing = if sold == 0 {
+        0u64
+    } else {
+        let scaled = total_demand
+            .checked_mul(PRICE_SCALE)
+            .ok_or(Error::Overflow)?
+            / supply_u128;
+        u64::try_from(scaled).map_err(|_| Error::Overflow)?
+    };
+
     a.clearing_price = clearing;
     a.raised = raised;
     a.sold = sold;
@@ -1263,10 +1309,11 @@ fn treasury_vault_checked(
 /// - Protocol must not be paused (`config` at index 1).
 /// - Auction must be a non-cancelled `ForwardLaunch` owned by `owner_authority`.
 /// - Launch mint must be a classic SPL Token mint (`TOKEN_PROGRAM_ID`, never Token-2022)
-///   with **revoked mint authority** (`mint_authority_option == 0`) and non-zero `supply`.
+///   with **revoked mint authority** (`mint_authority_option == 0`), **revoked freeze authority**
+///   (`freeze_authority_option == 0`), and non-zero `supply`.
 /// - Fair-launch supply rule: `sale_supply + locked_amount <= mint_supply` AND
 ///   `sale_supply / mint_supply >= 20%` (`2000 bps` of total real on-chain mint supply).
-/// - Hard on-chain cliff floor: `cliff_ts >= now + MIN_TREASURY_CLIFF_SECS` (30 days).
+/// - Hard on-chain cliff floor: `cliff_ts >= now + MIN_TREASURY_CLIFF_SECS` (365 days).
 /// - Spend cap uses a **fixed-epoch window** resetting at each `epoch_duration_secs` boundary from `cliff_ts`.
 fn create_treasury_vault(
     ctx: &mut Ctx,
@@ -1319,39 +1366,12 @@ fn create_treasury_vault(
     if mint_key != auction.launch_mint || mint_key == circle_devnet_usdc_mint() {
         return Err(Error::InvalidMint);
     }
-    // Standard SPL Token only (rejects Token-2022 and uninitialized mints).
-    check_mint(mint_acc, None)?;
-
-    // HIGH-1: Inspect live SPL Mint bytes (82 bytes):
-    //   [0..4]   mint_authority_option (0 = None/revoked, 1 = Some/active)
-    //   [36..44] total on-chain supply (u64 LE)
-    let mint_auth_opt = u32::from_le_bytes([
-        mint_acc.data[0],
-        mint_acc.data[1],
-        mint_acc.data[2],
-        mint_acc.data[3],
-    ]);
-    if mint_auth_opt != 0 {
-        return Err(Error::MintAuthorityNotRevoked);
-    }
-    let mut supply_bytes = [0u8; 8];
-    supply_bytes.copy_from_slice(&mint_acc.data[36..44]);
-    let mint_supply = u64::from_le_bytes(supply_bytes);
-    if mint_supply == 0 {
-        return Err(Error::InvalidMint);
-    }
+    // Standard SPL Token only (rejects Token-2022, uninitialized mints, active mint/freeze
+    // authority, zero supply, and < 20% fair-launch auction supply).
+    let mint_supply = check_fair_launch_mint(mint_acc, auction.sale_supply)?;
     let allocated = auction.sale_supply.checked_add(locked_amount).ok_or(Error::Overflow)?;
     if allocated > mint_supply {
         return Err(Error::InvalidAmount);
-    }
-    // Fair-launch supply check against TOTAL real on-chain mint supply:
-    //   sale_supply / mint_supply >= 20% (2000 bps)
-    let sale_u128 = auction.sale_supply as u128;
-    let supply_u128 = mint_supply as u128;
-    let lhs = sale_u128.checked_mul(BPS_DENOM).ok_or(Error::Overflow)?;
-    let rhs = supply_u128.checked_mul(FAIR_LAUNCH_MIN_AUCTION_BPS).ok_or(Error::Overflow)?;
-    if lhs < rhs {
-        return Err(Error::FairLaunchShareTooLow);
     }
 
     let src = ctx.token_account(5, &mint_key, Some(&owner))?;

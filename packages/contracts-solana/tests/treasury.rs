@@ -209,80 +209,61 @@ fn exploit_creator_self_bid_forbidden() {
 }
 
 #[test]
-fn exploit_high1_active_mint_authority_and_hidden_wallet_supply_rejected() {
+fn exploit_high1_active_mint_and_freeze_authority_and_hidden_supply_rejected() {
+    // Defense-in-depth on CreateTreasuryVault (CreateAuction also blocks all three up front).
+    let mut f = setup_forward_launch(250_000, 750_000);
+    let (cfg, _) = config_pda(&f.w.program_id);
+    let (au, _) = auction_pda(&f.w.program_id, f.auction_id);
+    let (tr, _) = treasury_pda(&f.w.program_id, f.auction_id, &f.launch_mint);
+    let (tv, _) = treasury_vault_pda(&f.w.program_id, f.auction_id, &f.launch_mint);
+    let metas = [
+        sw(f.seller),
+        r(cfg),
+        r(au),
+        wr(tr),
+        wr(tv),
+        wr(f.seller_launch_ata),
+        r(f.launch_mint),
+        r(TOKEN_PROGRAM_ID),
+        r(SYSTEM_PROGRAM_ID),
+    ];
+
     // 1. Active mint authority (mint_auth_opt == 1) -> MintAuthorityNotRevoked
-    let mut f_active = setup_forward_launch_with_mint(250_000, 750_000, 1_000_000, Some(key(10)));
-    let (cfg1, _) = config_pda(&f_active.w.program_id);
-    let (au1, _) = auction_pda(&f_active.w.program_id, f_active.auction_id);
-    let (tr1, _) = treasury_pda(&f_active.w.program_id, f_active.auction_id, &f_active.launch_mint);
-    let (tv1, _) = treasury_vault_pda(&f_active.w.program_id, f_active.auction_id, &f_active.launch_mint);
+    f.w.mint_with_authorities(f.launch_mint, 6, 1_000_000, Some(key(10)), None);
     assert_eq!(
-        f_active
-            .w
-            .exec(
-                &[
-                    sw(f_active.seller),
-                    r(cfg1),
-                    r(au1),
-                    wr(tr1),
-                    wr(tv1),
-                    wr(f_active.seller_launch_ata),
-                    r(f_active.launch_mint),
-                    r(TOKEN_PROGRAM_ID),
-                    r(SYSTEM_PROGRAM_ID),
-                ],
-                &ix_create_treasury(
-                    f_active.auction_id,
-                    750_000,
-                    f_active.w.now + ONE_YEAR_SECS,
-                    f_active.agent,
-                    DAY_SECS,
-                    10_000,
-                ),
-            )
-            .unwrap_err(),
+        f.w.exec(
+            &metas,
+            &ix_create_treasury(f.auction_id, 750_000, f.w.now + ONE_YEAR_SECS, f.agent, DAY_SECS, 10_000),
+        )
+        .unwrap_err(),
         Error::MintAuthorityNotRevoked
     );
 
-    // 2. Creator keeps 90% unlocked in wallet:
-    //    mint_supply = 1_000_000, sale_supply = 50_000, locked_amount = 50_000
-    //    Even though sale / (sale + locked) == 50%, real share of mint_supply is 5% < 20%!
-    let mut f_hidden = setup_forward_launch_with_mint(50_000, 950_000, 1_000_000, None);
-    let (cfg2, _) = config_pda(&f_hidden.w.program_id);
-    let (au2, _) = auction_pda(&f_hidden.w.program_id, f_hidden.auction_id);
-    let (tr2, _) = treasury_pda(&f_hidden.w.program_id, f_hidden.auction_id, &f_hidden.launch_mint);
-    let (tv2, _) = treasury_vault_pda(&f_hidden.w.program_id, f_hidden.auction_id, &f_hidden.launch_mint);
+    // 2. Active freeze authority (freeze_auth_opt == 1) -> FreezeAuthorityNotRevoked
+    f.w.mint_with_authorities(f.launch_mint, 6, 1_000_000, None, Some(key(10)));
     assert_eq!(
-        f_hidden
-            .w
-            .exec(
-                &[
-                    sw(f_hidden.seller),
-                    r(cfg2),
-                    r(au2),
-                    wr(tr2),
-                    wr(tv2),
-                    wr(f_hidden.seller_launch_ata),
-                    r(f_hidden.launch_mint),
-                    r(TOKEN_PROGRAM_ID),
-                    r(SYSTEM_PROGRAM_ID),
-                ],
-                &ix_create_treasury(
-                    f_hidden.auction_id,
-                    50_000,
-                    f_hidden.w.now + ONE_YEAR_SECS,
-                    f_hidden.agent,
-                    DAY_SECS,
-                    10_000,
-                ),
-            )
-            .unwrap_err(),
+        f.w.exec(
+            &metas,
+            &ix_create_treasury(f.auction_id, 750_000, f.w.now + ONE_YEAR_SECS, f.agent, DAY_SECS, 10_000),
+        )
+        .unwrap_err(),
+        Error::FreezeAuthorityNotRevoked
+    );
+
+    // 3. Inflated / hidden mint supply where real share drops below 20% -> FairLaunchShareTooLow
+    f.w.mint_with_authorities(f.launch_mint, 6, 5_000_000, None, None);
+    assert_eq!(
+        f.w.exec(
+            &metas,
+            &ix_create_treasury(f.auction_id, 50_000, f.w.now + ONE_YEAR_SECS, f.agent, DAY_SECS, 10_000),
+        )
+        .unwrap_err(),
         Error::FairLaunchShareTooLow
     );
 }
 
 #[test]
-fn exploit_high2_zero_and_short_cliff_rejected_and_min_30d_cliff_accepted() {
+fn exploit_high2_zero_and_short_cliff_rejected_and_min_365d_cliff_accepted() {
     let mut f = setup_forward_launch(200_000, 800_000);
     let (cfg, _) = config_pda(&f.w.program_id);
     let (au, _) = auction_pda(&f.w.program_id, f.auction_id);
@@ -299,7 +280,7 @@ fn exploit_high2_zero_and_short_cliff_rejected_and_min_30d_cliff_accepted() {
         Error::CliffTooShort
     );
 
-    // 1 second under 30-day floor must be rejected!
+    // 1 second under 365-day floor must be rejected!
     assert_eq!(
         f.w.exec(
             &[sw(f.seller), r(cfg), r(au), wr(tr), wr(tv), wr(f.seller_launch_ata), r(f.launch_mint), r(TOKEN_PROGRAM_ID), r(SYSTEM_PROGRAM_ID)],
@@ -309,12 +290,12 @@ fn exploit_high2_zero_and_short_cliff_rejected_and_min_30d_cliff_accepted() {
         Error::CliffTooShort
     );
 
-    // Exact 30-day floor accepted!
+    // Exact 365-day floor accepted!
     f.w.exec(
         &[sw(f.seller), r(cfg), r(au), wr(tr), wr(tv), wr(f.seller_launch_ata), r(f.launch_mint), r(TOKEN_PROGRAM_ID), r(SYSTEM_PROGRAM_ID)],
         &ix_create_treasury(f.auction_id, 800_000, f.w.now + MIN_TREASURY_CLIFF_SECS, f.agent, DAY_SECS, 10_000),
     )
-    .expect("exact 30-day cliff floor accepted");
+    .expect("exact 365-day cliff floor accepted");
 }
 
 #[test]
@@ -353,8 +334,11 @@ fn exploit_medium2_paused_protocol_and_cancelled_auction_rejected() {
 
 #[test]
 fn fair_launch_share_below_20_percent_rejected() {
-    // 199_999 auction vs 800_001 locked => 19.9999% < 20%
-    let mut f = setup_forward_launch(199_999, 800_001);
+    // CreateAuction itself rejects 199_999 / 1_000_000 (19.9999% < 20%), and
+    // CreateTreasuryVault also enforces the same invariant against live mint supply.
+    let mut f = setup_forward_launch(200_000, 800_000);
+    // Inflate live supply by 1 so 200_000 / 1_000_001 < 20%
+    f.w.mint_with_supply(f.launch_mint, 6, 1_000_001, None);
     let (cfg, _) = config_pda(&f.w.program_id);
     let (au, _) = auction_pda(&f.w.program_id, f.auction_id);
     let (tr, _) = treasury_pda(&f.w.program_id, f.auction_id, &f.launch_mint);
@@ -375,7 +359,7 @@ fn fair_launch_share_below_20_percent_rejected() {
                 r(TOKEN_PROGRAM_ID),
                 r(SYSTEM_PROGRAM_ID),
             ],
-            &ix_create_treasury(f.auction_id, 800_001, cliff_ts, f.agent, DAY_SECS, 10_000),
+            &ix_create_treasury(f.auction_id, 800_000, cliff_ts, f.agent, DAY_SECS, 10_000),
         )
         .unwrap_err();
     assert_eq!(err, Error::FairLaunchShareTooLow);

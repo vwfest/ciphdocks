@@ -55,6 +55,7 @@ pub enum Error {
     InvalidEpochDuration = 50,
     MintAuthorityNotRevoked = 51,
     CliffTooShort = 52,
+    FreezeAuthorityNotRevoked = 53,
 }
 
 impl From<Error> for u32 {

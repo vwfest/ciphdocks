@@ -9,6 +9,8 @@ import {
   FAIR_LAUNCH_MIN_AUCTION_BPS,
   I64_MAX,
   MIN_TREASURY_CLIFF_SECS,
+  PRICE_SCALE,
+  formatClearingPriceUsdc,
   ONE_YEAR_CLIFF_SECS,
   TREASURY_LEN,
   SOLANA_DEVNET_DEPLOYER,
@@ -863,13 +865,15 @@ test("canWalletBidOnLaunch blocks creator self-bidding and disconnected wallets"
   assert.equal(ok.allowed, true);
 });
 
-test("TS bounds checks reject I64_MAX overflow, zero agentSpender, NaN/non-positive cliff days, and <30d cliff floor", async () => {
+test("TS bounds checks reject I64_MAX overflow, zero agentSpender, NaN/non-positive cliff days, and <365d cliff floor", async () => {
   const owner = encodeBase58(new Uint8Array(32).fill(10));
   const agent = encodeBase58(new Uint8Array(32).fill(20));
   const mint = encodeBase58(new Uint8Array(32).fill(50));
   const ata = encodeBase58(new Uint8Array(32).fill(60));
 
-  assert.equal(MIN_TREASURY_CLIFF_SECS, 30n * 86_400n);
+  assert.equal(MIN_TREASURY_CLIFF_SECS, 365n * 86_400n);
+  assert.equal(PRICE_SCALE, 1_000_000_000n);
+  assert.equal(formatClearingPriceUsdc(5_000n, 6), "0.000005");
   assert.equal(isNonZeroSolanaAddress(ZERO_PUBKEY_BASE58), false);
   assert.equal(isNonZeroSolanaAddress(agent), true);
 
@@ -937,7 +941,7 @@ test("TS bounds checks reject I64_MAX overflow, zero agentSpender, NaN/non-posit
   }
   assert.equal(parseCliffDays("365"), 365n);
 
-  // < 30-day cliff rejected when lockedTreasury > 0
+  // < 365-day cliff rejected when lockedTreasury > 0
   assert.throws(
     () =>
       validateFairLaunchAllocation({
@@ -946,6 +950,24 @@ test("TS bounds checks reject I64_MAX overflow, zero agentSpender, NaN/non-posit
         teamTgeUnlock: 0n,
         cliffSecs: MIN_TREASURY_CLIFF_SECS - 1n,
       }),
-    /minimum 30-day hard cliff/i,
+    /minimum 365-day hard cliff/i,
   );
+});
+
+test("decodeSplMint parses freezeAuthority and freezeAuthorityRevoked accurately", () => {
+  const revoked = new Uint8Array(82);
+  new DataView(revoked.buffer).setBigUint64(36, 1_000_000_000_000n, true);
+  revoked[44] = 6;
+  revoked[45] = 1;
+  const infoRevoked = decodeSplMint(revoked, SPL_TOKEN_PROGRAM_ID, "MintRevoked");
+  assert.equal(infoRevoked.mintAuthorityRevoked, true);
+  assert.equal(infoRevoked.freezeAuthorityRevoked, true);
+  assert.equal(infoRevoked.freezeAuthority, null);
+
+  const active = new Uint8Array(revoked);
+  new DataView(active.buffer).setUint32(46, 1, true);
+  active.fill(7, 50, 82);
+  const infoActive = decodeSplMint(active, SPL_TOKEN_PROGRAM_ID, "MintActiveFreeze");
+  assert.equal(infoActive.freezeAuthorityRevoked, false);
+  assert.equal(infoActive.freezeAuthority, encodeBase58(new Uint8Array(32).fill(7)));
 });

@@ -51,7 +51,14 @@ impl World {
         d[45] = 1;
         self.accounts.insert(k, Stored { owner: TOKEN_PROGRAM_ID, lamports: 1, data: d });
     }
-    pub fn mint_with_supply(&mut self, k: Key, decimals: u8, supply: u64, mint_authority: Option<Key>) {
+    pub fn mint_with_authorities(
+        &mut self,
+        k: Key,
+        decimals: u8,
+        supply: u64,
+        mint_authority: Option<Key>,
+        freeze_authority: Option<Key>,
+    ) {
         let mut d = vec![0u8; 82];
         if let Some(auth) = mint_authority {
             d[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -60,7 +67,14 @@ impl World {
         d[36..44].copy_from_slice(&supply.to_le_bytes());
         d[44] = decimals;
         d[45] = 1;
+        if let Some(freeze) = freeze_authority {
+            d[46..50].copy_from_slice(&1u32.to_le_bytes());
+            d[50..82].copy_from_slice(&freeze);
+        }
         self.accounts.insert(k, Stored { owner: TOKEN_PROGRAM_ID, lamports: 1, data: d });
+    }
+    pub fn mint_with_supply(&mut self, k: Key, decimals: u8, supply: u64, mint_authority: Option<Key>) {
+        self.mint_with_authorities(k, decimals, supply, mint_authority, None);
     }
     pub fn token_account(&mut self, k: Key, mint: Key, owner: Key, amount: u64) {
         let mut d = vec![0u8; 165];
@@ -186,7 +200,7 @@ impl Env {
         let usdc = circle_devnet_usdc_mint();
         w.mint(usdc, 6);
         let launch = key(150);
-        w.mint(launch, 6);
+        w.mint_with_supply(launch, 6, 1_000, None);
         let pause_auth = key(10);
         w.wallet(pause_auth);
         let (config, _) = config_pda(&w.program_id);

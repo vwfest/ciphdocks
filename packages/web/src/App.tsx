@@ -44,6 +44,7 @@ export function App() {
   const wallets = useWallets();
 
   // Tour mode is opt-in via ?tour=1 only; normal visits never enable it.
+  // No visible "Live Tour" badge is rendered in either mode.
   const [tourEnabled] = useState<boolean>(isTourRequested);
   const [tourPaused, setTourPaused] = useState<boolean>(false);
   const [tourStep, setTourStep] = useState<number>(0);
@@ -95,17 +96,6 @@ export function App() {
           <span className="muted small">Phase 1 + 2 · Base + Stellar + Solana</span>
         </div>
         <div className="row gap">
-          {tourEnabled && (
-            <span
-              className={`tour-badge${tourPaused ? " paused" : ""}`}
-              role="status"
-              aria-live="polite"
-              title={tourPaused ? "Live tour paused by interaction" : step.label}
-            >
-              <span className="tour-dot" aria-hidden="true" />
-              {tourPaused ? "Live Tour · paused" : `Live Tour · ${tourStep + 1}/${TOUR_STEPS.length}`}
-            </span>
-          )}
           <div className="segmented">
             <button className={chain === "base" ? "active" : ""} onClick={() => setChain("base")}>
               Base

@@ -121,7 +121,7 @@ export class ChallengeRegistry {
     if (this.challenges.size >= this.capacity) throw new ChallengeError("challenge_capacity_exceeded", 503);
 
     const challengeId = "0x" + randomBytes(16).toString("hex");
-    const memo = "cdock:" + challengeId.slice(2, 18);
+    const memo = "ciphdocks:" + challengeId.slice(2, 18);
     const base = {
       challengeId,
       chainId: cfg.chainId,

@@ -191,13 +191,13 @@ test("security-2: on-chain Solana and Stellar x402 verifiers enforce exact per-c
       },
     }),
   });
-  const missingSol = await verifySolanaDevnetUsdcPayment(solSig, { recipient: SOLANA_DEVNET_USDC_MINT, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "cdock:1111222233334444" }, { fetchImpl: solFetch(null) });
+  const missingSol = await verifySolanaDevnetUsdcPayment(solSig, { recipient: SOLANA_DEVNET_USDC_MINT, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "ciphdocks:1111222233334444" }, { fetchImpl: solFetch(null) });
   assert.equal(missingSol.ok, false);
   assert.equal(missingSol.reason, "memo_mismatch");
-  const wrongSol = await verifySolanaDevnetUsdcPayment(solSig, { recipient: SOLANA_DEVNET_USDC_MINT, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "cdock:1111222233334444" }, { fetchImpl: solFetch("cdock:9999999999999999") });
+  const wrongSol = await verifySolanaDevnetUsdcPayment(solSig, { recipient: SOLANA_DEVNET_USDC_MINT, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "ciphdocks:1111222233334444" }, { fetchImpl: solFetch("ciphdocks:9999999999999999") });
   assert.equal(wrongSol.ok, false);
   assert.equal(wrongSol.reason, "memo_mismatch");
-  const goodSol = await verifySolanaDevnetUsdcPayment(solSig, { recipient: SOLANA_DEVNET_USDC_MINT, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "cdock:1111222233334444" }, { fetchImpl: solFetch("cdock:1111222233334444") });
+  const goodSol = await verifySolanaDevnetUsdcPayment(solSig, { recipient: SOLANA_DEVNET_USDC_MINT, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "ciphdocks:1111222233334444" }, { fetchImpl: solFetch("ciphdocks:1111222233334444") });
   assert.equal(goodSol.ok, true);
 
   const stellarRecipient = "G" + "A".repeat(55);
@@ -208,10 +208,10 @@ test("security-2: on-chain Solana and Stellar x402 verifiers enforce exact per-c
       ? JSON.stringify({ _embedded: { records: [{ type: "payment", to: stellarRecipient, from: "G" + "B".repeat(55), amount: "0.1000000", asset_type: "credit_alphanum4", asset_code: "USDC", asset_issuer: STELLAR_TESTNET_USDC_ISSUER, transaction_successful: true }] } })
       : JSON.stringify({ hash: stellarHash, successful: true, created_at: new Date(now * 1000).toISOString(), source_account: "G" + "B".repeat(55), ...(memo ? { memo_type: "text", memo } : {}) }),
   });
-  const missingSt = await verifyStellarTestnetUsdcPayment(stellarHash, { recipient: stellarRecipient, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "cdock:aaaa1111bbbb2222" }, { fetchImpl: stellarFetch(null) });
+  const missingSt = await verifyStellarTestnetUsdcPayment(stellarHash, { recipient: stellarRecipient, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "ciphdocks:aaaa1111bbbb2222" }, { fetchImpl: stellarFetch(null) });
   assert.equal(missingSt.ok, false);
   assert.equal(missingSt.reason, "memo_mismatch");
-  const goodSt = await verifyStellarTestnetUsdcPayment(stellarHash, { recipient: stellarRecipient, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "cdock:aaaa1111bbbb2222" }, { fetchImpl: stellarFetch("cdock:aaaa1111bbbb2222") });
+  const goodSt = await verifyStellarTestnetUsdcPayment(stellarHash, { recipient: stellarRecipient, requiredMicroUsdc: 100000n, issuedAt: now, expectedMemo: "ciphdocks:aaaa1111bbbb2222" }, { fetchImpl: stellarFetch("ciphdocks:aaaa1111bbbb2222") });
   assert.equal(goodSt.ok, true);
 });
 

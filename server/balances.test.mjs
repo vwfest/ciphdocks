@@ -11,14 +11,14 @@ import { registrySnapshot, SwapError } from "./swap.mjs";
 import { balanceAmount, validWalletAddress } from "../packages/web/src/dex/balances.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SOL = "8FMrrbg6pprevwkq6w1H5CYpMPDABEFjoMawDxBxd3fj";
+const SOL = "11111111111111111111111111111112";
 const XLM = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const ETH = "0x4C29d58Ab6f62aE5F8037EF820a2557A8B130123";
 const ADDR = { solana: SOL, stellar: XLM, base: ETH };
 const reg = registrySnapshot();
 const SPL = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const SPL2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-const SPAM = "EqErBPHPyVTaR3m9LSY8jNaVoA8wP8muBJmM7KHVpump";
+const SPAM = "SysvarRent111111111111111111111111111111111";
 const json = (v, status = 200, headers = {}) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", ...headers } });
 const rpc = (result) => json({ jsonrpc: "2.0", id: 1, result });
 const word = (n) => "0x" + BigInt(n).toString(16).padStart(64, "0");

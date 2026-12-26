@@ -23,7 +23,7 @@ import { base58Decode, getSwapQuote, _clearQuoteCache, SwapError } from "./swap.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TEST_TREASURY = "BPFLoaderUpgradeab1e11111111111111111111111";
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-const CUSTOM = "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump";
+const CUSTOM = "Vote111111111111111111111111111111111111111";
 const XLM_USER = "GBGQ23E7GY2DVVZHS7NSP5YPYGFNXVWN2MFMTYBJG2RDA3LW2DVSICWE";
 const XLM_USDC = {
   mainnet: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",

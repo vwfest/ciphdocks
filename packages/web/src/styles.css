@@ -93,3 +93,25 @@ input[type="text"] { padding: 0.55rem 0.65rem; border-radius: 0.5rem; border: 1p
   .swap-pair { grid-template-columns: 1fr; }
   .swap-flip { justify-self: center; }
 }
+
+/* Read-only swap wallet balances */
+.swap-wallet { display: flex; flex-direction: column; gap: 0.65rem; border: 1px solid var(--border); border-radius: 0.7rem; padding: 0.75rem; min-width: 0; }
+.swap-wallet-connect, .swap-wallet-scan { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.swap-wallet-scan { flex-wrap: nowrap; }
+.swap-wallet-scan input { flex: 1 1 0; min-width: 0; }
+.swap-wallet-scan button { flex: 0 0 auto; white-space: nowrap; padding: 0.5rem 0.65rem; }
+.swap-wallet input[type="text"], .swap-wallet select, .swap-amount input { min-height: 2.6rem; padding: 0.5rem; border-radius: 0.5rem; border: 1px solid var(--border); background: var(--card); color: inherit; font-size: 1rem; }
+.swap-wallet-results { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+.swap-balance-chip { display: inline-flex; flex-wrap: wrap; gap: 0.4rem; max-width: 100%; overflow-wrap: anywhere; border-color: var(--accent); }
+.swap-balance-chip.unverified { border-color: #d97706; }
+.swap-wallet .swap-wallet-toggle { flex-direction: row; align-items: center; gap: 0.5rem; cursor: pointer; }
+.swap-amount { display: flex; flex-direction: column; gap: 0.35rem; min-width: 0; }
+.swap-amount-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.swap-amount-controls input { flex: 1 1 100px; width: 100%; min-width: 0; }
+.swap-amount-presets { display: flex; gap: 0.25rem; }
+.swap-amount-presets .preset-chip { padding: 0.35rem 0.5rem; }
+.swap-wallet button:disabled, .swap-amount button:disabled { opacity: 0.5; cursor: not-allowed; }
+@media (max-width: 560px) {
+  .swap-wallet-connect > button:first-child { flex: 1 1 100%; }
+  .swap-wallet-connect select { flex: 1; }
+}

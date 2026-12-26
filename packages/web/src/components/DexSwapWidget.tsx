@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChainId } from "../dex/quotes";
 import { PresetRow } from "./Presets";
+import { SwapWalletBalances, useSwapBalances, canSelectBalance } from "./SwapWalletBalances";
+import { balanceAmount, displayBalance, shortAddress, type WalletBalance } from "../dex/balances";
 
 interface TokenInfo {
   id: string;
@@ -134,6 +136,13 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const reqSeq = useRef(0);
+  const [balanceNote, setBalanceNote] = useState<string | null>(null);
+  const amountFromBalance = useRef(false);
+  const wallet = useSwapBalances(chain, () => {
+    if (amountFromBalance.current) setAmountIn("");
+    amountFromBalance.current = false;
+    setBalanceNote(null);
+  });
 
   useEffect(() => {
     setFromSel(DEFAULT_PAIR[chain][0]);
@@ -265,6 +274,77 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
     return Number.isFinite(n) ? (n * 100).toFixed(4) + "%" : null;
   }, [quote]);
 
+  const balanceKey = (b: WalletBalance) => (b.isNative ? "native:" : "token:") + b.address;
+  const selectedBalance = wallet.visibleBalances.find((b) => {
+    if (!canSelectBalance(b)) return false;
+    if (fromSel === CUSTOM) {
+      const a = customFrom.trim();
+      return !b.verified && (chain === "base" ? b.address.toLowerCase() === a.toLowerCase() : b.address === a);
+    }
+    return b.verified && b.tokenId === fromSel;
+  }) ?? null;
+
+  const pickBalance = (b: WalletBalance) => {
+    if (!canSelectBalance(b)) return;
+    const next = b.verified && b.tokenId ? b.tokenId : CUSTOM;
+    setFromSel(next);
+    setCustomFrom(next === CUSTOM ? b.address : "");
+    setAmountIn("");
+    setBalanceNote(null);
+    const currentTo = toSel === CUSTOM ? customTo.trim() : toSel;
+    const toInfo = tokens.find((t) => t.id === currentTo);
+    const same = toInfo
+      ? (b.verified && b.tokenId === toInfo.id) || (chain === "base" ? toInfo.address.toLowerCase() === b.address.toLowerCase() : toInfo.address === b.address)
+      : currentTo === b.address;
+    const toNetwork = toInfo && !["SOL", "XLM", "ETH"].includes(toInfo.id) ? toInfo.network : null;
+    if (same || (toNetwork && wallet.data && toNetwork !== wallet.data.network)) {
+      const alternatives = tokens.filter((t) => t.id !== next && (t.network === wallet.data?.network || ["SOL", "XLM", "ETH"].includes(t.id)));
+      const preferred = alternatives.find((t) => t.symbol === "USDC") ?? alternatives[0];
+      if (preferred) {
+        setToSel(preferred.id);
+        setCustomTo("");
+      }
+    }
+  };
+
+  const fillBalance = (percent: 25 | 50 | 100) => {
+    if (!selectedBalance) return;
+    const result = balanceAmount(selectedBalance, percent);
+    setAmountIn(result.amount);
+    amountFromBalance.current = true;
+    setBalanceNote(result.note);
+  };
+
+  const heldBalance = (t: TokenInfo) => wallet.visibleBalances.find((b) => b.verified && b.tokenId === t.id);
+  const fromOptions = () => {
+    if (!wallet.data) return options(toSel);
+    const held = tokens.filter((t) => heldBalance(t));
+    const rest = tokens.filter((t) => !heldBalance(t));
+    const render = (t: TokenInfo) => {
+      const b = heldBalance(t);
+      return (
+        <option key={t.id} value={t.id} disabled={t.id === toSel && toSel !== CUSTOM}>
+          {(b ? "✓ " : "") + tokenLabel(t)} — {b ? displayBalance(b.formattedBalance) + " available" : t.name}
+        </option>
+      );
+    };
+    return (
+      <>
+        {held.length > 0 && <optgroup label="In your wallet">{held.map(render)}</optgroup>}
+        <optgroup label="Other tokens">{rest.map(render)}</optgroup>
+        {wallet.showUnverified && wallet.visibleBalances.some((b) => !b.verified && canSelectBalance(b)) && (
+          <optgroup label="Unverified tokens — use caution">
+            {wallet.visibleBalances.filter((b) => !b.verified && canSelectBalance(b)).map((b) => (
+              <option key={"unverified:" + b.address} value={"unverified:" + b.address}>
+                Unverified {shortAddress(b.address)} — {displayBalance(b.formattedBalance)}
+              </option>
+            ))}
+          </optgroup>
+        )}
+      </>
+    );
+  };
+
   const options = (exclude: string) =>
     tokens.map((t) => (
       <option key={t.id} value={t.id} disabled={t.id === exclude && exclude !== CUSTOM}>
@@ -287,11 +367,41 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
         ))}
       </div>
 
+      <SwapWalletBalances
+        wallet={{
+          ...wallet,
+          toggleUnverified: (include: boolean) => {
+            if (!include && selectedBalance && !selectedBalance.verified) {
+              setFromSel(DEFAULT_PAIR[chain][0]);
+              setCustomFrom("");
+              setAmountIn("");
+              setBalanceNote(null);
+            }
+            wallet.toggleUnverified(include);
+          },
+        }}
+        selectedKey={selectedBalance ? balanceKey(selectedBalance) : null}
+        onPick={pickBalance}
+      />
+
       <div className="swap-pair">
         <label>
           You pay
-          <select value={fromSel} onChange={(e) => setFromSel(e.target.value)} aria-label="Pay token">
-            {options(toSel)}
+          <select
+            value={fromSel === CUSTOM && selectedBalance && !selectedBalance.verified ? "unverified:" + selectedBalance.address : fromSel}
+            onChange={(e) => {
+              const value = e.target.value;
+              if (value.startsWith("unverified:")) {
+                const b = wallet.visibleBalances.find((item) => !item.verified && "unverified:" + item.address === value);
+                if (b) pickBalance(b);
+              } else {
+                setFromSel(value);
+                setBalanceNote(null);
+              }
+            }}
+            aria-label="Pay token"
+          >
+            {fromOptions()}
             <option value={CUSTOM}>Custom token address…</option>
           </select>
         </label>
@@ -325,10 +435,23 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
       )}
 
       <div className="form-row">
-        <label>
-          Amount ({fromSymbol})
-          <input type="text" inputMode="decimal" autoComplete="off" value={amountIn} onChange={(e) => setAmountIn(e.target.value)} />
-        </label>
+        <div className="swap-amount">
+          <label htmlFor="swap-amount">Amount ({fromSymbol})</label>
+          <div className="swap-amount-controls">
+            <input id="swap-amount" type="text" inputMode="decimal" autoComplete="off" value={amountIn} onChange={(e) => { setAmountIn(e.target.value); amountFromBalance.current = false; setBalanceNote(null); }} />
+            <div className="swap-amount-presets" role="group" aria-label="Use wallet balance">
+              {([25, 50, 100] as const).map((percent) => (
+                <button key={percent} type="button" className="preset-chip" disabled={!selectedBalance || wallet.loading}
+                  title={selectedBalance ? (percent === 100 ? balanceAmount(selectedBalance, 100).note || "Use full available balance" : "Use " + percent + "% of spendable balance") : "Scan a wallet holding this token to use its balance"}
+                  onClick={() => fillBalance(percent)}>
+                  {percent === 100 ? "Max" : percent + "%"}
+                </button>
+              ))}
+            </div>
+          </div>
+          {selectedBalance && <span className="muted small">Wallet balance: {selectedBalance.formattedBalance} {selectedBalance.verified ? selectedBalance.symbol : "unverified tokens"}</span>}
+          {balanceNote && <span className="muted small" role="status">{balanceNote}</span>}
+        </div>
         <label>
           Slippage tolerance (%)
           <input type="text" inputMode="decimal" autoComplete="off" value={slippagePct} onChange={(e) => setSlippagePct(e.target.value)} />
@@ -338,7 +461,7 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
       <PresetRow
         label="Amount"
         current={amountIn}
-        onPick={setAmountIn}
+        onPick={(value) => { amountFromBalance.current = false; setBalanceNote(null); setAmountIn(value); }}
         options={[
           { label: "$10", value: "10" },
           { label: "$25", value: "25", recommended: true },

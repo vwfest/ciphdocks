@@ -32,11 +32,15 @@ export const CONFIG_LEN = 83;
 export const AUCTION_LEN = 2235;
 export const BID_LEN = 108;
 export const CREDIT_LEN = 82;
+export const TREASURY_LEN = 171;
+export const FAIR_LAUNCH_MIN_AUCTION_BPS = 2_000n;
+export const ONE_YEAR_CLIFF_SECS = 365n * 24n * 60n * 60n;
 
 export const TAG_CONFIG = 1;
 export const TAG_AUCTION = 2;
 export const TAG_BID = 3;
 export const TAG_CREDIT = 4;
+export const TAG_TREASURY = 6;
 
 const PROGRAM_BINDING_DOMAIN = new TextEncoder().encode("ciphdocks-solana-program-v1");
 const BIDDER_BINDING_DOMAIN = new TextEncoder().encode("ciphdocks-solana-bidder-v1");
@@ -332,6 +336,33 @@ export async function creditPda(
   return [encodeBase58(bytes), bump];
 }
 
+const SEED_TREASURY = new TextEncoder().encode("treasury");
+const SEED_TREASURY_VAULT = new TextEncoder().encode("treasury_vault");
+
+export async function treasuryPda(
+  auctionId: bigint,
+  mint: string,
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress(
+    [SEED_TREASURY, u64le(auctionId), decodePubkey(mint)],
+    decodePubkey(programId),
+  );
+  return [encodeBase58(bytes), bump];
+}
+
+export async function treasuryVaultPda(
+  auctionId: bigint,
+  mint: string,
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress(
+    [SEED_TREASURY_VAULT, u64le(auctionId), decodePubkey(mint)],
+    decodePubkey(programId),
+  );
+  return [encodeBase58(bytes), bump];
+}
+
 export async function associatedTokenAddress(owner: string, mint: string): Promise<string> {
   const [bytes] = await findProgramAddress(
     [decodePubkey(owner), decodePubkey(SPL_TOKEN_PROGRAM_ID), decodePubkey(mint)],
@@ -402,6 +433,75 @@ export function validateDeadlines(
     return { ok: false, error: "Reveal deadline must be strictly after the commit deadline." };
   }
   return { ok: true };
+}
+
+export function canWalletBidOnLaunch(
+  walletAddress: string | null,
+  launchCreator: string,
+): { allowed: boolean; reason?: string } {
+  if (!walletAddress) {
+    return { allowed: false, reason: "Connect Phantom or Solflare first." };
+  }
+  if (walletAddress === launchCreator) {
+    return {
+      allowed: false,
+      reason: "Creator self-bidding is forbidden on-chain (CreatorSelfBidForbidden). Use a separate bidder wallet.",
+    };
+  }
+  return { allowed: true };
+}
+
+export interface FairLaunchAllocation {
+  totalAllocation: bigint;
+  auctionBps: bigint;
+  liquidityBps: bigint;
+  lockedTreasuryBps: bigint;
+  teamTgeUnlockBps: bigint;
+}
+
+export function validateFairLaunchAllocation(params: {
+  auctionSupply: bigint;
+  liquidityReserve?: bigint;
+  lockedTreasury: bigint;
+  teamTgeUnlock?: bigint;
+  cliffSecs: bigint;
+}): FairLaunchAllocation {
+  const liquidity = params.liquidityReserve ?? 0n;
+  const teamTge = params.teamTgeUnlock ?? 0n;
+  if (params.auctionSupply <= 0n) {
+    throw new Error("Auction supply must be greater than zero.");
+  }
+  if (liquidity < 0n || params.lockedTreasury < 0n || teamTge < 0n) {
+    throw new Error("Allocation amounts cannot be negative.");
+  }
+  if (teamTge !== 0n) {
+    throw new Error("Fair-launch policy requires 0% team/investor unlock at TGE.");
+  }
+  if (params.cliffSecs < 0n) {
+    throw new Error("Cliff duration cannot be negative.");
+  }
+  const totalAllocation = params.auctionSupply + liquidity + params.lockedTreasury + teamTge;
+  if (totalAllocation <= 0n || totalAllocation > U64_MAX) {
+    throw new Error("Total allocation exceeds u64 bounds.");
+  }
+  // Check auction share against total allocation AND against (auction + lockedTreasury) on-chain rule
+  const auctionBps = (params.auctionSupply * 10_000n) / totalAllocation;
+  if (params.auctionSupply * 10_000n < totalAllocation * FAIR_LAUNCH_MIN_AUCTION_BPS) {
+    throw new Error("Fair-launch policy requires at least 20% (2000 bps) Day-1 circulating supply in the auction.");
+  }
+  const onChainDenom = params.auctionSupply + params.lockedTreasury;
+  if (params.auctionSupply * 10_000n < onChainDenom * FAIR_LAUNCH_MIN_AUCTION_BPS) {
+    throw new Error("Auction supply must be at least 20% of auction + locked treasury supply.");
+  }
+  const liquidityBps = (liquidity * 10_000n) / totalAllocation;
+  const lockedTreasuryBps = (params.lockedTreasury * 10_000n) / totalAllocation;
+  return {
+    totalAllocation,
+    auctionBps,
+    liquidityBps,
+    lockedTreasuryBps,
+    teamTgeUnlockBps: 0n,
+  };
 }
 
 export type LaunchPhase =
@@ -548,12 +648,32 @@ export interface OnChainCredit {
   bump: number;
 }
 
+export interface OnChainTreasuryVault {
+  address: string;
+  auctionId: bigint;
+  mint: string;
+  ownerAuthority: string;
+  agentSpender: string;
+  lockedAmount: bigint;
+  cliffTs: bigint;
+  createdAt: bigint;
+  epochDurationSecs: bigint;
+  epochSpendCap: bigint;
+  currentEpochIndex: bigint;
+  currentEpochSpent: bigint;
+  totalSpent: bigint;
+  bump: number;
+  vaultBump: number;
+}
+
 export interface SplMintInfo {
   address: string;
   owner: string;
   decimals: number;
   supply: bigint;
   isInitialized: boolean;
+  mintAuthority: string | null;
+  mintAuthorityRevoked: boolean;
 }
 
 export interface SplTokenAccountInfo {
@@ -668,6 +788,30 @@ export function decodeCredit(data: Uint8Array, address = ""): OnChainCredit {
   };
 }
 
+export function decodeTreasuryVault(data: Uint8Array, address = ""): OnChainTreasuryVault {
+  if (data.length !== TREASURY_LEN || data[0] !== TAG_TREASURY) {
+    throw new Error("Invalid TreasuryVault account data.");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    address,
+    auctionId: dv.getBigUint64(1, true),
+    mint: encodeBase58(data.subarray(9, 41)),
+    ownerAuthority: encodeBase58(data.subarray(41, 73)),
+    agentSpender: encodeBase58(data.subarray(73, 105)),
+    lockedAmount: dv.getBigUint64(105, true),
+    cliffTs: dv.getBigInt64(113, true),
+    createdAt: dv.getBigInt64(121, true),
+    epochDurationSecs: dv.getBigInt64(129, true),
+    epochSpendCap: dv.getBigUint64(137, true),
+    currentEpochIndex: dv.getBigUint64(145, true),
+    currentEpochSpent: dv.getBigUint64(153, true),
+    totalSpent: dv.getBigUint64(161, true),
+    bump: data[169],
+    vaultBump: data[170],
+  };
+}
+
 export class Token2022RejectedError extends Error {
   constructor(mintAddress: string) {
     super(
@@ -690,12 +834,19 @@ export function decodeSplMint(data: Uint8Array, owner: string, address = ""): Sp
     throw new Error("Account is not an initialized 82-byte SPL Token mint.");
   }
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const mintAuthOption = dv.getUint32(0, true);
+  if (mintAuthOption !== 0 && mintAuthOption !== 1) {
+    throw new Error("Invalid SPL Token mintAuthorityOption.");
+  }
+  const mintAuthority = mintAuthOption === 1 ? encodeBase58(data.subarray(4, 36)) : null;
   return {
     address,
     owner,
     supply: dv.getBigUint64(36, true),
     decimals: data[44],
     isInitialized: data[45] === 1,
+    mintAuthority,
+    mintAuthorityRevoked: mintAuthOption === 0,
   };
 }
 
@@ -996,6 +1147,139 @@ export async function buildClaimIx(params: {
 
 // ---------------- System & SPL Token Instruction Builders ----------------
 
+export async function buildCreateTreasuryVaultIx(params: {
+  ownerAuthority: string;
+  auctionId: bigint;
+  mint: string;
+  ownerTokenAta: string;
+  lockedAmount: bigint;
+  cliffTs: bigint;
+  agentSpender: string;
+  epochDurationSecs: bigint;
+  epochSpendCap: bigint;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  if (params.lockedAmount <= 0n || params.lockedAmount > U64_MAX) {
+    throw new Error("lockedAmount must be within 1..=u64::MAX.");
+  }
+  if (params.epochDurationSecs <= 0n) {
+    throw new Error("epochDurationSecs must be positive.");
+  }
+  if (params.epochSpendCap <= 0n || params.epochSpendCap > U64_MAX) {
+    throw new Error("epochSpendCap must be within 1..=u64::MAX.");
+  }
+  const [auction] = await auctionPda(params.auctionId, programId);
+  const [treasury] = await treasuryPda(params.auctionId, params.mint, programId);
+  const [treasuryVault] = await treasuryVaultPda(params.auctionId, params.mint, programId);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.ownerAuthority, isSigner: true, isWritable: true },
+      { pubkey: auction, isSigner: false, isWritable: false },
+      { pubkey: treasury, isSigner: false, isWritable: true },
+      { pubkey: treasuryVault, isSigner: false, isWritable: true },
+      { pubkey: params.ownerTokenAta, isSigner: false, isWritable: true },
+      { pubkey: params.mint, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([
+      new Uint8Array([17]),
+      u64le(params.auctionId),
+      u64le(params.lockedAmount),
+      i64le(params.cliffTs),
+      decodePubkey(params.agentSpender),
+      i64le(params.epochDurationSecs),
+      u64le(params.epochSpendCap),
+    ]),
+  };
+}
+
+export async function buildTreasuryAgentSpendIx(params: {
+  agentSpender: string;
+  auctionId: bigint;
+  mint: string;
+  destination: string;
+  amount: bigint;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  if (params.amount <= 0n || params.amount > U64_MAX) {
+    throw new Error("amount must be within 1..=u64::MAX.");
+  }
+  const [treasury] = await treasuryPda(params.auctionId, params.mint, programId);
+  const [treasuryVault] = await treasuryVaultPda(params.auctionId, params.mint, programId);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.agentSpender, isSigner: true, isWritable: false },
+      { pubkey: treasury, isSigner: false, isWritable: true },
+      { pubkey: treasuryVault, isSigner: false, isWritable: true },
+      { pubkey: params.destination, isSigner: false, isWritable: true },
+      { pubkey: params.mint, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([18]), u64le(params.auctionId), u64le(params.amount)]),
+  };
+}
+
+export async function buildWithdrawTreasuryIx(params: {
+  ownerAuthority: string;
+  auctionId: bigint;
+  mint: string;
+  destination: string;
+  amount: bigint;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  if (params.amount <= 0n || params.amount > U64_MAX) {
+    throw new Error("amount must be within 1..=u64::MAX.");
+  }
+  const [treasury] = await treasuryPda(params.auctionId, params.mint, programId);
+  const [treasuryVault] = await treasuryVaultPda(params.auctionId, params.mint, programId);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.ownerAuthority, isSigner: true, isWritable: false },
+      { pubkey: treasury, isSigner: false, isWritable: true },
+      { pubkey: treasuryVault, isSigner: false, isWritable: true },
+      { pubkey: params.destination, isSigner: false, isWritable: true },
+      { pubkey: params.mint, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([19]), u64le(params.auctionId), u64le(params.amount)]),
+  };
+}
+
+export async function buildUpdateTreasuryAgentIx(params: {
+  ownerAuthority: string;
+  auctionId: bigint;
+  mint: string;
+  newAgentSpender: string;
+  newEpochSpendCap: bigint;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  if (params.newEpochSpendCap <= 0n || params.newEpochSpendCap > U64_MAX) {
+    throw new Error("newEpochSpendCap must be within 1..=u64::MAX.");
+  }
+  const [treasury] = await treasuryPda(params.auctionId, params.mint, programId);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.ownerAuthority, isSigner: true, isWritable: false },
+      { pubkey: treasury, isSigner: false, isWritable: true },
+    ],
+    data: concatBytes([
+      new Uint8Array([20]),
+      u64le(params.auctionId),
+      decodePubkey(params.newAgentSpender),
+      u64le(params.newEpochSpendCap),
+    ]),
+  };
+}
+
 export function buildCreateAccountWithSeedIx(params: {
   payer: string;
   newAccount: string;
@@ -1240,6 +1524,7 @@ export interface DevnetProgramState {
   auctions: OnChainAuction[];
   bids: OnChainBid[];
   credits: OnChainCredit[];
+  treasuries: OnChainTreasuryVault[];
 }
 
 export async function fetchDevnetProgramState(
@@ -1255,6 +1540,7 @@ export async function fetchDevnetProgramState(
   const auctions: OnChainAuction[] = [];
   const bids: OnChainBid[] = [];
   const credits: OnChainCredit[] = [];
+  const treasuries: OnChainTreasuryVault[] = [];
 
   for (const item of rawAccounts ?? []) {
     const b64 = item?.account?.data?.[0];
@@ -1271,10 +1557,12 @@ export async function fetchDevnetProgramState(
       try { bids.push(decodeBid(data, item.pubkey)); } catch {}
     } else if (data.length === CREDIT_LEN && data[0] === TAG_CREDIT) {
       try { credits.push(decodeCredit(data, item.pubkey)); } catch {}
+    } else if (data.length === TREASURY_LEN && data[0] === TAG_TREASURY) {
+      try { treasuries.push(decodeTreasuryVault(data, item.pubkey)); } catch {}
     }
   }
   auctions.sort((a, b) => (a.id > b.id ? -1 : a.id < b.id ? 1 : 0));
-  return { config, auctions, bids, credits };
+  return { config, auctions, bids, credits, treasuries };
 }
 
 export interface MintInspection {

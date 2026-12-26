@@ -47,6 +47,12 @@ pub enum Error {
     InvalidSystemProgram = 42,
     NotSettled = 43,
     InsufficientFunds = 44,
+    CreatorSelfBidForbidden = 45,
+    CliffNotReached = 46,
+    InvalidCliff = 47,
+    EpochCapExceeded = 48,
+    FairLaunchShareTooLow = 49,
+    InvalidEpochDuration = 50,
 }
 
 impl From<Error> for u32 {

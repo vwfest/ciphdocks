@@ -10,12 +10,14 @@ pub const AUCTION_LEN: usize = 185 + 1 + 1 + 32 * 64; // 2235, includes settled 
 pub const BID_LEN: usize = 1 + 8 + 32 + 32 + 8 + 1 + 8 + 8 + 8 + 1 + 1; // 108
 pub const CREDIT_LEN: usize = 1 + 8 + 32 + 32 + 8 + 1; // 82
 pub const AGENT_LEN: usize = 1 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 32 + 1 + 8 + 25 * 16 + 1; // 567
+pub const TREASURY_LEN: usize = 1 + 8 + 32 + 32 + 32 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 1 + 1; // 171
 
 pub const TAG_CONFIG: u8 = 1;
 pub const TAG_AUCTION: u8 = 2;
 pub const TAG_BID: u8 = 3;
 pub const TAG_CREDIT: u8 = 4;
 pub const TAG_AGENT: u8 = 5;
+pub const TAG_TREASURY: u8 = 6;
 
 pub struct Reader<'a> {
     b: &'a [u8],
@@ -421,6 +423,73 @@ impl Agent {
     }
 }
 
+
+/// Program-owned locked dev/treasury + spend-capped AI-agent vault PDA.
+/// Authorities are clean 32-byte Solana Pubkeys (no custom PQ crypto) ready for
+/// Solana's native Q1 2027 PQ upgrade (SIMD-0759 / SIMD-0772).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreasuryVault {
+    pub auction_id: u64,
+    pub mint: Pubkey,
+    pub owner_authority: Pubkey,
+    pub agent_spender: Pubkey,
+    pub locked_amount: u64,
+    pub cliff_ts: i64,
+    pub created_at: i64,
+    pub epoch_duration_secs: i64,
+    pub epoch_spend_cap: u64,
+    pub current_epoch_index: u64,
+    pub current_epoch_spent: u64,
+    pub total_spent: u64,
+    pub bump: u8,
+    pub vault_bump: u8,
+}
+
+impl TreasuryVault {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(TAG_TREASURY);
+        w.u64(self.auction_id);
+        w.key(&self.mint);
+        w.key(&self.owner_authority);
+        w.key(&self.agent_spender);
+        w.u64(self.locked_amount);
+        w.i64(self.cliff_ts);
+        w.i64(self.created_at);
+        w.i64(self.epoch_duration_secs);
+        w.u64(self.epoch_spend_cap);
+        w.u64(self.current_epoch_index);
+        w.u64(self.current_epoch_spent);
+        w.u64(self.total_spent);
+        w.u8(self.bump);
+        w.u8(self.vault_bump);
+        w.b
+    }
+    pub fn decode(d: &[u8]) -> Result<Self, Error> {
+        if d.len() != TREASURY_LEN || d[0] != TAG_TREASURY {
+            return Err(Error::InvalidAccountData);
+        }
+        let mut r = Reader::new(d);
+        r.u8()?;
+        Ok(TreasuryVault {
+            auction_id: r.u64()?,
+            mint: r.key()?,
+            owner_authority: r.key()?,
+            agent_spender: r.key()?,
+            locked_amount: r.u64()?,
+            cliff_ts: r.i64()?,
+            created_at: r.i64()?,
+            epoch_duration_secs: r.i64()?,
+            epoch_spend_cap: r.u64()?,
+            current_epoch_index: r.u64()?,
+            current_epoch_spent: r.u64()?,
+            total_spent: r.u64()?,
+            bump: r.u8()?,
+            vault_bump: r.u8()?,
+        })
+    }
+}
+
 /// Instruction set. Tag byte followed by fixed-width little-endian arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Instruction {
@@ -457,6 +526,21 @@ pub enum Instruction {
     SetPqPolicy { policy: [u8; 32], required: bool },
     /// owner(s), agent, agent_vault, vault_authority(PDA), destination, usdc_mint, token_program
     AgentOwnerWithdraw { amount: u64 },
+    /// owner_authority(s,w), auction, treasury(w), treasury_vault(w), owner_token_ata(w), mint, token_program, system_program
+    CreateTreasuryVault {
+        auction_id: u64,
+        locked_amount: u64,
+        cliff_ts: i64,
+        agent_spender: Pubkey,
+        epoch_duration_secs: i64,
+        epoch_spend_cap: u64,
+    },
+    /// agent_spender(s), treasury(w), treasury_vault(w), destination(w), mint, token_program
+    TreasuryAgentSpend { auction_id: u64, amount: u64 },
+    /// owner_authority(s), treasury(w), treasury_vault(w), destination(w), mint, token_program
+    WithdrawTreasury { auction_id: u64, amount: u64 },
+    /// owner_authority(s), treasury(w)
+    UpdateTreasuryAgent { auction_id: u64, new_agent_spender: Pubkey, new_epoch_spend_cap: u64 },
 }
 
 fn exact(r: &Reader) -> Result<(), Error> {
@@ -509,6 +593,21 @@ impl Instruction {
                 Instruction::SetPqPolicy { policy, required }
             }
             15 => Instruction::AgentOwnerWithdraw { amount: r.u64()? },
+            17 => Instruction::CreateTreasuryVault {
+                auction_id: r.u64()?,
+                locked_amount: r.u64()?,
+                cliff_ts: r.i64()?,
+                agent_spender: r.key()?,
+                epoch_duration_secs: r.i64()?,
+                epoch_spend_cap: r.u64()?,
+            },
+            18 => Instruction::TreasuryAgentSpend { auction_id: r.u64()?, amount: r.u64()? },
+            19 => Instruction::WithdrawTreasury { auction_id: r.u64()?, amount: r.u64()? },
+            20 => Instruction::UpdateTreasuryAgent {
+                auction_id: r.u64()?,
+                new_agent_spender: r.key()?,
+                new_epoch_spend_cap: r.u64()?,
+            },
             _ => return Err(Error::InvalidInstruction),
         };
         exact(&r)?;

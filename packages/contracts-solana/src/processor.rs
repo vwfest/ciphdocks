@@ -21,6 +21,8 @@ pub const MAX_BIDDERS: u32 = 64;
 pub const USDC_DECIMALS: u8 = 6;
 pub const HOUR_SECS: i64 = 3_600;
 pub const WINDOW_HOURS: u64 = 25;
+pub const FAIR_LAUNCH_MIN_AUCTION_BPS: u128 = 2_000; // >= 20% Day-1 circulating auction supply
+pub const BPS_DENOM: u128 = 10_000;
 
 /// SPL Token program (classic). Token-2022 is deliberately NOT accepted.
 pub const TOKEN_PROGRAM_ID: Pubkey = [
@@ -308,6 +310,33 @@ pub fn process(
         Instruction::SetCaps { per_call_cap, daily_cap } => set_caps(&mut ctx, per_call_cap, daily_cap)?,
         Instruction::SetPqPolicy { policy, required } => set_pq_policy(&mut ctx, policy, required)?,
         Instruction::AgentOwnerWithdraw { amount } => agent_owner_withdraw(&mut ctx, amount)?,
+        Instruction::CreateTreasuryVault {
+            auction_id,
+            locked_amount,
+            cliff_ts,
+            agent_spender,
+            epoch_duration_secs,
+            epoch_spend_cap,
+        } => create_treasury_vault(
+            &mut ctx,
+            auction_id,
+            locked_amount,
+            cliff_ts,
+            agent_spender,
+            epoch_duration_secs,
+            epoch_spend_cap,
+        )?,
+        Instruction::TreasuryAgentSpend { auction_id, amount } => {
+            treasury_agent_spend(&mut ctx, auction_id, amount)?
+        }
+        Instruction::WithdrawTreasury { auction_id, amount } => {
+            withdraw_treasury(&mut ctx, auction_id, amount)?
+        }
+        Instruction::UpdateTreasuryAgent {
+            auction_id,
+            new_agent_spender,
+            new_epoch_spend_cap,
+        } => update_treasury_agent(&mut ctx, auction_id, new_agent_spender, new_epoch_spend_cap)?,
     }
     Ok(ctx.out)
 }
@@ -500,6 +529,9 @@ fn commit_bid(ctx: &mut Ctx, auction_id: u64, commitment: [u8; 32]) -> Result<()
     ctx.writable(2)?;
     let c = ctx.config(1)?;
     let mut a = ctx.auction(2, auction_id)?;
+    if bidder == a.creator {
+        return Err(Error::CreatorSelfBidForbidden);
+    }
     if a.status != Status::Open {
         return Err(Error::WrongStatus);
     }
@@ -1186,6 +1218,311 @@ fn agent_owner_withdraw(ctx: &mut Ctx, amount: u64) -> Result<(), Error> {
         authority: TransferAuth::Pda { seeds: vec![SEED_AGENT.to_vec(), ag.owner.to_vec()], bump },
         amount,
     });
+    Ok(())
+}
+
+// ---------------- Locked Fair-Launch Dev & Spend-Capped AI-Agent Treasury ----------------
+
+fn load_treasury(ctx: &Ctx, i: usize, auction_id: u64) -> Result<TreasuryVault, Error> {
+    ctx.program_owned(i)?;
+    let acc = ctx.get(i)?;
+    let tv = TreasuryVault::decode(&acc.data).map_err(|_| Error::NotInitialized)?;
+    if tv.auction_id != auction_id {
+        return Err(Error::AuctionNotFound);
+    }
+    verify_pda(
+        &acc.key,
+        &[SEED_TREASURY, &auction_id.to_le_bytes(), &tv.mint],
+        tv.bump,
+        ctx.program_id,
+    )?;
+    Ok(tv)
+}
+
+fn treasury_vault_checked(
+    ctx: &Ctx,
+    i: usize,
+    tv: &TreasuryVault,
+    treasury_key: &Pubkey,
+) -> Result<TokenAccount, Error> {
+    let acc = ctx.get(i)?;
+    verify_pda(
+        &acc.key,
+        &[SEED_TREASURY_VAULT, &tv.auction_id.to_le_bytes(), &tv.mint],
+        tv.vault_bump,
+        ctx.program_id,
+    )?;
+    ctx.token_account(i, &tv.mint, Some(treasury_key))
+}
+
+/// Create a fair-launch locked dev/treasury vault PDA with a hard on-chain cliff and
+/// spend-capped AI-agent spender authority.
+/// Enforces >= 20% (2000 bps) Day-1 circulating auction supply and standard SPL Token only.
+fn create_treasury_vault(
+    ctx: &mut Ctx,
+    auction_id: u64,
+    locked_amount: u64,
+    cliff_ts: i64,
+    agent_spender: Pubkey,
+    epoch_duration_secs: i64,
+    epoch_spend_cap: u64,
+) -> Result<(), Error> {
+    // 0 owner_authority(s,w), 1 auction, 2 treasury(w), 3 treasury_vault(w),
+    // 4 owner_token_ata(w), 5 mint, 6 token_program, 7 system_program
+    let owner = ctx.signer(0)?;
+    ctx.writable(0)?;
+    ctx.writable(2)?;
+    ctx.writable(3)?;
+    ctx.writable(4)?;
+    let auction = ctx.auction(1, auction_id)?;
+    if auction.kind != Kind::ForwardLaunch {
+        return Err(Error::WrongStatus);
+    }
+    if owner != auction.creator {
+        return Err(Error::Unauthorized);
+    }
+    if locked_amount == 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if ctx.now < 0 || cliff_ts < ctx.now {
+        return Err(Error::InvalidCliff);
+    }
+    if agent_spender == ZERO_KEY {
+        return Err(Error::InvalidKey);
+    }
+    if epoch_duration_secs <= 0 {
+        return Err(Error::InvalidEpochDuration);
+    }
+    if epoch_spend_cap == 0 {
+        return Err(Error::InvalidCaps);
+    }
+    // Fair-launch supply check: auction.sale_supply / (auction.sale_supply + locked_amount) >= 20%
+    let sale_u128 = auction.sale_supply as u128;
+    let total_u128 = sale_u128.checked_add(locked_amount as u128).ok_or(Error::Overflow)?;
+    let lhs = sale_u128.checked_mul(BPS_DENOM).ok_or(Error::Overflow)?;
+    let rhs = total_u128.checked_mul(FAIR_LAUNCH_MIN_AUCTION_BPS).ok_or(Error::Overflow)?;
+    if lhs < rhs {
+        return Err(Error::FairLaunchShareTooLow);
+    }
+
+    ctx.token_program(6)?;
+    ctx.system_program(7)?;
+    let mint_key = ctx.get(5)?.key;
+    if mint_key != auction.launch_mint || mint_key == circle_devnet_usdc_mint() {
+        return Err(Error::InvalidMint);
+    }
+    // Standard SPL Token only (rejects Token-2022 and uninitialized mints).
+    check_mint(ctx.get(5)?, None)?;
+
+    let src = ctx.token_account(4, &mint_key, Some(&owner))?;
+    if src.amount < locked_amount {
+        return Err(Error::InsufficientFunds);
+    }
+
+    let id_le = auction_id.to_le_bytes();
+    let bump = ctx.fresh_pda(2, &[SEED_TREASURY, &id_le, &mint_key])?;
+    let (treasury_key, _) = treasury_pda(ctx.program_id, auction_id, &mint_key);
+    let vault_bump = ctx.fresh_pda(3, &[SEED_TREASURY_VAULT, &id_le, &mint_key])?;
+
+    ctx.create(
+        2,
+        vec![SEED_TREASURY.to_vec(), id_le.to_vec(), mint_key.to_vec()],
+        bump,
+        TREASURY_LEN,
+        None,
+    );
+    ctx.create(
+        3,
+        vec![SEED_TREASURY_VAULT.to_vec(), id_le.to_vec(), mint_key.to_vec()],
+        vault_bump,
+        165,
+        Some((mint_key, treasury_key)),
+    );
+
+    let src_key = ctx.get(4)?.key;
+    let vault_key = ctx.get(3)?.key;
+    ctx.out.transfers.push(TokenTransfer {
+        source: src_key,
+        destination: vault_key,
+        authority: TransferAuth::OwnerSigner(owner),
+        amount: locked_amount,
+    });
+
+    let tv = TreasuryVault {
+        auction_id,
+        mint: mint_key,
+        owner_authority: owner,
+        agent_spender,
+        locked_amount,
+        cliff_ts,
+        created_at: ctx.now,
+        epoch_duration_secs,
+        epoch_spend_cap,
+        current_epoch_index: 0,
+        current_epoch_spent: 0,
+        total_spent: 0,
+        bump,
+        vault_bump,
+    };
+    ctx.store(2, tv.encode());
+    Ok(())
+}
+
+/// Post-cliff, epoch-spend-capped transfer initiated strictly by `agent_spender`.
+fn treasury_agent_spend(ctx: &mut Ctx, auction_id: u64, amount: u64) -> Result<(), Error> {
+    // 0 agent_spender(s), 1 treasury(w), 2 treasury_vault(w), 3 destination(w), 4 mint, 5 token_program
+    let signer = ctx.signer(0)?;
+    ctx.writable(1)?;
+    ctx.writable(2)?;
+    ctx.writable(3)?;
+    let mut tv = load_treasury(ctx, 1, auction_id)?;
+    if signer != tv.agent_spender {
+        return Err(Error::Unauthorized);
+    }
+    if amount == 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if ctx.now < tv.cliff_ts {
+        return Err(Error::CliffNotReached);
+    }
+    if tv.epoch_duration_secs <= 0 {
+        return Err(Error::InvalidEpochDuration);
+    }
+    ctx.token_program(5)?;
+    let mint_acc = ctx.get(4)?;
+    if mint_acc.key != tv.mint {
+        return Err(Error::InvalidMint);
+    }
+    check_mint(mint_acc, None)?;
+
+    let treasury_key = ctx.get(1)?.key;
+    let vault = treasury_vault_checked(ctx, 2, &tv, &treasury_key)?;
+    if vault.amount < amount {
+        return Err(Error::InsufficientFunds);
+    }
+
+    let dest_key = ctx.get(3)?.key;
+    let vault_key = ctx.get(2)?.key;
+    if dest_key == vault_key {
+        return Err(Error::InvalidTokenAccount);
+    }
+    let dest = ctx.token_account(3, &tv.mint, None)?;
+    if dest.owner == treasury_key {
+        return Err(Error::InvalidTokenAccount);
+    }
+
+    let elapsed = ctx.now.checked_sub(tv.cliff_ts).ok_or(Error::Overflow)?;
+    let epoch_index = (elapsed as u64)
+        .checked_div(tv.epoch_duration_secs as u64)
+        .ok_or(Error::InvalidEpochDuration)?;
+    if epoch_index > tv.current_epoch_index {
+        tv.current_epoch_index = epoch_index;
+        tv.current_epoch_spent = 0;
+    }
+    let new_spent = tv.current_epoch_spent.checked_add(amount).ok_or(Error::Overflow)?;
+    if new_spent > tv.epoch_spend_cap {
+        return Err(Error::EpochCapExceeded);
+    }
+    tv.current_epoch_spent = new_spent;
+    tv.total_spent = tv.total_spent.checked_add(amount).ok_or(Error::Overflow)?;
+    ctx.store(1, tv.encode());
+
+    ctx.out.transfers.push(TokenTransfer {
+        source: vault_key,
+        destination: dest_key,
+        authority: TransferAuth::Pda {
+            seeds: vec![
+                SEED_TREASURY.to_vec(),
+                auction_id.to_le_bytes().to_vec(),
+                tv.mint.to_vec(),
+            ],
+            bump: tv.bump,
+        },
+        amount,
+    });
+    Ok(())
+}
+
+/// Post-cliff owner withdrawal from the locked treasury vault.
+/// Blocked strictly before `cliff_ts` (0% unlock at TGE) and restricted to `owner_authority`.
+fn withdraw_treasury(ctx: &mut Ctx, auction_id: u64, amount: u64) -> Result<(), Error> {
+    // 0 owner_authority(s), 1 treasury(w), 2 treasury_vault(w), 3 destination(w), 4 mint, 5 token_program
+    let signer = ctx.signer(0)?;
+    ctx.writable(1)?;
+    ctx.writable(2)?;
+    ctx.writable(3)?;
+    let mut tv = load_treasury(ctx, 1, auction_id)?;
+    if signer != tv.owner_authority {
+        return Err(Error::Unauthorized);
+    }
+    if amount == 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if ctx.now < tv.cliff_ts {
+        return Err(Error::CliffNotReached);
+    }
+    ctx.token_program(5)?;
+    let mint_acc = ctx.get(4)?;
+    if mint_acc.key != tv.mint {
+        return Err(Error::InvalidMint);
+    }
+    check_mint(mint_acc, None)?;
+
+    let treasury_key = ctx.get(1)?.key;
+    let vault = treasury_vault_checked(ctx, 2, &tv, &treasury_key)?;
+    if vault.amount < amount {
+        return Err(Error::InsufficientFunds);
+    }
+    let vault_key = ctx.get(2)?.key;
+    let dest_key = ctx.get(3)?.key;
+    if dest_key == vault_key {
+        return Err(Error::InvalidTokenAccount);
+    }
+    ctx.token_account(3, &tv.mint, Some(&signer))?;
+
+    tv.total_spent = tv.total_spent.checked_add(amount).ok_or(Error::Overflow)?;
+    ctx.store(1, tv.encode());
+
+    ctx.out.transfers.push(TokenTransfer {
+        source: vault_key,
+        destination: dest_key,
+        authority: TransferAuth::Pda {
+            seeds: vec![
+                SEED_TREASURY.to_vec(),
+                auction_id.to_le_bytes().to_vec(),
+                tv.mint.to_vec(),
+            ],
+            bump: tv.bump,
+        },
+        amount,
+    });
+    Ok(())
+}
+
+/// Owner-only rotation of `agent_spender` and/or `epoch_spend_cap`.
+/// `cliff_ts`, `epoch_duration_secs`, `owner_authority`, and `mint` are immutable.
+fn update_treasury_agent(
+    ctx: &mut Ctx,
+    auction_id: u64,
+    new_agent_spender: Pubkey,
+    new_epoch_spend_cap: u64,
+) -> Result<(), Error> {
+    // 0 owner_authority(s), 1 treasury(w)
+    let signer = ctx.signer(0)?;
+    ctx.writable(1)?;
+    let mut tv = load_treasury(ctx, 1, auction_id)?;
+    if signer != tv.owner_authority {
+        return Err(Error::Unauthorized);
+    }
+    if new_agent_spender == ZERO_KEY {
+        return Err(Error::InvalidKey);
+    }
+    if new_epoch_spend_cap == 0 {
+        return Err(Error::InvalidCaps);
+    }
+    tv.agent_spender = new_agent_spender;
+    tv.epoch_spend_cap = new_epoch_spend_cap;
+    ctx.store(1, tv.encode());
     Ok(())
 }
 

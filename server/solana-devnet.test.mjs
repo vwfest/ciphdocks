@@ -6,6 +6,9 @@ import {
   BID_LEN,
   CONFIG_LEN,
   CREDIT_LEN,
+  FAIR_LAUNCH_MIN_AUCTION_BPS,
+  ONE_YEAR_CLIFF_SECS,
+  TREASURY_LEN,
   SOLANA_DEVNET_DEPLOYER,
   SOLANA_DEVNET_PROGRAM_ID,
   SOLANA_DEVNET_USDC_DECIMALS,
@@ -17,6 +20,7 @@ import {
   TAG_BID,
   TAG_CONFIG,
   TAG_CREDIT,
+  TAG_TREASURY,
   Token2022RejectedError,
   U64_MAX,
   associatedTokenAddress,
@@ -34,7 +38,12 @@ import {
   buildRevealBidIx,
   buildRevokeMintAuthorityIx,
   buildSettleBidIx,
+  buildCreateTreasuryVaultIx,
   buildSettleCreatorIx,
+  buildTreasuryAgentSpendIx,
+  buildUpdateTreasuryAgentIx,
+  buildWithdrawTreasuryIx,
+  canWalletBidOnLaunch,
   bytesToHex,
   compileLegacyTransaction,
   computeSolanaBidCommitment,
@@ -45,6 +54,7 @@ import {
   decodeBid,
   decodeConfig,
   decodeCredit,
+  decodeTreasuryVault,
   decodePubkey,
   decodeSplMint,
   deriveLaunchPhase,
@@ -58,6 +68,9 @@ import {
   isOnCurve,
   launchVaultPda,
   parseDecimalToBaseUnits,
+  treasuryPda,
+  treasuryVaultPda,
+  validateFairLaunchAllocation,
   validateDeadlines,
   vaultPda,
 } from "../packages/web/src/solana/devnet.ts";
@@ -607,4 +620,238 @@ test("extractVerifiedSignedTx rejects forged signature-count headers (bytes[0] !
       `Expected bytes[0]=${badCount} to be rejected`,
     );
   }
+});
+
+test("TreasuryVault PDA derivations and 171-byte binary codec match Rust codec.rs byte-for-byte", async () => {
+  const auctionId = 7n;
+  const mintBytes = new Uint8Array(32).fill(50);
+  const ownerBytes = new Uint8Array(32).fill(10);
+  const agentBytes = new Uint8Array(32).fill(20);
+  const mint = encodeBase58(mintBytes);
+  const owner = encodeBase58(ownerBytes);
+  const agent = encodeBase58(agentBytes);
+
+  const [trAddr, trBump] = await treasuryPda(auctionId, mint, SOLANA_DEVNET_PROGRAM_ID);
+  const [tvAddr, tvBump] = await treasuryVaultPda(auctionId, mint, SOLANA_DEVNET_PROGRAM_ID);
+  assert.equal(isOnCurve(decodePubkey(trAddr)), false);
+  assert.equal(isOnCurve(decodePubkey(tvAddr)), false);
+  assert.notEqual(trAddr, tvAddr);
+
+  const buf = new Uint8Array(TREASURY_LEN);
+  const dv = new DataView(buf.buffer);
+  buf[0] = TAG_TREASURY;
+  dv.setBigUint64(1, auctionId, true);
+  buf.set(mintBytes, 9);
+  buf.set(ownerBytes, 41);
+  buf.set(agentBytes, 73);
+  dv.setBigUint64(105, 800_000n, true);
+  dv.setBigInt64(113, 1_767_225_600n, true);
+  dv.setBigInt64(121, 1_735_689_600n, true);
+  dv.setBigInt64(129, 86_400n, true);
+  dv.setBigUint64(137, 50_000n, true);
+  dv.setBigUint64(145, 2n, true);
+  dv.setBigUint64(153, 12_500n, true);
+  dv.setBigUint64(161, 112_500n, true);
+  buf[169] = trBump;
+  buf[170] = tvBump;
+
+  const decoded = decodeTreasuryVault(buf, trAddr);
+  assert.equal(decoded.address, trAddr);
+  assert.equal(decoded.auctionId, 7n);
+  assert.equal(decoded.mint, mint);
+  assert.equal(decoded.ownerAuthority, owner);
+  assert.equal(decoded.agentSpender, agent);
+  assert.equal(decoded.lockedAmount, 800_000n);
+  assert.equal(decoded.cliffTs, 1_767_225_600n);
+  assert.equal(decoded.createdAt, 1_735_689_600n);
+  assert.equal(decoded.epochDurationSecs, 86_400n);
+  assert.equal(decoded.epochSpendCap, 50_000n);
+  assert.equal(decoded.currentEpochIndex, 2n);
+  assert.equal(decoded.currentEpochSpent, 12_500n);
+  assert.equal(decoded.totalSpent, 112_500n);
+  assert.equal(decoded.bump, trBump);
+  assert.equal(decoded.vaultBump, tvBump);
+
+  // Wrong tag or truncated buffer must throw
+  assert.throws(() => decodeTreasuryVault(buf.subarray(0, TREASURY_LEN - 1)), /Invalid TreasuryVault/);
+  const badTag = buf.slice();
+  badTag[0] = TAG_CREDIT;
+  assert.throws(() => decodeTreasuryVault(badTag), /Invalid TreasuryVault/);
+});
+
+test("TreasuryVault instruction builders (tags 17..20) encode exact little-endian layouts and reject invalid bounds", async () => {
+  const owner = encodeBase58(new Uint8Array(32).fill(10));
+  const agent = encodeBase58(new Uint8Array(32).fill(20));
+  const mint = encodeBase58(new Uint8Array(32).fill(50));
+  const ata = encodeBase58(new Uint8Array(32).fill(60));
+  const dest = encodeBase58(new Uint8Array(32).fill(70));
+
+  const createIx = await buildCreateTreasuryVaultIx({
+    ownerAuthority: owner,
+    auctionId: 1n,
+    mint,
+    ownerTokenAta: ata,
+    lockedAmount: 800_000n,
+    cliffTs: 1_800_000_000n,
+    agentSpender: agent,
+    epochDurationSecs: 86_400n,
+    epochSpendCap: 50_000n,
+  });
+  // tag(1) + auction_id(8) + locked_amount(8) + cliff_ts(8) + agent_spender(32) + epoch_duration(8) + epoch_cap(8) = 73
+  assert.equal(createIx.data.length, 73);
+  assert.equal(createIx.data[0], 17);
+  assert.equal(createIx.keys.length, 8);
+  assert.equal(createIx.keys[6].pubkey, SPL_TOKEN_PROGRAM_ID);
+  assert.equal(createIx.keys[7].pubkey, SYSTEM_PROGRAM_ID);
+
+  const spendIx = await buildTreasuryAgentSpendIx({
+    agentSpender: agent,
+    auctionId: 1n,
+    mint,
+    destination: dest,
+    amount: 25_000n,
+  });
+  assert.equal(spendIx.data.length, 17);
+  assert.equal(spendIx.data[0], 18);
+  assert.equal(spendIx.keys.length, 6);
+  assert.equal(spendIx.keys[0].isSigner, true);
+
+  const withdrawIx = await buildWithdrawTreasuryIx({
+    ownerAuthority: owner,
+    auctionId: 1n,
+    mint,
+    destination: ata,
+    amount: 100_000n,
+  });
+  assert.equal(withdrawIx.data.length, 17);
+  assert.equal(withdrawIx.data[0], 19);
+
+  const updateIx = await buildUpdateTreasuryAgentIx({
+    ownerAuthority: owner,
+    auctionId: 1n,
+    mint,
+    newAgentSpender: agent,
+    newEpochSpendCap: 75_000n,
+  });
+  assert.equal(updateIx.data.length, 49);
+  assert.equal(updateIx.data[0], 20);
+
+  // Adversarial bounds checks
+  await assert.rejects(
+    buildCreateTreasuryVaultIx({
+      ownerAuthority: owner,
+      auctionId: 1n,
+      mint,
+      ownerTokenAta: ata,
+      lockedAmount: 0n,
+      cliffTs: 1_800_000_000n,
+      agentSpender: agent,
+      epochDurationSecs: 86_400n,
+      epochSpendCap: 50_000n,
+    }),
+    /lockedAmount/,
+  );
+  await assert.rejects(
+    buildTreasuryAgentSpendIx({
+      agentSpender: agent,
+      auctionId: 1n,
+      mint,
+      destination: dest,
+      amount: U64_MAX + 1n,
+    }),
+    /u64::MAX/,
+  );
+});
+
+test("Fair-launch allocation validator enforces >=20% auction share, 0% TGE team unlock, and 1-year cliff preset", () => {
+  assert.equal(FAIR_LAUNCH_MIN_AUCTION_BPS, 2_000n);
+  assert.equal(ONE_YEAR_CLIFF_SECS, 31_536_000n);
+
+  // Exact 20% auction + 80% locked treasury passes
+  const ok = validateFairLaunchAllocation({
+    auctionSupply: 200_000n,
+    liquidityReserve: 0n,
+    lockedTreasury: 800_000n,
+    teamTgeUnlock: 0n,
+    cliffSecs: ONE_YEAR_CLIFF_SECS,
+  });
+  assert.equal(ok.auctionBps, 2_000n);
+  assert.equal(ok.lockedTreasuryBps, 8_000n);
+  assert.equal(ok.teamTgeUnlockBps, 0n);
+
+  // 19.99% auction rejected
+  assert.throws(
+    () =>
+      validateFairLaunchAllocation({
+        auctionSupply: 199_999n,
+        lockedTreasury: 800_001n,
+        teamTgeUnlock: 0n,
+        cliffSecs: ONE_YEAR_CLIFF_SECS,
+      }),
+    /at least 20%/i,
+  );
+
+  // Non-zero TGE team unlock rejected
+  assert.throws(
+    () =>
+      validateFairLaunchAllocation({
+        auctionSupply: 500_000n,
+        lockedTreasury: 400_000n,
+        teamTgeUnlock: 1n,
+        cliffSecs: ONE_YEAR_CLIFF_SECS,
+      }),
+    /0% team\/investor unlock at TGE/i,
+  );
+
+  // Negative cliff rejected
+  assert.throws(
+    () =>
+      validateFairLaunchAllocation({
+        auctionSupply: 500_000n,
+        lockedTreasury: 500_000n,
+        teamTgeUnlock: 0n,
+        cliffSecs: -1n,
+      }),
+    /Cliff duration/i,
+  );
+});
+
+test("decodeSplMint accurately detects mint authority revoked vs active and rejects invalid options", () => {
+  const revoked = new Uint8Array(82);
+  const dv0 = new DataView(revoked.buffer);
+  dv0.setUint32(0, 0, true); // mintAuthorityOption = None (revoked)
+  dv0.setBigUint64(36, 1_000_000_000_000n, true);
+  revoked[44] = 6;
+  revoked[45] = 1;
+  const info0 = decodeSplMint(revoked, SPL_TOKEN_PROGRAM_ID, "MintRevoked11111111111111111111111111111111");
+  assert.equal(info0.mintAuthority, null);
+  assert.equal(info0.mintAuthorityRevoked, true);
+
+  const authBytes = new Uint8Array(32).fill(9);
+  const active = revoked.slice();
+  const dv1 = new DataView(active.buffer);
+  dv1.setUint32(0, 1, true); // mintAuthorityOption = Some
+  active.set(authBytes, 4);
+  const info1 = decodeSplMint(active, SPL_TOKEN_PROGRAM_ID, "MintActive111111111111111111111111111111111");
+  assert.equal(info1.mintAuthority, encodeBase58(authBytes));
+  assert.equal(info1.mintAuthorityRevoked, false);
+
+  const corrupt = revoked.slice();
+  new DataView(corrupt.buffer).setUint32(0, 2, true);
+  assert.throws(() => decodeSplMint(corrupt, SPL_TOKEN_PROGRAM_ID), /mintAuthorityOption/);
+});
+
+test("canWalletBidOnLaunch blocks creator self-bidding and disconnected wallets", () => {
+  const creator = encodeBase58(new Uint8Array(32).fill(10));
+  const bidder = encodeBase58(new Uint8Array(32).fill(11));
+
+  const disconnected = canWalletBidOnLaunch(null, creator);
+  assert.equal(disconnected.allowed, false);
+
+  const selfBid = canWalletBidOnLaunch(creator, creator);
+  assert.equal(selfBid.allowed, false);
+  assert.match(selfBid.reason ?? "", /CreatorSelfBidForbidden/);
+
+  const ok = canWalletBidOnLaunch(bidder, creator);
+  assert.equal(ok.allowed, true);
 });

@@ -3,7 +3,9 @@ import type { ChainId } from "../dex/quotes";
 import type { useWallets } from "./WalletBar";
 import { PresetRow } from "./Presets";
 import {
+  FAIR_LAUNCH_MIN_AUCTION_BPS,
   MAX_BIDDERS,
+  ONE_YEAR_CLIFF_SECS,
   SOLANA_DEVNET_DEPLOYER,
   SOLANA_DEVNET_PROGRAM_ID,
   SOLANA_DEVNET_USDC_DECIMALS,
@@ -26,6 +28,7 @@ import {
   buildSettleBidIx,
   buildSettleCreatorIx,
   bytesToHex,
+  canWalletBidOnLaunch,
   computeSolanaBidCommitment,
   createWithSeedAddress,
   deriveLaunchPhase,
@@ -42,11 +45,15 @@ import {
   isValidSolanaAddress,
   parseDecimalToBaseUnits,
   signAndSendDevnetTx,
+  treasuryPda,
   validateDeadlines,
+  validateFairLaunchAllocation,
   type DevnetProgramState,
   type LaunchPhase,
   type MintInspection,
   type OnChainAuction,
+  type OnChainTreasuryVault,
+  type SplMintInfo,
   type SolanaInstruction,
 } from "../solana/devnet.ts";
 import {
@@ -204,12 +211,14 @@ export function ForwardLaunchPanel({
     auctions: [],
     bids: [],
     credits: [],
+    treasuries: [],
   });
   const [loadingState, setLoadingState] = useState(false);
   const [stateError, setStateError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [tokenMeta, setTokenMeta] = useState<Record<string, LocalTokenMeta>>(() => loadTokenMetaMap());
   const [mintDecimalsMap, setMintDecimalsMap] = useState<Record<string, number>>({});
+  const [mintInfoMap, setMintInfoMap] = useState<Record<string, SplMintInfo>>({});
   const [nowSec, setNowSec] = useState<bigint>(() => BigInt(Math.floor(Date.now() / 1000)));
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -230,7 +239,12 @@ export function ForwardLaunchPanel({
   const [inspectingMint, setInspectingMint] = useState(false);
   const [mintError, setMintError] = useState<string | null>(null);
 
-  const [saleSupplyInput, setSaleSupplyInput] = useState("100000");
+  const [saleSupplyInput, setSaleSupplyInput] = useState("250000");
+  const [liquidityReserveInput, setLiquidityReserveInput] = useState("250000");
+  const [lockedTreasuryInput, setLockedTreasuryInput] = useState("500000");
+  const [cliffDaysPreset, setCliffDaysPreset] = useState("365");
+  const [agentSpenderInput, setAgentSpenderInput] = useState("");
+  const [epochCapInput, setEpochCapInput] = useState("5000");
   const [maxBidUsdcInput, setMaxBidUsdcInput] = useState("50");
   const [commitInput, setCommitInput] = useState(() =>
     toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 15 * 60),
@@ -271,6 +285,7 @@ export function ForwardLaunchPanel({
           fetchSplMintAndBalance(m, null)
             .then((info) => {
               setMintDecimalsMap((prev) => ({ ...prev, [m]: info.mint.decimals }));
+              setMintInfoMap((prev) => ({ ...prev, [m]: info.mint }));
             })
             .catch(() => {});
         }
@@ -299,6 +314,68 @@ export function ForwardLaunchPanel({
       ) ?? null
     );
   }, [state.bids, selectedAuction, solanaAddress]);
+
+  const selectedTreasury: OnChainTreasuryVault | null = useMemo(() => {
+    if (!selectedAuction) return null;
+    return state.treasuries.find((t) => t.auctionId === selectedAuction.id) ?? null;
+  }, [state.treasuries, selectedAuction]);
+
+  const selectedMintInfo: SplMintInfo | null = useMemo(() => {
+    if (!selectedAuction) return null;
+    return mintInfoMap[selectedAuction.launchMint] ?? null;
+  }, [mintInfoMap, selectedAuction]);
+
+  const [derivedTreasuryPda, setDerivedTreasuryPda] = useState<string | null>(null);
+  useEffect(() => {
+    if (!selectedAuction) {
+      setDerivedTreasuryPda(null);
+      return;
+    }
+    if (selectedTreasury?.address) {
+      setDerivedTreasuryPda(selectedTreasury.address);
+      return;
+    }
+    let cancelled = false;
+    treasuryPda(selectedAuction.id, selectedAuction.launchMint, SOLANA_DEVNET_PROGRAM_ID)
+      .then(([addr]) => {
+        if (!cancelled) setDerivedTreasuryPda(addr);
+      })
+      .catch(() => {
+        if (!cancelled) setDerivedTreasuryPda(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedAuction, selectedTreasury]);
+
+  const creatorBidGuard = useMemo(() => {
+    if (!selectedAuction) return { allowed: false, reason: "Select a launch first." };
+    return canWalletBidOnLaunch(solanaAddress, selectedAuction.creator);
+  }, [selectedAuction, solanaAddress]);
+
+  const createAllocationPreview = useMemo(() => {
+    const dec = mintInspection?.mint.decimals ?? 6;
+    try {
+      const auctionSupply = parseDecimalToBaseUnits(saleSupplyInput, dec);
+      const liquidityReserve = liquidityReserveInput.trim()
+        ? parseDecimalToBaseUnits(liquidityReserveInput, dec)
+        : 0n;
+      const lockedTreasury = lockedTreasuryInput.trim()
+        ? parseDecimalToBaseUnits(lockedTreasuryInput, dec)
+        : 0n;
+      const cliffDays = BigInt(Math.max(0, Math.floor(Number(cliffDaysPreset) || 0)));
+      const alloc = validateFairLaunchAllocation({
+        auctionSupply,
+        liquidityReserve,
+        lockedTreasury,
+        teamTgeUnlock: 0n,
+        cliffSecs: cliffDays * 86_400n,
+      });
+      return { ok: true as const, alloc, auctionSupply, liquidityReserve, lockedTreasury, cliffDays };
+    } catch (e) {
+      return { ok: false as const, error: walletErrMessage(e) };
+    }
+  }, [mintInspection, saleSupplyInput, liquidityReserveInput, lockedTreasuryInput, cliffDaysPreset]);
 
   const selectedCredits = useMemo(() => {
     if (!selectedAuction || !solanaAddress) return [];
@@ -338,6 +415,7 @@ export function ForwardLaunchPanel({
         const res = await fetchSplMintAndBalance(trimmed, solanaAddress);
         setMintInspection(res);
         setMintDecimalsMap((prev) => ({ ...prev, [trimmed]: res.mint.decimals }));
+        setMintInfoMap((prev) => ({ ...prev, [trimmed]: res.mint }));
       } catch (e) {
         setMintError(walletErrMessage(e));
       } finally {
@@ -453,6 +531,8 @@ export function ForwardLaunchPanel({
           decimals: dec,
           supply: totalSupplyBase,
           isInitialized: true,
+          mintAuthority: revokeMintAuthority ? null : solanaAddress,
+          mintAuthorityRevoked: revokeMintAuthority,
         },
         ownerAta: creatorAta,
         ownerBalance: totalSupplyBase,
@@ -498,6 +578,20 @@ export function ForwardLaunchPanel({
       }
       maxBudgetBase = parseDecimalToBaseUnits(maxBidUsdcInput, SOLANA_DEVNET_USDC_DECIMALS);
       if (maxBudgetBase <= 0n) throw new Error("Per-wallet USDC bid cap must be greater than $0.");
+      const liqBase = liquidityReserveInput.trim()
+        ? parseDecimalToBaseUnits(liquidityReserveInput, mintInspection.mint.decimals)
+        : 0n;
+      const lockedBase = lockedTreasuryInput.trim()
+        ? parseDecimalToBaseUnits(lockedTreasuryInput, mintInspection.mint.decimals)
+        : 0n;
+      const cliffDays = BigInt(Math.max(0, Math.floor(Number(cliffDaysPreset) || 0)));
+      validateFairLaunchAllocation({
+        auctionSupply: saleSupplyBase,
+        liquidityReserve: liqBase,
+        lockedTreasury: lockedBase,
+        teamTgeUnlock: 0n,
+        cliffSecs: cliffDays * 86_400n,
+      });
     } catch (e) {
       setActionError(walletErrMessage(e));
       return;
@@ -607,6 +701,11 @@ export function ForwardLaunchPanel({
   async function handleCommitBid() {
     if (!selectedAuction || !solanaAddress) {
       setActionError("Connect Phantom or Solflare first.");
+      return;
+    }
+    const selfBidCheck = canWalletBidOnLaunch(solanaAddress, selectedAuction.creator);
+    if (!selfBidCheck.allowed) {
+      setActionError(selfBidCheck.reason ?? "Creator self-bidding is forbidden.");
       return;
     }
     setActionError(null);
@@ -1342,14 +1441,23 @@ export function ForwardLaunchPanel({
           )}
 
           {mintInspection && (
-            <div className="notice ok small">
-              <strong>Verified Standard SPL Mint:</strong>{" "}
-              <span className="mono">{shortAddr(mintInspection.mint.address)}</span> · Decimals:{" "}
-              <strong>{mintInspection.mint.decimals}</strong> · Your Devnet Balance:{" "}
-              <strong>
-                {formatBaseUnits(mintInspection.ownerBalance, mintInspection.mint.decimals)}
-              </strong>{" "}
-              tokens
+            <div className="notice ok small" style={{ display: "grid", gap: 6 }}>
+              <div className="row between wrap gap">
+                <span>
+                  <strong>Verified Standard SPL Mint:</strong>{" "}
+                  <span className="mono">{shortAddr(mintInspection.mint.address)}</span> · Decimals:{" "}
+                  <strong>{mintInspection.mint.decimals}</strong> · Balance:{" "}
+                  <strong>
+                    {formatBaseUnits(mintInspection.ownerBalance, mintInspection.mint.decimals)}
+                  </strong>{" "}
+                  tokens
+                </span>
+                <span className={mintInspection.mint.mintAuthorityRevoked ? "badge ok" : "badge warn"}>
+                  {mintInspection.mint.mintAuthorityRevoked
+                    ? "Mint authority revoked"
+                    : "Mint authority active"}
+                </span>
+              </div>
             </div>
           )}
 
@@ -1372,6 +1480,79 @@ export function ForwardLaunchPanel({
                 onChange={(e) => setMaxBidUsdcInput(e.target.value)}
               />
             </label>
+          </div>
+
+          <div className="quote-box" style={{ display: "grid", gap: 8 }}>
+            <div className="row between wrap gap">
+              <strong>Fair-Launch Allocation &amp; Locked AI-Agent Treasury Defaults</strong>
+              <span className="badge ok">0% Team/Investor TGE Unlock</span>
+            </div>
+            <div className="grid-2">
+              <label className="field">
+                <span>Liquidity / Reserve Tokens</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={liquidityReserveInput}
+                  onChange={(e) => setLiquidityReserveInput(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Locked Dev / Agent Treasury Tokens</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={lockedTreasuryInput}
+                  onChange={(e) => setLockedTreasuryInput(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="grid-2">
+              <label className="field">
+                <span>Hard On-Chain Cliff (days · 1-year = 365d preset)</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={cliffDaysPreset}
+                  onChange={(e) => setCliffDaysPreset(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>AI-Agent Spender Wallet (optional · post-cliff cap: {epochCapInput}/day)</span>
+                <input
+                  type="text"
+                  className="mono"
+                  value={agentSpenderInput}
+                  onChange={(e) => setAgentSpenderInput(e.target.value)}
+                  placeholder="Standard 32-byte Solana Pubkey"
+                />
+              </label>
+            </div>
+            <div className="row wrap gap">
+              <span className="muted small">Hard cliff presets:</span>
+              <button type="button" className="preset-chip" onClick={() => setCliffDaysPreset("365")}>
+                1-Year Hard Cliff (365d)
+              </button>
+              <button type="button" className="preset-chip" onClick={() => setCliffDaysPreset("730")}>
+                2-Year Cliff (730d)
+              </button>
+              <button type="button" className="preset-chip" onClick={() => setEpochCapInput("5000")}>
+                5,000 / 24h cap
+              </button>
+            </div>
+            {createAllocationPreview.ok ? (
+              <div className="notice ok small">
+                <strong>Pre-Auction Fair-Launch Split:</strong>{" "}
+                Auction <strong>{(Number(createAllocationPreview.alloc.auctionBps) / 100).toFixed(1)}%</strong> (min {Number(FAIR_LAUNCH_MIN_AUCTION_BPS) / 100}% Day-1) ·{" "}
+                Liquidity <strong>{(Number(createAllocationPreview.alloc.liquidityBps) / 100).toFixed(1)}%</strong> ·{" "}
+                Locked Treasury <strong>{(Number(createAllocationPreview.alloc.lockedTreasuryBps) / 100).toFixed(1)}%</strong> ({createAllocationPreview.cliffDays.toString()}d hard cliff, {ONE_YEAR_CLIFF_SECS === createAllocationPreview.cliffDays * 86_400n ? "1-year preset" : "custom cliff"}) ·{" "}
+                Team TGE Unlock: <strong>0%</strong>
+              </div>
+            ) : (
+              <div className="notice danger small" role="alert">
+                {createAllocationPreview.error}
+              </div>
+            )}
           </div>
 
           <PresetRow
@@ -1458,7 +1639,8 @@ export function ForwardLaunchPanel({
               {state.auctions.map((a) => {
                 const phase = deriveLaunchPhase(a.status, a.commitDeadline, a.revealDeadline, nowSec);
                 const meta = tokenMeta[a.launchMint];
-                const dec = mintDecimalsMap[a.launchMint] ?? meta?.decimals ?? 6;
+                const mintInfo = mintInfoMap[a.launchMint];
+                const dec = mintInfo?.decimals ?? mintDecimalsMap[a.launchMint] ?? meta?.decimals ?? 6;
                 const isSelected = selectedAuction?.id === a.id;
                 return (
                   <button
@@ -1480,8 +1662,13 @@ export function ForwardLaunchPanel({
                         {a.bidderCount}/{MAX_BIDDERS} bidders
                       </div>
                     </div>
-                    <div style={{ textAlign: "right" }}>
+                    <div style={{ textAlign: "right", display: "grid", gap: 4, justifyItems: "end" }}>
                       <span className="badge">{phaseLabel(phase)}</span>
+                      {mintInfo && (
+                        <span className={mintInfo.mintAuthorityRevoked ? "badge ok" : "badge warn"}>
+                          {mintInfo.mintAuthorityRevoked ? "Mint authority revoked" : "Mint authority active"}
+                        </span>
+                      )}
                       <div className="muted small">SOLANA DEVNET</div>
                     </div>
                   </button>
@@ -1519,13 +1706,83 @@ export function ForwardLaunchPanel({
                   </a>
                 </div>
                 <div>
-                  Creator:{" "}
-                  <span className="mono">{shortAddr(selectedAuction.creator)}</span> · Escrow Supply:{" "}
+                  Creator Wallet:{" "}
+                  <a
+                    href={devnetAddressExplorerUrl(selectedAuction.creator)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mono"
+                  >
+                    {shortAddr(selectedAuction.creator)}
+                  </a>{" "}
+                  · Escrow Supply:{" "}
                   <strong>{formatBaseUnits(selectedAuction.saleSupply, selectedMintDecimals)}</strong> ·
                   Per-Wallet Escrow Cap:{" "}
                   <strong>
                     {"$" + formatBaseUnits(selectedAuction.maxBudget, SOLANA_DEVNET_USDC_DECIMALS)} USDC
                   </strong>
+                  {selectedMintInfo && (
+                    <>
+                      {" "}·{" "}
+                      <span className={selectedMintInfo.mintAuthorityRevoked ? "badge ok" : "badge warn"}>
+                        {selectedMintInfo.mintAuthorityRevoked
+                          ? "Mint authority revoked"
+                          : "Mint authority active"}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div className="quote-box small" style={{ display: "grid", gap: 6, marginTop: 4 }}>
+                  <div className="row between wrap gap">
+                    <strong>Transparent Pre-Auction Allocation &amp; Public Wallet Disclosure</strong>
+                    <span className="badge ok">0% Team TGE Unlock</span>
+                  </div>
+                  {(() => {
+                    const totalSupply = selectedMintInfo?.supply ?? selectedAuction.saleSupply;
+                    const lockedAmt = selectedTreasury?.lockedAmount ?? 0n;
+                    const liqAmt =
+                      totalSupply > selectedAuction.saleSupply + lockedAmt
+                        ? totalSupply - selectedAuction.saleSupply - lockedAmt
+                        : 0n;
+                    const denom = totalSupply > 0n ? totalSupply : 1n;
+                    const pct = (n: bigint) => ((Number((n * 10_000n) / denom)) / 100).toFixed(1) + "%";
+                    return (
+                      <div style={{ display: "grid", gap: 4 }}>
+                        <div>
+                          Auction Escrow: <strong>{formatBaseUnits(selectedAuction.saleSupply, selectedMintDecimals)}</strong> ({pct(selectedAuction.saleSupply)}) ·{" "}
+                          Liquidity / Reserve: <strong>{formatBaseUnits(liqAmt, selectedMintDecimals)}</strong> ({pct(liqAmt)}) ·{" "}
+                          Locked Dev/Agent Treasury: <strong>{formatBaseUnits(lockedAmt, selectedMintDecimals)}</strong> ({pct(lockedAmt)})
+                        </div>
+                        <div className="muted">
+                          Creator:{" "}
+                          <a href={devnetAddressExplorerUrl(selectedAuction.creator)} target="_blank" rel="noreferrer" className="mono">
+                            {shortAddr(selectedAuction.creator)}
+                          </a>
+                          {derivedTreasuryPda && (
+                            <>
+                              {" "}· Locked Treasury PDA:{" "}
+                              <a href={devnetAddressExplorerUrl(derivedTreasuryPda)} target="_blank" rel="noreferrer" className="mono">
+                                {shortAddr(derivedTreasuryPda)}
+                              </a>
+                            </>
+                          )}
+                          {selectedTreasury ? (
+                            <>
+                              {" "}· AI-Agent Spender:{" "}
+                              <a href={devnetAddressExplorerUrl(selectedTreasury.agentSpender)} target="_blank" rel="noreferrer" className="mono">
+                                {shortAddr(selectedTreasury.agentSpender)}
+                              </a>{" "}
+                              (Cliff: {formatDualTime(selectedTreasury.cliffTs)} · Cap:{" "}
+                              {formatBaseUnits(selectedTreasury.epochSpendCap, selectedMintDecimals)} /{" "}
+                              {(selectedTreasury.epochDurationSecs / 3600n).toString()}h)
+                            </>
+                          ) : (
+                            " · AI-Agent Treasury PDA: not yet funded on-chain"
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
                 <div className="muted">
                   Commit ends: {formatDualTime(selectedAuction.commitDeadline)} · Reveal ends:{" "}
@@ -1552,6 +1809,10 @@ export function ForwardLaunchPanel({
                     <div className="notice ok small">
                       You have committed on-chain (escrowed {"$" + formatBaseUnits(selectedBid.escrowed, SOLANA_DEVNET_USDC_DECIMALS)} USDC).
                       Wait until the commit deadline passes to reveal your sealed bid.
+                    </div>
+                  ) : solanaAddress && !creatorBidGuard.allowed ? (
+                    <div className="notice warn small" role="alert">
+                      <strong>Self-Bid Blocked:</strong> {creatorBidGuard.reason}
                     </div>
                   ) : (
                     <>

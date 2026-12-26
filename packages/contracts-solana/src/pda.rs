@@ -19,6 +19,8 @@ pub const SEED_BID: &[u8] = b"bid";
 pub const SEED_CREDIT: &[u8] = b"credit";
 pub const SEED_AGENT: &[u8] = b"agent";
 pub const SEED_AGENT_VAULT: &[u8] = b"agent_vault";
+pub const SEED_TREASURY: &[u8] = b"treasury";
+pub const SEED_TREASURY_VAULT: &[u8] = b"treasury_vault";
 
 /// True if the 32 bytes decompress to a point on ed25519 (i.e. a valid user pubkey).
 #[cfg_attr(all(target_os = "solana", feature = "sbf"), allow(unused_variables))]
@@ -109,4 +111,10 @@ pub fn agent_pda(program_id: &Pubkey, owner: &Pubkey) -> (Pubkey, u8) {
 }
 pub fn agent_vault_pda(program_id: &Pubkey, agent: &Pubkey) -> (Pubkey, u8) {
     find_program_address(&[SEED_AGENT_VAULT, agent], program_id).expect("agent vault pda")
+}
+pub fn treasury_pda(program_id: &Pubkey, auction_id: u64, mint: &Pubkey) -> (Pubkey, u8) {
+    find_program_address(&[SEED_TREASURY, &auction_id.to_le_bytes(), mint], program_id).expect("treasury pda")
+}
+pub fn treasury_vault_pda(program_id: &Pubkey, auction_id: u64, mint: &Pubkey) -> (Pubkey, u8) {
+    find_program_address(&[SEED_TREASURY_VAULT, &auction_id.to_le_bytes(), mint], program_id).expect("treasury vault pda")
 }

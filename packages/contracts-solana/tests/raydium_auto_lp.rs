@@ -91,10 +91,10 @@ fn ix_claim(id: u64) -> Vec<u8> {
     d
 }
 
-fn ix_seed_lp(id: u64, open_time: u64) -> Vec<u8> {
+fn ix_seed_lp(id: u64, fund_lamports: u64) -> Vec<u8> {
     let mut d = vec![23u8];
     d.extend_from_slice(&enc_u64(id));
-    d.extend_from_slice(&enc_u64(open_time));
+    d.extend_from_slice(&enc_u64(fund_lamports));
     d
 }
 
@@ -133,6 +133,7 @@ impl Env {
         w.wallet(payer);
         w.wallet(seller);
         w.wallet(crank);
+        w.accounts.get_mut(&crank).unwrap().lamports = 5_000_000_000;
         w.mint(usdc_mint, USDC_DECIMALS);
         w.mint_with_authorities(launch_mint, 6, total_supply, None, None);
         w.token_account(seller_launch_ata, launch_mint, seller, total_supply);
@@ -244,6 +245,13 @@ impl Env {
         self.w.exec(&metas, &ix_clear(id)).unwrap();
     }
 
+    fn canonical_pool_state(&self) -> Key {
+        let (t0, t1) = if self.launch < self.usdc { (self.launch, self.usdc) } else { (self.usdc, self.launch) };
+        let amm_cfg = raydium_cpmm_devnet_amm_config();
+        let pid = raydium_cpmm_devnet_program_id();
+        find_program_address(&[b"pool", &amm_cfg, &t0, &t1], &pid).unwrap().0
+    }
+
     fn seed_lp_metas(
         &self,
         id: u64,
@@ -260,30 +268,30 @@ impl Env {
         let (lp_tv, _) = lp_token_vault_pda(&pid, id, &self.launch);
         let (lp_qv, _) = lp_quote_vault_pda(&pid, id, &self.launch);
         [
-            sw(self.crank),                     // 0 caller
-            r(self.config),                     // 1 config
-            r(auction),                         // 2 auction
-            wr(vault),                          // 3 auction USDC vault
-            wr(lp_res),                         // 4 lp_reserve
-            wr(lp_auth),                        // 5 lp_authority
-            wr(lp_tv),                          // 6 lp_token_vault
-            wr(lp_qv),                          // 7 lp_quote_vault
-            r(self.launch),                     // 8 launch_mint
-            r(self.usdc),                       // 9 usdc_mint
-            r(raydium_pid),                     // 10 raydium_cpmm_program
-            r(key(71)),                         // 11 amm_config
-            r(key(72)),                         // 12 raydium_authority
-            wr(pool_state),                     // 13 pool_state
-            wr(lp_mint),                        // 14 lp_mint
-            wr(creator_lp_token),               // 15 creator_lp_token
-            wr(key(75)),                        // 16 token_0_vault
-            wr(key(76)),                        // 17 token_1_vault
-            wr(key(77)),                        // 18 create_pool_fee
-            wr(key(78)),                        // 19 observation_state
-            r(TOKEN_PROGRAM_ID),                // 20 token_program
-            r(associated_token_program_id()),   // 21 associated_token_program
-            r(SYSTEM_PROGRAM_ID),               // 22 system_program
-            r(sysvar_rent_id()),                // 23 rent_sysvar
+            sw(self.crank),                           // 0 caller
+            r(self.config),                           // 1 config
+            r(auction),                               // 2 auction
+            wr(vault),                                // 3 auction USDC vault
+            wr(lp_res),                               // 4 lp_reserve
+            wr(lp_auth),                              // 5 lp_authority
+            wr(lp_tv),                                // 6 lp_token_vault
+            wr(lp_qv),                                // 7 lp_quote_vault
+            r(self.launch),                           // 8 launch_mint
+            r(self.usdc),                             // 9 usdc_mint
+            r(raydium_pid),                           // 10 raydium_cpmm_program
+            r(raydium_cpmm_devnet_amm_config()),      // 11 amm_config (pinned)
+            r(key(72)),                               // 12 raydium_authority
+            wr(pool_state),                           // 13 pool_state (canonical PDA)
+            wr(lp_mint),                              // 14 lp_mint
+            wr(creator_lp_token),                     // 15 creator_lp_token
+            wr(key(75)),                              // 16 token_0_vault
+            wr(key(76)),                              // 17 token_1_vault
+            wr(raydium_cpmm_devnet_create_pool_fee()),// 18 create_pool_fee (pinned)
+            wr(key(78)),                              // 19 observation_state
+            r(TOKEN_PROGRAM_ID),                      // 20 token_program
+            r(associated_token_program_id()),         // 21 associated_token_program
+            r(SYSTEM_PROGRAM_ID),                     // 22 system_program
+            r(sysvar_rent_id()),                      // 23 rent_sysvar
         ]
     }
 }
@@ -322,16 +330,23 @@ fn atomic_launch_with_lp_and_permissionless_seed_happy_path_launch_lt_usdc() {
     let (lp_auth, lp_auth_bump) = lp_authority_pda(&pid, id, &launch_mint);
     let (lp_tv, _) = lp_token_vault_pda(&pid, id, &launch_mint);
     let (lp_qv, _) = lp_quote_vault_pda(&pid, id, &launch_mint);
-    let pool_state = key(73);
+    let pool_state = env.canonical_pool_state();
     let lp_mint = key(74);
     let (expected_lp_ata, _) =
         find_program_address(&[&lp_auth, &TOKEN_PROGRAM_ID, &lp_mint], &associated_token_program_id()).unwrap();
 
     let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), pool_state, lp_mint, expected_lp_ata);
-    let open_time = 1_750_000_000u64;
-    let out = env.w.exec(&metas, &ix_seed_lp(id, open_time)).unwrap();
+    let fund_lamports = 1_050_000_000u64;
+    let out = env.w.exec(&metas, &ix_seed_lp(id, fund_lamports)).unwrap();
 
-    // Verify exact pinned Raydium CPMM CPI emitted!
+    // Verify SystemProgram lamport funding transfer emitted BEFORE Raydium CPI!
+    assert_eq!(
+        out.lamport_transfers,
+        vec![LamportTransfer { from: env.crank, to: lp_auth, amount: fund_lamports }]
+    );
+    assert_eq!(env.w.accounts.get(&lp_auth).unwrap().lamports, fund_lamports);
+
+    // Verify exact pinned Raydium CPMM CPI emitted with hard-set open_time = 0!
     assert_eq!(out.external_cpis.len(), 1);
     let cpi = &out.external_cpis[0];
     assert_eq!(cpi.program_id, raydium_cpmm_devnet_program_id());
@@ -341,7 +356,7 @@ fn atomic_launch_with_lp_and_permissionless_seed_happy_path_launch_lt_usdc() {
     // launch_mint < usdc_mint -> token_0 = launch_mint (lp_tok), token_1 = usdc_mint (40_000_000)
     assert_eq!(&cpi.data[8..16], &lp_tok.to_le_bytes());
     assert_eq!(&cpi.data[16..24], &40_000_000u64.to_le_bytes());
-    assert_eq!(&cpi.data[24..32], &open_time.to_le_bytes());
+    assert_eq!(&cpi.data[24..32], &[0u8; 8]);
     assert_eq!(cpi.accounts[0].key, lp_auth);
     assert!(cpi.accounts[0].is_signer && cpi.accounts[0].is_writable);
     assert_eq!(cpi.accounts[4].key, launch_mint);
@@ -359,7 +374,7 @@ fn atomic_launch_with_lp_and_permissionless_seed_happy_path_launch_lt_usdc() {
     assert!(lp.seeded);
     assert_eq!(lp.pool_state, pool_state);
     assert_eq!(lp.usdc_seeded, 40_000_000);
-    assert_eq!(lp.open_time, open_time);
+    assert_eq!(lp.open_time, 0);
 
     // Creator settles & claims — MUST only receive raised - lp_usdc = 40_000_000 (zero double-withdraw!)
     let (cred_usdc, _) = credit_pda(&pid, id, &env.seller, &usdc_mint);
@@ -405,8 +420,8 @@ fn canonical_token_ordering_works_when_usdc_lt_launch() {
     let (expected_lp_ata, _) =
         find_program_address(&[&lp_auth, &TOKEN_PROGRAM_ID, &lp_mint], &associated_token_program_id()).unwrap();
 
-    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), key(73), lp_mint, expected_lp_ata);
-    let out = env.w.exec(&metas, &ix_seed_lp(id, 1_800_000_000)).unwrap();
+    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), env.canonical_pool_state(), lp_mint, expected_lp_ata);
+    let out = env.w.exec(&metas, &ix_seed_lp(id, 1_050_000_000)).unwrap();
     let cpi = &out.external_cpis[0];
     // usdc_mint < launch_mint -> token_0 = usdc_mint (30_000), token_1 = launch_mint (200_000)
     assert_eq!(cpi.accounts[4].key, usdc_mint);
@@ -431,8 +446,8 @@ fn exploit_spoofed_raydium_program_id_rejected() {
     let (expected_lp_ata, _) =
         find_program_address(&[&lp_auth, &TOKEN_PROGRAM_ID, &lp_mint], &associated_token_program_id()).unwrap();
     let attacker_prog = key(250);
-    let metas = env.seed_lp_metas(id, attacker_prog, key(73), lp_mint, expected_lp_ata);
-    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_800_000_000)), Err(Error::InvalidRaydiumProgram));
+    let metas = env.seed_lp_metas(id, attacker_prog, env.canonical_pool_state(), lp_mint, expected_lp_ata);
+    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_050_000_000)), Err(Error::InvalidRaydiumProgram));
 }
 
 #[test]
@@ -444,16 +459,16 @@ fn exploit_seed_before_graduation_and_double_seed_rejected() {
     let lp_mint = key(74);
     let (expected_lp_ata, _) =
         find_program_address(&[&lp_auth, &TOKEN_PROGRAM_ID, &lp_mint], &associated_token_program_id()).unwrap();
-    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), key(73), lp_mint, expected_lp_ata);
+    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), env.canonical_pool_state(), lp_mint, expected_lp_ata);
     // Before graduation (Status::Open) -> rejected!
-    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_800_000_000)), Err(Error::WrongStatus));
+    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_050_000_000)), Err(Error::WrongStatus));
 
     // Now bid, clear, seed once -> succeeds, second seed -> LpAlreadySeeded!
     let bidder = key(36);
     env.bid_and_reveal(id, bidder, key(37), 40_000, 5);
     env.clear(id, &[bidder]);
-    env.w.exec(&metas, &ix_seed_lp(id, 1_800_000_000)).unwrap();
-    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_800_000_000)), Err(Error::LpAlreadySeeded));
+    env.w.exec(&metas, &ix_seed_lp(id, 1_050_000_000)).unwrap();
+    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_050_000_000)), Err(Error::LpAlreadySeeded));
 }
 
 #[test]
@@ -495,8 +510,8 @@ fn exploit_creator_cannot_siphon_lp_usdc_by_front_running_seed() {
     let lp_mint = key(74);
     let (expected_lp_ata, _) =
         find_program_address(&[&lp_auth, &TOKEN_PROGRAM_ID, &lp_mint], &associated_token_program_id()).unwrap();
-    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), key(73), lp_mint, expected_lp_ata);
-    env.w.exec(&metas, &ix_seed_lp(id, 1_800_000_000)).unwrap();
+    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), env.canonical_pool_state(), lp_mint, expected_lp_ata);
+    env.w.exec(&metas, &ix_seed_lp(id, 1_050_000_000)).unwrap();
     let (lp_qv, _) = lp_quote_vault_pda(&pid, id, &env.launch);
     assert_eq!(env.w.balance(&lp_qv), 30_000);
     // Remaining 50_000 in vault is the bidder's unspent excess escrow refund
@@ -515,8 +530,8 @@ fn exploit_spoofed_creator_lp_token_recipient_rejected() {
     let lp_mint = key(74);
     let (attacker_lp_ata, _) =
         find_program_address(&[&env.seller, &TOKEN_PROGRAM_ID, &lp_mint], &associated_token_program_id()).unwrap();
-    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), key(73), lp_mint, attacker_lp_ata);
-    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_800_000_000)), Err(Error::InvalidLpRecipient));
+    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), env.canonical_pool_state(), lp_mint, attacker_lp_ata);
+    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_050_000_000)), Err(Error::InvalidLpRecipient));
 }
 
 #[test]
@@ -566,8 +581,8 @@ fn failed_graduation_reclaims_lp_reserve_cleanly_while_refunding_bidders_100pct(
     let lp_mint = key(74);
     let (expected_lp_ata, _) =
         find_program_address(&[&lp_auth, &TOKEN_PROGRAM_ID, &lp_mint], &associated_token_program_id()).unwrap();
-    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), key(73), lp_mint, expected_lp_ata);
-    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_800_000_000)), Err(Error::WrongStatus));
+    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), env.canonical_pool_state(), lp_mint, expected_lp_ata);
+    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 1_050_000_000)), Err(Error::WrongStatus));
 
     // Bidder gets 100% USDC refund permissionlessly!
     let (bid_key, _) = bid_pda(&pid, id, &bidder);
@@ -670,4 +685,76 @@ fn backward_compatibility_v1_v2_v3_auctions_decode_and_preserve_lengths() {
     assert_eq!(v3_bytes.len(), AUCTION_LEN_V3); // 2245 (PR #16)
     let d3 = Auction::decode(&v3_bytes).unwrap();
     assert!(d3.layout_v2 && d3.layout_v3 && d3.min_raise_quote_amount == 25_000 && d3.lp_quote_bps == 5_000);
+}
+
+#[test]
+fn exploit_min_raise_zero_or_dust_lp_usdc_rejected() {
+    let mut env = Env::new([0x01u8; 32], circle_devnet_usdc_mint(), 1_000_000);
+    // min_raise == 0 -> InvalidLpConfig (58) to prevent stranded zero-USDC LP
+    assert_eq!(
+        env.create_atomic_with_lp(300_000, 100_000, 500_000, 0, 200_000, 5_000),
+        Err(Error::InvalidLpConfig)
+    );
+    // min_raise = 1, lp_quote_bps = 5_000 -> floor(1 * 5000 / 10000) = 0 -> InvalidLpConfig (58)
+    assert_eq!(
+        env.create_atomic_with_lp(300_000, 100_000, 500_000, 1, 200_000, 5_000),
+        Err(Error::InvalidLpConfig)
+    );
+    // min_raise = 2, lp_quote_bps = 5_000 -> floor(2 * 5000 / 10000) = 1 > 0 -> succeeds!
+    assert!(env.create_atomic_with_lp(300_000, 100_000, 500_000, 2, 200_000, 5_000).is_ok());
+}
+
+#[test]
+fn exploit_spoofed_amm_config_create_pool_fee_and_pool_state_rejected() {
+    let mut env = Env::new([0x01u8; 32], circle_devnet_usdc_mint(), 1_000_000);
+    let id = env.create_atomic_with_lp(300_000, 100_000, 500_000, 10_000, 200_000, 5_000).unwrap();
+    let bidder = key(44);
+    env.bid_and_reveal(id, bidder, key(45), 40_000, 19);
+    env.clear(id, &[bidder]);
+
+    let pid = env.w.program_id;
+    let (lp_auth, _) = lp_authority_pda(&pid, id, &env.launch);
+    let lp_mint = key(74);
+    let (expected_lp_ata, _) =
+        find_program_address(&[&lp_auth, &TOKEN_PROGRAM_ID, &lp_mint], &associated_token_program_id()).unwrap();
+
+    // 1. Spoofed amm_config (index 11) -> InvalidLpConfig
+    let mut bad_cfg = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), env.canonical_pool_state(), lp_mint, expected_lp_ata);
+    bad_cfg[11] = r(key(201));
+    assert_eq!(env.w.exec(&bad_cfg, &ix_seed_lp(id, 1_050_000_000)), Err(Error::InvalidLpConfig));
+
+    // 2. Spoofed create_pool_fee (index 18) -> InvalidLpConfig
+    let mut bad_fee = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), env.canonical_pool_state(), lp_mint, expected_lp_ata);
+    bad_fee[18] = wr(key(202));
+    assert_eq!(env.w.exec(&bad_fee, &ix_seed_lp(id, 1_050_000_000)), Err(Error::InvalidLpConfig));
+
+    // 3. Spoofed pool_state PDA (index 13) -> InvalidLpConfig
+    let bad_pool = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), key(203), lp_mint, expected_lp_ata);
+    assert_eq!(env.w.exec(&bad_pool, &ix_seed_lp(id, 1_050_000_000)), Err(Error::InvalidLpConfig));
+}
+
+#[test]
+fn exploit_insufficient_caller_lamports_and_hard_zero_open_time() {
+    let mut env = Env::new([0x01u8; 32], circle_devnet_usdc_mint(), 1_000_000);
+    let id = env.create_atomic_with_lp(300_000, 100_000, 500_000, 10_000, 200_000, 5_000).unwrap();
+    let bidder = key(46);
+    env.bid_and_reveal(id, bidder, key(47), 40_000, 21);
+    env.clear(id, &[bidder]);
+
+    let pid = env.w.program_id;
+    let (lp_auth, _) = lp_authority_pda(&pid, id, &env.launch);
+    let lp_mint = key(74);
+    let (expected_lp_ata, _) =
+        find_program_address(&[&lp_auth, &TOKEN_PROGRAM_ID, &lp_mint], &associated_token_program_id()).unwrap();
+    let metas = env.seed_lp_metas(id, raydium_cpmm_devnet_program_id(), env.canonical_pool_state(), lp_mint, expected_lp_ata);
+
+    // Caller has 5 SOL; requesting 10 SOL funding fails cleanly with InsufficientFunds and leaves lp_reserve unseeded
+    assert_eq!(env.w.exec(&metas, &ix_seed_lp(id, 10_000_000_000)), Err(Error::InsufficientFunds));
+    let (lp_res, _) = lp_reserve_pda(&pid, id, &env.launch);
+    assert!(!LpReserve::decode(&env.w.data(&lp_res)).unwrap().seeded);
+
+    // Valid funding succeeds and Raydium CPI open_time bytes are strictly [0u8; 8]
+    let out = env.w.exec(&metas, &ix_seed_lp(id, 1_050_000_000)).unwrap();
+    assert_eq!(&out.external_cpis[0].data[24..32], &[0u8; 8]);
+    assert_eq!(LpReserve::decode(&env.w.data(&lp_res)).unwrap().open_time, 0);
 }

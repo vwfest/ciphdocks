@@ -684,9 +684,11 @@ pub enum Instruction {
         lp_quote_bps: u16,
     },
     /// Permissionless single-tx Raydium CPMM CPI Auto-LP seeder (24 accounts).
+    /// `open_time` is hard-set to 0 on-chain (immediate trading); `fund_lamports` funds keyless
+    /// `lp_authority` PDA for Raydium rent + pool creation fee in the same atomic transaction.
     SeedRaydiumCpmmLp {
         auction_id: u64,
-        open_time: u64,
+        fund_lamports: u64,
     },
     /// Clean wind-down reclaim of unused LP reserve launch tokens on a Cancelled auction (8 accounts).
     ReclaimCancelledLpReserve {
@@ -788,7 +790,7 @@ impl Instruction {
             },
             23 => Instruction::SeedRaydiumCpmmLp {
                 auction_id: r.u64()?,
-                open_time: r.u64()?,
+                fund_lamports: r.u64()?,
             },
             24 => Instruction::ReclaimCancelledLpReserve {
                 auction_id: r.u64()?,

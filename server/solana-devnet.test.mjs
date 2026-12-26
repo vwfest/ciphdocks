@@ -1543,7 +1543,6 @@ test("buildCreateFairLaunchAtomicWithLpIx, buildSeedRaydiumCpmmLpIx, and buildRe
     caller: seller,
     auctionId: 5n,
     launchMint,
-    openTime: 1_800_003_000n,
     poolState: S.encodeBase58(new Uint8Array(32).fill(10)),
     lpMint,
     token0Vault: S.encodeBase58(new Uint8Array(32).fill(11)),
@@ -1555,7 +1554,11 @@ test("buildCreateFairLaunchAtomicWithLpIx, buildSeedRaydiumCpmmLpIx, and buildRe
   assert.equal(ix23.data[0], 23);
   assert.equal(ix23.data.length, 17);
   assert.equal(ix23.keys[10].pubkey, S.RAYDIUM_CPMM_DEVNET_PROGRAM_ID);
+  assert.equal(ix23.keys[11].pubkey, S.RAYDIUM_CPMM_DEVNET_AMM_CONFIG);
   assert.equal(ix23.keys[15].pubkey, expectedLpAta);
+  assert.equal(ix23.keys[18].pubkey, S.RAYDIUM_CPMM_DEVNET_CREATE_POOL_FEE);
+  const dv23 = new DataView(ix23.data.buffer, ix23.data.byteOffset, ix23.data.byteLength);
+  assert.equal(dv23.getBigUint64(9, true), S.RAYDIUM_CPMM_DEVNET_DEFAULT_FUND_LAMPORTS);
 
   const ix24 = await S.buildReclaimCancelledLpReserveIx({
     caller: seller,

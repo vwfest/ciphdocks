@@ -717,6 +717,13 @@ export function ForwardLaunchPanel({
         minRaiseBase = parseDecimalToBaseUnits(trimmedMinRaise, SOLANA_DEVNET_USDC_DECIMALS);
         if (minRaiseBase < 0n) throw new Error("Minimum USDC raise floor cannot be negative.");
       }
+      if (lpReserveBase > 0n) {
+        if (minRaiseBase <= 0n || (minRaiseBase * BigInt(lpQuoteBps)) / 10_000n <= 0n) {
+          throw new Error(
+            "When Raydium Auto-LP Reserve is enabled, Minimum USDC Raise Floor must be > 0 and large enough that floor(minRaise * lpQuoteBps / 10000) > 0.",
+          );
+        }
+      }
     } catch (e) {
       setActionError(walletErrMessage(e));
       return;
@@ -1643,7 +1650,7 @@ export function ForwardLaunchPanel({
           </div>
 
           <label className="field">
-            <span>Minimum USDC Raise Graduation Floor (Devnet USDC · 0 = no floor; below floor triggers 100% permissionless bidder refunds)</span>
+            <span>Minimum USDC Raise Graduation Floor (Devnet USDC · 0 = no floor; required &gt; 0 when Auto-LP Reserve is enabled; below floor triggers 100% permissionless bidder refunds)</span>
             <input
               type="text"
               inputMode="decimal"
@@ -1922,8 +1929,10 @@ export function ForwardLaunchPanel({
                 const statusLabel = lp.seeded
                   ? "Seeded on Raydium CPMM (LP Locked Forever)"
                   : lp.reclaimed
-                    ? "Reclaimed After Cancellation"
-                    : "Armed — Permissionless Single-Tx Raydium CPMM Seeder";
+                    ? "LP Reclaimed"
+                    : selectedAuction.status === "cancelled"
+                      ? "Cancelled — LP Reclaimable"
+                      : "Armed — Permissionless Single-Tx Raydium CPMM Seeder";
                 return (
                   <div className="quote-box small" style={{ display: "grid", gap: 6 }}>
                     <div className="row between wrap gap">

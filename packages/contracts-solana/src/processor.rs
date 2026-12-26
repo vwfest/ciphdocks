@@ -77,6 +77,10 @@ pub fn circle_devnet_usdc_mint() -> Pubkey {
 
 /// Verified official Raydium CPMM Devnet program ID (executable BPF program on Solana Devnet).
 pub const RAYDIUM_CPMM_DEVNET_PROGRAM_ID_STR: &str = "CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy4n2BHAbHkCW";
+/// Verified official Raydium CPMM Devnet AMM config account (0.25% trade fee, 1 SOL pool creation fee).
+pub const RAYDIUM_CPMM_DEVNET_AMM_CONFIG_STR: &str = "9zSzfkYy6awexsHvmggeH36pfVUdDGyCcwmjT3AQPBj6";
+/// Verified official Raydium CPMM Devnet pool creation fee receiver.
+pub const RAYDIUM_CPMM_DEVNET_CREATE_POOL_FEE_STR: &str = "G11FKBRaAkHAKuLCgLM6K6NUc9rTjPAznRCjZifrTQe2";
 /// SPL Associated Token Account program ID.
 pub const ASSOCIATED_TOKEN_PROGRAM_ID_STR: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 /// Solana Rent sysvar ID.
@@ -86,6 +90,14 @@ pub const RAYDIUM_CPMM_INIT_DISCRIMINATOR: [u8; 8] = [175, 175, 109, 31, 13, 152
 
 pub fn raydium_cpmm_devnet_program_id() -> Pubkey {
     base58_pubkey(RAYDIUM_CPMM_DEVNET_PROGRAM_ID_STR).expect("valid raydium cpmm devnet program id")
+}
+
+pub fn raydium_cpmm_devnet_amm_config() -> Pubkey {
+    base58_pubkey(RAYDIUM_CPMM_DEVNET_AMM_CONFIG_STR).expect("valid raydium cpmm devnet amm config")
+}
+
+pub fn raydium_cpmm_devnet_create_pool_fee() -> Pubkey {
+    base58_pubkey(RAYDIUM_CPMM_DEVNET_CREATE_POOL_FEE_STR).expect("valid raydium cpmm devnet create pool fee")
 }
 
 pub fn associated_token_program_id() -> Pubkey {
@@ -160,10 +172,18 @@ pub struct ExternalCpi {
     pub signer_bump: u8,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LamportTransfer {
+    pub from: Pubkey,
+    pub to: Pubkey,
+    pub amount: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub creates: Vec<CreatePda>,
     pub transfers: Vec<TokenTransfer>,
+    pub lamport_transfers: Vec<LamportTransfer>,
     pub external_cpis: Vec<ExternalCpi>,
 }
 
@@ -484,8 +504,8 @@ pub fn process(
             lp_reserve_amount,
             lp_quote_bps,
         )?,
-        Instruction::SeedRaydiumCpmmLp { auction_id, open_time } => {
-            seed_raydium_cpmm_lp(&mut ctx, auction_id, open_time)?
+        Instruction::SeedRaydiumCpmmLp { auction_id, fund_lamports } => {
+            seed_raydium_cpmm_lp(&mut ctx, auction_id, fund_lamports)?
         }
         Instruction::ReclaimCancelledLpReserve { auction_id } => {
             reclaim_cancelled_lp_reserve(&mut ctx, auction_id)?
@@ -1960,6 +1980,10 @@ fn create_fair_launch_atomic_with_lp(
     if lp_reserve_amount == 0 || lp_quote_bps == 0 || (lp_quote_bps as u128) > BPS_DENOM {
         return Err(Error::InvalidLpConfig);
     }
+    // Guarantee any graduated V3 LP auction has strictly positive LP USDC so LP can never be stranded.
+    if min_raise_quote_amount == 0 || compute_lp_usdc_amount(min_raise_quote_amount, lp_quote_bps)? == 0 {
+        return Err(Error::InvalidLpConfig);
+    }
     let min_cliff = ctx.now.checked_add(MIN_TREASURY_CLIFF_SECS).ok_or(Error::Overflow)?;
     if cliff_ts < min_cliff {
         return Err(Error::CliffTooShort);
@@ -2129,14 +2153,14 @@ fn create_fair_launch_atomic_with_lp(
 /// clearing_done == true, raised >= min_raise_quote_amount).
 /// Pins CPI to official Raydium CPMM Devnet program ID, enforces canonical token_0 < token_1
 /// ordering, and locks Raydium LP tokens immutably in the ATA of the keyless `lp_authority` PDA.
-fn seed_raydium_cpmm_lp(ctx: &mut Ctx, auction_id: u64, open_time: u64) -> Result<(), Error> {
+fn seed_raydium_cpmm_lp(ctx: &mut Ctx, auction_id: u64, fund_lamports: u64) -> Result<(), Error> {
     // 0 caller(s,w), 1 config, 2 auction, 3 vault(w), 4 lp_reserve(w), 5 lp_authority(w),
     // 6 lp_token_vault(w), 7 lp_quote_vault(w), 8 launch_mint, 9 usdc_mint,
     // 10 raydium_cpmm_program, 11 amm_config, 12 raydium_authority, 13 pool_state(w,s*),
     // 14 lp_mint(w), 15 creator_lp_token(w), 16 token_0_vault(w), 17 token_1_vault(w),
     // 18 create_pool_fee(w), 19 observation_state(w), 20 token_program,
     // 21 associated_token_program, 22 system_program, 23 rent_sysvar
-    let _caller = ctx.signer(0)?;
+    let caller = ctx.signer(0)?;
     ctx.writable(0)?;
     let c = ctx.config(1)?;
     let a = ctx.auction(2, auction_id)?;
@@ -2172,10 +2196,18 @@ fn seed_raydium_cpmm_lp(ctx: &mut Ctx, auction_id: u64, open_time: u64) -> Resul
         return Err(Error::InvalidAccountData);
     }
 
-    // Strict pinned Raydium CPMM Devnet program ID — zero arbitrary CPI possible.
+    // Strict pinned Raydium CPMM Devnet program ID, AMM config, and pool creation fee receiver.
     let raydium_pid = raydium_cpmm_devnet_program_id();
     if ctx.get(10)?.key != raydium_pid {
         return Err(Error::InvalidRaydiumProgram);
+    }
+    let amm_config_key = ctx.get(11)?.key;
+    if amm_config_key != raydium_cpmm_devnet_amm_config() {
+        return Err(Error::InvalidLpConfig);
+    }
+    let create_pool_fee_key = ctx.get(18)?.key;
+    if create_pool_fee_key != raydium_cpmm_devnet_create_pool_fee() {
+        return Err(Error::InvalidLpConfig);
     }
 
     if ctx.get(8)?.key != a.launch_mint || ctx.get(9)?.key != c.usdc_mint {
@@ -2252,29 +2284,6 @@ fn seed_raydium_cpmm_lp(ctx: &mut Ctx, auction_id: u64, open_time: u64) -> Resul
         Some((c.usdc_mint, lp_authority_key)),
     );
 
-    // Checks-Effects-Interactions: mark seeded BEFORE transfers and external CPI.
-    let pool_state_acct = ctx.get(13)?;
-    let pool_state_key = pool_state_acct.key;
-    let pool_state_is_signer = pool_state_acct.is_signer;
-    lp.seeded = true;
-    lp.pool_state = pool_state_key;
-    lp.usdc_seeded = lp_usdc_amount;
-    lp.open_time = open_time;
-    lp.quote_vault_bump = lp_quote_vault_bump;
-    ctx.store(4, lp.encode());
-
-    // Transfer earmarked USDC from auction vault -> lp_quote_vault via auction PDA signer.
-    let auction_vault_key = ctx.get(3)?.key;
-    ctx.out.transfers.push(TokenTransfer {
-        source: auction_vault_key,
-        destination: lp_quote_vault_key,
-        authority: TransferAuth::Pda {
-            seeds: vec![SEED_AUCTION.to_vec(), id_le.to_vec()],
-            bump: a.bump,
-        },
-        amount: lp_usdc_amount,
-    });
-
     // Canonical Raydium CPMM token ordering: token_0_mint < token_1_mint lexicographically by pubkey bytes.
     let (token_0_mint, token_1_mint, creator_token_0, creator_token_1, init_amount_0, init_amount_1) =
         if a.launch_mint < c.usdc_mint {
@@ -2297,6 +2306,54 @@ fn seed_raydium_cpmm_lp(ctx: &mut Ctx, auction_id: u64, open_time: u64) -> Resul
             )
         };
 
+    // Pin canonical Raydium CPMM pool_state PDA so no caller can spoof pool/config.
+    let pool_state_acct = ctx.get(13)?;
+    let pool_state_key = pool_state_acct.key;
+    let pool_state_is_signer = pool_state_acct.is_signer;
+    let (expected_pool_state, _) = find_program_address(
+        &[b"pool", &amm_config_key, &token_0_mint, &token_1_mint],
+        &raydium_pid,
+    )
+    .ok_or(Error::InvalidLpConfig)?;
+    if pool_state_key != expected_pool_state {
+        return Err(Error::InvalidLpConfig);
+    }
+
+    // Fund keyless lp_authority PDA from caller for Raydium rent + pool creation fee (executed before Raydium CPI).
+    if fund_lamports > 0 {
+        if ctx.get(0)?.lamports < fund_lamports {
+            return Err(Error::InsufficientFunds);
+        }
+        ctx.out.lamport_transfers.push(LamportTransfer {
+            from: caller,
+            to: lp_authority_key,
+            amount: fund_lamports,
+        });
+    }
+
+    // Hard-set open_time = 0 strictly on-chain (immediate trading upon graduation — zero griefing vector).
+    let open_time: u64 = 0;
+
+    // Checks-Effects-Interactions: mark seeded BEFORE transfers and external CPI.
+    lp.seeded = true;
+    lp.pool_state = pool_state_key;
+    lp.usdc_seeded = lp_usdc_amount;
+    lp.open_time = open_time;
+    lp.quote_vault_bump = lp_quote_vault_bump;
+    ctx.store(4, lp.encode());
+
+    // Transfer earmarked USDC from auction vault -> lp_quote_vault via auction PDA signer.
+    let auction_vault_key = ctx.get(3)?.key;
+    ctx.out.transfers.push(TokenTransfer {
+        source: auction_vault_key,
+        destination: lp_quote_vault_key,
+        authority: TransferAuth::Pda {
+            seeds: vec![SEED_AUCTION.to_vec(), id_le.to_vec()],
+            bump: a.bump,
+        },
+        amount: lp_usdc_amount,
+    });
+
     // Build exact 32-byte Raydium cp-swap initialize instruction payload.
     let mut cpi_data = Vec::with_capacity(32);
     cpi_data.extend_from_slice(&RAYDIUM_CPMM_INIT_DISCRIMINATOR);
@@ -2304,11 +2361,9 @@ fn seed_raydium_cpmm_lp(ctx: &mut Ctx, auction_id: u64, open_time: u64) -> Resul
     cpi_data.extend_from_slice(&init_amount_1.to_le_bytes());
     cpi_data.extend_from_slice(&open_time.to_le_bytes());
 
-    let amm_config_key = ctx.get(11)?.key;
     let raydium_auth_key = ctx.get(12)?.key;
     let token_0_vault_key = ctx.get(16)?.key;
     let token_1_vault_key = ctx.get(17)?.key;
-    let create_pool_fee_key = ctx.get(18)?.key;
     let observation_state_key = ctx.get(19)?.key;
     let rent_key = sysvar_rent_id();
 

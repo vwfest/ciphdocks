@@ -32,6 +32,8 @@ export const RAYDIUM_CPMM_DEVNET_PROGRAM_ID = "CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy
 export const RAYDIUM_CPMM_DEVNET_AMM_CONFIG = "9zSzfkYy6awexsHvmggeH36pfVUdDGyCcwmjT3AQPBj6";
 /** Verified official Raydium CPMM Devnet create_pool_fee receiver wSOL token account. */
 export const RAYDIUM_CPMM_DEVNET_CREATE_POOL_FEE = "G11FKBRaAkHAKuLCgLM6K6NUc9rTjPAznRCjZifrTQe2";
+/** Default Devnet SOL funding transferred from caller -> keyless lp_authority PDA (1 SOL creation fee + ~0.0156 SOL rent + buffer). */
+export const RAYDIUM_CPMM_DEVNET_DEFAULT_FUND_LAMPORTS = 1_050_000_000n;
 /** Anchor discriminator for Raydium cp-swap initialize: sha256("global:initialize")[0..8]. */
 export const RAYDIUM_CPMM_INIT_DISCRIMINATOR = new Uint8Array([175, 175, 109, 31, 13, 152, 155, 237]);
 export const DEFAULT_CLIFF_SUBMISSION_BUFFER_SECS = 120n;
@@ -1835,7 +1837,7 @@ export async function buildSeedRaydiumCpmmLpIx(params: {
   caller: string;
   auctionId: bigint;
   launchMint: string;
-  openTime: bigint;
+  fundLamports?: bigint;
   poolState: string;
   poolStateIsSigner?: boolean;
   lpMint: string;
@@ -1891,7 +1893,11 @@ export async function buildSeedRaydiumCpmmLpIx(params: {
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
     ],
-    data: concatBytes([new Uint8Array([23]), u64le(params.auctionId), u64le(params.openTime)]),
+    data: concatBytes([
+      new Uint8Array([23]),
+      u64le(params.auctionId),
+      u64le(params.fundLamports ?? RAYDIUM_CPMM_DEVNET_DEFAULT_FUND_LAMPORTS),
+    ]),
   };
 }
 

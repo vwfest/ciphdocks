@@ -1,4 +1,4 @@
-//! CiphDocks Solana programs (AGPL-3.0-only): withdraw-always sealed-bid SPL-USDC auction
+//! CiphDocks Solana programs (Apache-2.0): withdraw-always sealed-bid SPL-USDC auction
 //! escrow and spend-capped agent smart account.
 //!
 //! The core logic is a pure-Rust state machine (`processor`) with deterministic PDA,

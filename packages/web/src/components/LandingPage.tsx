@@ -202,7 +202,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
     : "30% Day-1 Fair Auction";
   const auctionDetail = proof?.mint
     ? "mintAuthority: " + (proof.mint.mintRevoked ? "null" : "active")
-    : "Auction #2 · mintAuthority: null";
+    : "Auction #3 · mintAuthority: null";
 
   return (
     <div className="landing" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
@@ -229,7 +229,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
             <div className="lp-hero-meta">
               <span><Icon name="check" size={15} /> Non-custodial escrow</span>
               <span><Icon name="check" size={15} /> Native Rust SBF</span>
-              <span><Icon name="check" size={15} /> AGPL-3.0 open source</span>
+              <span><Icon name="check" size={15} /> Apache-2.0 open source</span>
             </div>
           </div>
 
@@ -276,7 +276,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
               <span className="lp-float-copy">
                 <strong>Live Devnet USDC Cycle</strong>
                 <span className="lp-mono">
-                  {auctionVerified ? "Auction #2 · " + proof!.accounts[2].detail : "Auction #2 · Commit, reveal & claim"}
+                  {auctionVerified ? "Auction #3 · " + proof!.accounts[2].detail : "Auction #3 · Commit, reveal & claim"}
                 </span>
               </span>
               <span className="lp-float-arrow" aria-hidden="true">↓</span>
@@ -358,8 +358,8 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
           </div>
         </div>
         <p className="lp-info-note">
-          These locked rules describe the full fair-launch standard. The currently deployed Devnet program has the limitations listed in the{" "}
-          <button type="button" className="lp-inline-btn" onClick={() => scrollToSection("lp-proof")}>on-chain proof section</button>, and the Devnet program is still upgradeable.
+          These locked rules describe the full fair-launch standard enforced by the deployed Devnet program. See the{" "}
+          <button type="button" className="lp-inline-btn" onClick={() => scrollToSection("lp-proof")}>on-chain proof section</button> for the Devnet disclosure. This is Devnet only, and the Devnet program is still upgradeable.
         </p>
 
         <div className="lp-audience-grid">
@@ -388,7 +388,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
               <li><strong>Check the token mint.</strong> Confirm both <code>mintAuthority</code> and <code>freezeAuthority</code> are empty or disabled.</li>
             </ol>
             <div className="lp-verify-links">
-              <a href={solscanAccount(PROOF_ACCOUNTS[2].address)} target="_blank" rel="noreferrer">Auction #2 on Solscan ↗</a>
+              <a href={solscanAccount(PROOF_ACCOUNTS[2].address)} target="_blank" rel="noreferrer">Auction #3 on Solscan ↗</a>
               <a href={solscanAccount(PROOF_ACCOUNTS[3].address)} target="_blank" rel="noreferrer">Treasury vault on Solscan ↗</a>
               <a href={solscanAccount(LANDING_MINT)} target="_blank" rel="noreferrer">Token mint on Solscan ↗</a>
             </div>
@@ -526,7 +526,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
 
           <div className="lp-mint">
             <div>
-              <strong>Auction #2 token mint</strong>
+              <strong>Auction #3 token mint</strong>
               <a className="lp-mono" href={solscanAccount(LANDING_MINT)} target="_blank" rel="noreferrer">{short(LANDING_MINT)} ↗</a>
             </div>
             {proof?.mint ? (
@@ -542,7 +542,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
         </div>
 
         <p className="lp-caveat">
-          These checks confirm that each account exists, has the expected owner, and contains readable data; they are not a security audit. In the current Devnet program, supply and mint-authority checks run when a treasury is created, freeze-authority revocation is a creator responsibility, and the program minimum cliff is 30 days (365 days is the recommended preset). Auction #2 is an early Devnet test that offered 30% of supply but allocated only one token base unit; its clearing behavior is being improved.
+          These checks confirm that each account exists, has the expected owner, and contains readable data; they are not a security audit. The deployed Devnet program enforces at least 20% Day-1 supply and revoked <code>mintAuthority</code> and <code>freezeAuthority</code> in both <code>CreateAuction</code> and <code>CreateTreasuryVault</code>, uses fixed-point uniform clearing (Auction #3 cleared all 300,000 tokens offered), and applies a hard 365-day on-chain cliff on TreasuryVault PDAs. Devnet / Testnet only, experimental &amp; unaudited; the Devnet program is upgradeable during hackathon development.
         </p>
 
         <div className="lp-pq">
@@ -592,7 +592,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
           <div className="lp-kicker">SOLANA INTERNET CAPITAL MARKETS</div>
           <h2 id="lp-closing-title">Open markets start with<br />open infrastructure.</h2>
           <p>
-            Solana's Internet Capital Markets vision puts capital formation on a single, fast, public network. CiphDocks gives independent builders reusable tools to launch fairly and manage treasuries transparently. Read the code, run it yourself, and build on it under the AGPL-3.0 license.
+            Solana's Internet Capital Markets vision puts capital formation on a single, fast, public network. CiphDocks gives independent builders reusable tools to launch fairly and manage treasuries transparently. Read the code, run it yourself, and build on it under the Apache-2.0 license.
           </p>
           <div className="lp-actions lp-actions-center">
             <button type="button" className="lp-btn lp-btn-primary" onClick={() => onNavigate("launches")}>
@@ -609,7 +609,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
         <div className="lp-container">
           <div className="lp-footer-row">
             <strong>CiphDocks</strong>
-            <span>Open infrastructure for builders · AGPL-3.0</span>
+            <span>Open infrastructure for builders · Apache-2.0</span>
             <span>Experimental &amp; unaudited · Devnet only</span>
           </div>
           <p className="lp-final">Designed around Toly's principles for fair, native Solana markets.</p>

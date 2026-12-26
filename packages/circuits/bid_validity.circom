@@ -4,7 +4,7 @@ include "circomlib/circuits/poseidon.circom";
 include "circomlib/circuits/comparators.circom";
 include "circomlib/circuits/bitify.circom";
 
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 // CiphDocks universal bid-validity circuit (Circom 2.1.x).
 //
 // Statement: the prover knows a private bid_amount and salt such that

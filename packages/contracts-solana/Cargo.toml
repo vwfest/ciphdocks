@@ -2,7 +2,7 @@
 name = "ciphdocks-solana"
 version = "0.1.0"
 edition = "2021"
-license = "AGPL-3.0-only"
+license = "Apache-2.0"
 publish = false
 description = "CiphDocks Solana withdraw-always sealed-bid SPL-USDC auction escrow and spend-capped agent account"
 

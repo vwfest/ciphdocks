@@ -11,7 +11,7 @@ import {
 } from "../solana/devnet.ts";
 
 export const LANDING_PROGRAM_ID = SOLANA_DEVNET_PROGRAM_ID;
-export const LANDING_MINT = "ACzxvvDPvJz8QmrSSP1KzNthpm6XvZ1UH8rjKsXXHFqG";
+export const LANDING_MINT = "4VFnxjVZvoyczXABXTWw3TXEXsqRDWiutudZimAQW9hV";
 const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 
 export const PROOF_ACCOUNTS = [
@@ -31,15 +31,15 @@ export const PROOF_ACCOUNTS = [
   },
   {
     id: "auction",
-    label: "Auction #2 PDA",
-    address: "CXpxBZTNYuikm9PC6n6gTxEiCa5rrN6GPfmX9fNRhzSU",
+    label: "Auction #3 PDA",
+    address: "EqzjTMhmXdqJBG43yhFwJadXNdhwJJLHp749p1WSyM9s",
     owner: LANDING_PROGRAM_ID,
     description: "Sealed-bid launch and uniform clearing",
   },
   {
     id: "treasury",
-    label: "TreasuryVault PDA",
-    address: "jrwdwQ1FJ3TuWyCke3DWmi4umoLMqRxAmERxzuMqKbN",
+    label: "TreasuryVault #3 PDA",
+    address: "9qtdXU8YLmEiLoUyte7LeWKLUBFttCBk2QemawcdEnY9",
     owner: LANDING_PROGRAM_ID,
     description: "Locked treasury with agent spending caps",
   },
@@ -134,7 +134,7 @@ export async function fetchLandingProof(signal?: AbortSignal, fetcher: typeof fe
         detail = config.pausedNew ? "New launches paused" : "Accepting new launches · Circle Devnet USDC";
       } else if (target.id === "auction") {
         const auction = decodeAuction(data, target.address);
-        if (auction.id !== 2n || auction.kind !== "forward_launch") throw new Error("Unexpected auction.");
+        if (auction.id !== 3n || auction.kind !== "forward_launch") throw new Error("Unexpected auction.");
         const status = auction.status === "cleared" ? "Cleared" : auction.status === "open" ? "Open" : "Cancelled";
         detail = status + " · " + auction.bidderCount + (auction.bidderCount === 1 ? " bidder" : " bidders");
       } else {

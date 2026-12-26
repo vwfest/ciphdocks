@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { fetchLandingProof, PROOF_ACCOUNTS } from "../packages/web/src/solana/landing-proof.ts";
+import { fetchLandingProof, LANDING_MINT, PROOF_ACCOUNTS } from "../packages/web/src/solana/landing-proof.ts";
+import { decodeAuction, fromBase64 } from "../packages/web/src/solana/devnet.ts";
 
 const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/landing-devnet.json", import.meta.url), "utf8"));
 
@@ -48,4 +49,32 @@ test("all hosting configurations allow only same-origin and Solana Devnet RPC co
     const source = fs.readFileSync(new URL(file, import.meta.url), "utf8");
     assert.ok(source.includes(expected), file);
   }
+});
+
+test("landing proof points at hardened Devnet Auction #3 and its launch mint", () => {
+  assert.equal(LANDING_MINT, "4VFnxjVZvoyczXABXTWw3TXEXsqRDWiutudZimAQW9hV");
+  assert.deepEqual(
+    PROOF_ACCOUNTS.map((a) => [a.label, a.address]),
+    [
+      ["CiphDocks Program", "8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm"],
+      ["Config PDA", "3kFt3EvKk3Pnnh4GtbJ5q9HYEFtGDwyp9pVvh49BTFHE"],
+      ["Auction #3 PDA", "EqzjTMhmXdqJBG43yhFwJadXNdhwJJLHp749p1WSyM9s"],
+      ["TreasuryVault #3 PDA", "9qtdXU8YLmEiLoUyte7LeWKLUBFttCBk2QemawcdEnY9"],
+    ],
+  );
+});
+
+test("landing proof decodes Auction #3 clearing and the 365-day TreasuryVault #3 cliff", async () => {
+  const proof = await fetchLandingProof(undefined, mock());
+  assert.equal(proof.accounts[2].detail, "Cleared · 1 bidder");
+  assert.equal(proof.accounts[3].detail, "365-day cliff · 500,000 tokens locked");
+  const auction = decodeAuction(fromBase64(fixture.result.value[2].data[0]));
+  assert.equal(auction.id, 3n);
+  assert.equal(auction.status, "cleared");
+  assert.equal(auction.launchMint, LANDING_MINT);
+  assert.equal(auction.saleSupply, 300000000000n);
+  assert.equal(auction.sold, 300000000000n);
+  assert.equal(auction.raised, 1500000n);
+  assert.equal(auction.clearingPrice, 5000n);
+  assert.deepEqual(auction.bidders, ["BRJTNYciRnuhpEFSiLPNDXXhtKAazjViEB3rFaeCvy8o"]);
 });

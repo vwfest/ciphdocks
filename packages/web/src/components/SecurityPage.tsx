@@ -194,7 +194,7 @@ export function SecurityPage() {
           <p className="ux-note">Recorded results from the PR #16 audit. CU means Solana compute units. A rejected attack is a passing security test.</p>
           <div className="ux-table-wrap" role="region" aria-label="Security and Raydium stress-test results" tabIndex={0}>
             <table className="ux-table ux-scorecard">
-              <thead><tr><th scope="col">Test</th><th scope="col">Result</th><th scope="col">Outcome</th><th scope="col">Compute units</th></tr></thead>
+              <thead><tr><th scope="col">Test</th><th scope="col" className="ux-result-col">Result</th><th scope="col">Outcome</th><th scope="col">Compute units</th></tr></thead>
               <tbody>
                 {scorecard.map(([pr, name, env, outcome, cu]) => (
                   <tr key={name}>

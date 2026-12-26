@@ -206,9 +206,61 @@
 .ux-details dd, .ux-details dd code { min-width: 0; max-width: 100%; }
 .ux-table-wrap { position: relative; }
 .ux-form input[type="checkbox"] { width: 16px; height: 16px; min-width: 16px; min-height: 16px; flex: none; padding: 0; margin: 0; accent-color: var(--accent); }
+/* PR #17 visual audit fixes */
+/* Fix 1: .ux-page and .landing share one element, so match the compound selector and let long proofs wrap. */
+.landing.ux-page,
+.landing.ux-page .lp-container,
+.landing.ux-page .ux-card,
+.landing.ux-page .ux-subcard,
+.landing.ux-page .ux-details,
+.landing.ux-page .ux-details > div,
+.landing.ux-page .ux-details dd,
+.landing.ux-page .ux-stack,
+.landing.ux-page .lp-proof-grid,
+.landing.ux-page .lp-proof-card,
+.landing.ux-page .lp-proof-panel,
+.landing.ux-page .aap-addresses > div,
+.landing.ux-page [data-testid="treasury-cliff-badge"],
+.landing.ux-page [data-testid="treasury-cliff-badge"] * {
+  min-width: 0;
+  max-width: 100%;
+}
+.landing.ux-page code,
+.landing.ux-page .ux-address,
+.landing.ux-page dd,
+.landing.ux-page .ux-note,
+.landing.ux-page .mono,
+.landing.ux-page a,
+.landing.ux-page [data-testid="treasury-cliff-badge"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.landing.ux-page .ux-details dd > code,
+.landing.ux-page .ux-address { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.landing.ux-page .ux-table-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+
+/* Fix 2: keep the scorecard Result column and PASS pill on one line. */
+.ux-scorecard .ux-result-col,
+.ux-scorecard td[data-label="Result"],
+.ux-scorecard td[data-label="Result"] .lp-status {
+  white-space: nowrap;
+  min-width: 96px;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.ux-scorecard td[data-label="Result"] .lp-status { display: inline-flex; }
+
+/* Fix 3: treasury badge labels use the badge's own foreground so contrast stays >= 7:1 in dark and light themes. */
+[data-testid="treasury-cliff-badge"] .muted { color: var(--ok-fg); }
+
+/* Fix 4: stacked-card spacing must not offset the second column of a grid. */
+.ux-two > .ux-card + .ux-card,
+.ux-guides > .ux-card + .ux-card { margin-top: 0; }
+
 @media (max-width: 640px) {
   .site-nav-row .tabs { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
-  .site-nav-row .tabs [role="tab"] { grid-column: span 2; padding: 7px 4px; }
+  .site-nav-row .tabs [role="tab"] { grid-column: span 2; padding: 7px 4px; min-height: 40px; }
   .site-nav-row .tabs #tab-agents,
   .site-nav-row .tabs #tab-security { grid-column: span 3; }
   .site-nav-row .tabs:has(#tab-swap) [role="tab"] { grid-column: span 2; }
@@ -220,3 +272,7 @@
   .site-header .topbar-controls { grid-column: 3; grid-row: 1; }
   .site-header .landing-disclaimer { grid-column: 1 / -1; grid-row: 2; }
 }
+
+.landing .ux-live-link a { font-weight: 600; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.app.app .landing .ux-live-link a, .app.app .landing .ux-live-link a:link, .app.app .landing .ux-live-link a:visited { color: #5eead4; text-decoration: underline; }
+.app.app .landing .ux-live-link a:hover { color: #a5f3fc; }

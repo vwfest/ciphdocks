@@ -127,6 +127,12 @@ export function HowItWorksPage({ onNavigate }: { onNavigate: (destination: Landi
             </table>
           </div>
           <p className="ux-note">With a 50% Liquidity USDC Share, 30,000 USDC goes to the builder and 30,000 USDC is paired with the 200,000 reserved tokens in the Raydium pool.</p>
+          <p className="ux-note ux-live-link">
+            See a real auction on-chain:{" "}
+            <a href="https://explorer.solana.com/address/9ccGiwEZgH93atBsW4BGpv7MJYB3aY39hENWYrvR1CwW?cluster=devnet" target="_blank" rel="noopener noreferrer">Live Devnet Auction #4 on Solana Explorer ↗</a>
+            {" · "}
+            <a href="https://explorer.solana.com/address/EqzjTMhmXdqJBG43yhFwJadXNdhwJJLHp749p1WSyM9s?cluster=devnet" target="_blank" rel="noopener noreferrer">Live Devnet Auction #3 on Solana Explorer ↗</a>
+          </p>
           <div className="ux-refund">
             <strong>If the total raise is below the Minimum Raise Goal</strong>
             <p>For example, if this auction needed 80,000 USDC, it would not graduate. No liquidity pool would be created, and every bidder could recover 100% of their USDC.</p>

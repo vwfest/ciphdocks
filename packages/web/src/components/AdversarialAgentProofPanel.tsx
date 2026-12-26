@@ -11,7 +11,6 @@ import {
   type DemoReceipt,
   type LiveDemoResult,
 } from "../solana/adversarial-demo.ts";
-import { TreasuryCliffBadge } from "./TreasuryCliffBadge.tsx";
 import "./adversarial-agent-proof.css";
 
 const receipt = receiptJson as unknown as DemoReceipt;
@@ -109,17 +108,6 @@ export function AdversarialAgentProofPanel() {
           32-byte Solana public keys and zero custom post-quantum cryptography. The Devnet program remains upgradeable
           during hackathon development.
         </p>
-        <div style={{ margin: "12px 0" }}>
-          <TreasuryCliffBadge
-            treasuryPda={a.treasury}
-            cliffTs={BigInt(shown.treasury.cliffTs)}
-            lockedAmount={BigInt(shown.treasury.lockedAmount)}
-            totalSpent={BigInt(shown.treasury.totalSpent)}
-            liveVaultBalance={BigInt(shown.tokenBalance)}
-            decimals={6}
-            symbol="tokens"
-          />
-        </div>
         <dl className="aap-addresses">
           {addresses.map(([label, address]) => (
             <div key={label}><dt>{label}</dt><dd><AddressLink address={address} /></dd></div>

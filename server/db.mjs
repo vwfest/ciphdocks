@@ -491,15 +491,21 @@ function tryOpen(p, opts) {
  * Open the storage engine.
  * Durable production backends (in priority order):
  *   1. UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (distributed atomic SET NX EX)
+ *      Fallback: KV_REST_API_URL + KV_REST_API_TOKEN (Vercel Upstash integration)
  *   2. CIPHDOCKS_PERSISTENT_DB_PATH (explicitly mounted persistent disk)
  *   3. CIPHDOCKS_DB_PATH with CIPHDOCKS_STORAGE_DURABLE=1
  * Otherwise opens ephemeral local/tmp storage (or memory), which fails closed for x402
  * in production unless CIPHDOCKS_ALLOW_EPHEMERAL_STORAGE=1.
  */
 export function openPhase2Store(env = process.env, opts = {}) {
-  const upstash = (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN)
-    ? new UpstashReplayGuard(env.UPSTASH_REDIS_REST_URL, env.UPSTASH_REDIS_REST_TOKEN, opts.fetchImpl)
-    : null;
+  // Use one complete credential pair; never mix credentials from different databases.
+  // The Vercel KV fallback requires the read-write token for atomic replay protection.
+  let upstash = null;
+  if (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN) {
+    upstash = new UpstashReplayGuard(env.UPSTASH_REDIS_REST_URL, env.UPSTASH_REDIS_REST_TOKEN, opts.fetchImpl);
+  } else if (env.KV_REST_API_URL && env.KV_REST_API_TOKEN) {
+    upstash = new UpstashReplayGuard(env.KV_REST_API_URL, env.KV_REST_API_TOKEN, opts.fetchImpl);
+  }
 
   if (env.CIPHDOCKS_DB_PATH === ":memory:") {
     const m = new MemoryStore("CIPHDOCKS_DB_PATH=:memory:");

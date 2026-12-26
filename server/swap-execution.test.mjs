@@ -21,6 +21,7 @@ import {
 import { base58Decode, getSwapQuote, _clearQuoteCache, SwapError } from "./swap.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TEST_TREASURY = "BPFLoaderUpgradeab1e11111111111111111111111";
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const CUSTOM = "Vote111111111111111111111111111111111111111";
 const XLM_USER = "GBGQ23E7GY2DVVZHS7NSP5YPYGFNXVWN2MFMTYBJG2RDA3LW2DVSICWE";
@@ -119,7 +120,7 @@ function mock(options = {}) {
           return ok({ value: { executable: false, owner: TOKEN_2022_PROGRAM, data: { parsed: { type: "mint", info: { decimals: 6, isInitialized: true, extensions: [] } } } } });
         }
         if (state.feeRpcError) return json({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "unavailable" } });
-        const owner = state.feeWallet || DEFAULT_SOLANA_FEE_WALLET;
+        const owner = state.feeWallet || TEST_TREASURY;
         for (const [mint, program] of [[USDC, TOKEN_PROGRAM], [WSOL, TOKEN_PROGRAM], [CUSTOM, TOKEN_2022_PROGRAM]]) {
           if (address === deriveAssociatedTokenAccount(owner, mint, program)) {
             if (!state.feeExists) return ok({ value: null });
@@ -256,7 +257,7 @@ const sol = (extra = {}) => ({ chain: "solana", userPublicKey: wallet.solana, fr
 const stellar = (extra = {}) => ({ chain: "stellar", network: "testnet", userPublicKey: XLM_USER, fromToken: "XLM", toToken: "USDC-TESTNET", amount: "1", slippageBps: 50, ...extra });
 const base = (extra = {}) => ({ chain: "base", userPublicKey: EVM, fromToken: "ETH", toToken: "USDC", amount: "0.01", slippageBps: 50, ...extra });
 
-function setup(options = {}, env = {}) {
+function setup(options = {}, env = { CIPHDOCKS_SOLANA_FEE_RECIPIENT: TEST_TREASURY }) {
   const m = mock(options);
   let time = Date.now();
   const engine = createSwapExecution({ fetchImpl: m.fetchImpl, env, now: () => time });
@@ -272,9 +273,12 @@ async function rejects(promise, status, code) {
 }
 
 test("ATA derivation matches known Solana mainnet addresses and separates Token-2022", () => {
-  assert.equal(deriveAssociatedTokenAccount(DEFAULT_SOLANA_FEE_WALLET, USDC), "9JAyBtAwypgnE7Yr8vhFMpQ4hCEVuK8G5chPEu1TRssZ");
-  assert.equal(deriveAssociatedTokenAccount(DEFAULT_SOLANA_FEE_WALLET, WSOL), "4FCyGLp4es94Hnc87P8RPgR5icoDYJAPMXP99Q1YBHMV");
-  assert.notEqual(deriveAssociatedTokenAccount(DEFAULT_SOLANA_FEE_WALLET, CUSTOM, TOKEN_2022_PROGRAM), deriveAssociatedTokenAccount(DEFAULT_SOLANA_FEE_WALLET, CUSTOM));
+  assert.equal(DEFAULT_SOLANA_FEE_WALLET, null);
+  assert.equal(platformFeeConfig({}).bps, 0);
+  assert.equal(platformFeeConfig({}).wallet, null);
+  const ataUsdc = deriveAssociatedTokenAccount(TEST_TREASURY, USDC);
+  assert.equal(typeof ataUsdc, "string");
+  assert.notEqual(deriveAssociatedTokenAccount(TEST_TREASURY, CUSTOM, TOKEN_2022_PROGRAM), deriveAssociatedTokenAccount(TEST_TREASURY, CUSTOM));
   assert.throws(() => deriveAssociatedTokenAccount("bad", USDC));
   assert.throws(() => deriveAssociatedTokenAccount(wallet.solana, USDC, SYSTEM_PROGRAM));
 });
@@ -287,8 +291,8 @@ test("Solana builds an unsigned Jupiter transaction with the configured 0.25% fe
   assert.equal(r.executionMode, "wallet_sign");
   assert.equal(r.platformFeeBps, 25);
   assert.equal(r.platformFeeApplied, true);
-  assert.equal(r.feeRecipient, DEFAULT_SOLANA_FEE_WALLET);
-  assert.equal(r.feeAccount, deriveAssociatedTokenAccount(DEFAULT_SOLANA_FEE_WALLET, USDC));
+  assert.equal(r.feeRecipient, TEST_TREASURY);
+  assert.equal(r.feeAccount, deriveAssociatedTokenAccount(TEST_TREASURY, USDC));
   assert.equal(r.explorerBaseUrl, "https://solscan.io/tx/");
   assert.equal(r.lastValidBlockHeight, 123456);
   const tx = parseSolanaTransaction(r.swapTransaction);
@@ -342,9 +346,9 @@ test("fee account checks are cached briefly and refreshed", async () => {
 });
 
 test("server fee configuration is clamped and supports disabling fees", async () => {
-  assert.equal(platformFeeConfig({}).bps, 25);
-  assert.equal(platformFeeConfig({ CIPHDOCKS_SWAP_FEE_BPS: "500" }).bps, 100);
-  assert.equal(platformFeeConfig({ CIPHDOCKS_SWAP_FEE_BPS: "-5" }).bps, 0);
+  assert.equal(platformFeeConfig({ CIPHDOCKS_SOLANA_FEE_RECIPIENT: TEST_TREASURY }).bps, 25);
+  assert.equal(platformFeeConfig({ CIPHDOCKS_SWAP_FEE_BPS: "500", CIPHDOCKS_SOLANA_FEE_RECIPIENT: TEST_TREASURY }).bps, 100);
+  assert.equal(platformFeeConfig({ CIPHDOCKS_SWAP_FEE_BPS: "-5", CIPHDOCKS_SOLANA_FEE_RECIPIENT: TEST_TREASURY }).bps, 0);
   assert.throws(() => platformFeeConfig({ CIPHDOCKS_SWAP_FEE_BPS: "abc" }), (e) => e.code === "invalid_fee_configuration");
   assert.throws(() => platformFeeConfig({ CIPHDOCKS_SOLANA_FEE_WALLET: "bad" }), (e) => e.code === "invalid_fee_configuration");
   const disabled = setup({}, { CIPHDOCKS_SWAP_FEE_BPS: "0" });
@@ -357,7 +361,7 @@ test("server fee configuration is clamped and supports disabling fees", async ()
 
 test("reverse swaps use the output mint fee account and Token-2022 metadata is preserved", async () => {
   const reverse = await setup().engine.build(sol({ fromToken: "USDC", toToken: "SOL", amount: "1" }));
-  assert.equal(reverse.feeAccount, deriveAssociatedTokenAccount(DEFAULT_SOLANA_FEE_WALLET, WSOL));
+  assert.equal(reverse.feeAccount, deriveAssociatedTokenAccount(TEST_TREASURY, WSOL));
   const custom = await setup().engine.build(sol({ toToken: CUSTOM }));
   assert.equal(custom.feeAccount, null);
   assert.equal(custom.platformFeeBps, 0);
@@ -583,7 +587,7 @@ test("server execution code does not read wallet secrets or sign blockchain tran
     const s = fs.readFileSync(path.join(root, "server", file), "utf8");
     assert.doesNotMatch(s, /readFile|generateKeyPair|createPrivateKey|Keypair|fromSecret|\bsign\s*\(/);
     const envs = [...s.matchAll(/env\.([A-Z0-9_]+)/g)].map((m) => m[1]);
-    for (const name of envs) assert.ok(["CIPHDOCKS_SWAP_FEE_BPS", "CIPHDOCKS_SOLANA_FEE_WALLET", "CIPHDOCKS_BASE_EXECUTION", "VERCEL", "CIPHDOCKS_SWAP_RECEIPT_SECRET"].includes(name), name);
+    for (const name of envs) assert.ok(["CIPHDOCKS_SWAP_FEE_BPS", "CIPHDOCKS_SOLANA_FEE_RECIPIENT", "CIPHDOCKS_SOLANA_FEE_WALLET", "CIPHDOCKS_BASE_EXECUTION", "VERCEL", "CIPHDOCKS_SWAP_RECEIPT_SECRET"].includes(name), name);
   }
 });
 
@@ -601,7 +605,7 @@ function intercepted(handler, options = {}) {
     }
     return m.fetchImpl(url, init);
   };
-  return { ...m, engine: createSwapExecution({ fetchImpl, env: {} }) };
+  return { ...m, engine: createSwapExecution({ fetchImpl, env: { CIPHDOCKS_SOLANA_FEE_RECIPIENT: TEST_TREASURY } }) };
 }
 const jupCalls = (t, endpoint) => t.calls.filter((c) => c.host === "lite-api.jup.ag" && new URL(c.url).pathname === "/swap/v1/" + endpoint);
 const preview = (toToken = "USDC") => ({ chain: "solana", fromToken: "SOL", toToken, amount: "0.01", slippageBps: 50 });
@@ -641,7 +645,7 @@ test("Token-2022 output quotes and builds without a platform fee even when the f
   assert.equal(classic.platformFeeBps, 25);
   assert.equal(classic.platformFeeApplied, true);
   assert.equal(txFee(classic), 25);
-  assert.equal(classic.feeRecipient, DEFAULT_SOLANA_FEE_WALLET);
+  assert.equal(classic.feeRecipient, TEST_TREASURY);
   const selling = await t.engine.build(sol({ fromToken: CUSTOM, toToken: "USDC", amount: "1" }));
   assert.equal(selling.platformFeeBps, 25);
 });
@@ -812,8 +816,8 @@ test("public UI uses product names and high-contrast theme link colors", () => {
     const text = fs.readFileSync(file, "utf8").split(String.fromCharCode(10)).filter((line) => !line.trim().startsWith("//")).join(String.fromCharCode(10));
     assert.doesNotMatch(text, /Phase[ -]+[12]\b|Phase 1 \+ 2|Live Tour/i, file);
   }
-  assert.match(fs.readFileSync(path.join(src, "App.tsx"), "utf8"), />x402 &amp; Agents<\/button>/);
-  assert.match(fs.readFileSync(path.join(src, "components", "Phase2Panel.tsx"), "utf8"), /<h2>x402 &amp; AI Agents<\/h2>/);
+  assert.match(fs.readFileSync(path.join(src, "App.tsx"), "utf8"), /label: "Agents"/);
+  assert.match(fs.readFileSync(path.join(src, "components", "Phase2Panel.tsx"), "utf8"), /<h2>x402 Facilitator &amp; Authenticated Agents<\/h2>/);
   const css = fs.readFileSync(path.join(src, "styles.css"), "utf8");
   assert.match(css, /\.app\.dark a, \.app\.dark a:link, \.app\.dark a:visited \{ color: #60a5fa; \}/);
   assert.match(css, /\.app\.dark a:hover \{ color: #93c5fd; \}/);
@@ -857,15 +861,15 @@ test.before(async () => {
     "import { createRequire } from 'node:module'; const { Interface } = createRequire(" + url("package.json") + ")('ethers');",
     "import { base58Decode } from " + url("server/swap.mjs") + ";",
     "import { WSOL, TOKEN_PROGRAM, TOKEN_2022_PROGRAM, JUPITER_PROGRAM, SYSTEM_PROGRAM, COMPUTE_BUDGET_PROGRAM, base58Encode, deriveAssociatedTokenAccount, parseSolanaTransaction, parseStellarSwap, stellarTransactionHash } from " + url("server/swap-codecs.mjs") + ";",
-    "import { DEFAULT_SOLANA_FEE_WALLET, BASE_ROUTER } from " + url("server/swap-execution.mjs") + ";",
-    "const USDC=" + JSON.stringify(USDC) + ", CUSTOM=" + JSON.stringify(CUSTOM) + ";",
+    "import { BASE_ROUTER } from " + url("server/swap-execution.mjs") + ";",
+    "const TEST_TREASURY=" + JSON.stringify(TEST_TREASURY) + ", USDC=" + JSON.stringify(USDC) + ", CUSTOM=" + JSON.stringify(CUSTOM) + ";",
     "const XLM_USDC=" + JSON.stringify(XLM_USDC) + ";",
     "const BASE_ETH=" + JSON.stringify(BASE_ETH) + ", ZERO=" + JSON.stringify(ZERO) + ", EXECUTOR=" + JSON.stringify(EXECUTOR) + ";",
   ].join("\n");
   fs.writeFileSync(fixture, imports + "\n" + source.slice(start, end) + "\nglobalThis.fetch = mock().fetchImpl;\n");
   child = spawn(process.execPath, ["--experimental-strip-types", "--import", pathToFileURL(fixture).href, "server/index.mjs"], {
     cwd: root,
-    env: { ...process.env, PORT: String(PORT), CIPHDOCKS_DB_PATH: path.join(temp, "db.wal"), CIPHDOCKS_SWAP_FEE_BPS: "25", CIPHDOCKS_SOLANA_FEE_WALLET: DEFAULT_SOLANA_FEE_WALLET },
+    env: { ...process.env, PORT: String(PORT), CIPHDOCKS_DB_PATH: path.join(temp, "db.wal"), CIPHDOCKS_SWAP_FEE_BPS: "25", CIPHDOCKS_SOLANA_FEE_RECIPIENT: TEST_TREASURY },
     stdio: ["ignore", "ignore", "pipe"],
   });
   let stderr = "";

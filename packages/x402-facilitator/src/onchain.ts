@@ -47,7 +47,53 @@ export interface OnchainExpectation {
   recipient: string;
   requiredMicroUsdc: bigint;
   issuedAt: number;
+  expectedMemo: string;
 }
+
+const SOLANA_MEMO_PROGRAMS = new Set([
+  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+  "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+]);
+
+function decodeBase58Utf8(s: string): string | null {
+  if (typeof s !== "string" || s.length === 0 || s.length > 256) return null;
+  let n = 0n;
+  for (const ch of s) {
+    const i = B58.indexOf(ch);
+    if (i < 0) return null;
+    n = n * 58n + BigInt(i);
+  }
+  let hex = n.toString(16);
+  if (hex.length % 2) hex = "0" + hex;
+  const bytes = n === 0n ? new Uint8Array(0) : Uint8Array.from(Buffer.from(hex, "hex"));
+  let zeros = 0;
+  for (const ch of s) { if (ch === "1") zeros++; else break; }
+  const full = zeros > 0 ? Buffer.concat([Buffer.alloc(zeros), Buffer.from(bytes)]) : Buffer.from(bytes);
+  return full.toString("utf8");
+}
+
+function solanaTxHasExactMemo(tx: any, expectedMemo: string): boolean {
+  const inspectList = (list: unknown): boolean => {
+    if (!Array.isArray(list)) return false;
+    for (const ix of list) {
+      if (!ix || typeof ix !== "object") continue;
+      const pid = typeof ix.programId === "string" ? ix.programId : "";
+      const isMemo = SOLANA_MEMO_PROGRAMS.has(pid) || ix.program === "spl-memo";
+      if (!isMemo) continue;
+      if (typeof ix.parsed === "string" && ix.parsed === expectedMemo) return true;
+      if (typeof ix.data === "string" && decodeBase58Utf8(ix.data) === expectedMemo) return true;
+    }
+    return false;
+  };
+  if (inspectList(tx?.transaction?.message?.instructions)) return true;
+  if (Array.isArray(tx?.meta?.innerInstructions)) {
+    for (const inner of tx.meta.innerInstructions) {
+      if (inspectList(inner?.instructions)) return true;
+    }
+  }
+  return false;
+}
+
 
 type FetchLike = (url: string, init?: any) => Promise<any>;
 
@@ -105,6 +151,8 @@ export async function verifySolanaDevnetUsdcPayment(
   if (meta.err !== null) return { ok: false, reason: "tx_failed" };
   if (!Number.isSafeInteger(tx.blockTime)) return { ok: false, reason: "tx_block_time_missing" };
   if (tx.blockTime < expected.issuedAt - TX_TIME_SKEW_SECONDS) return { ok: false, reason: "tx_too_old" };
+  if (!expected.expectedMemo || typeof expected.expectedMemo !== "string") return { ok: false, reason: "missing_expected_memo" };
+  if (!solanaTxHasExactMemo(tx, expected.expectedMemo)) return { ok: false, reason: "memo_mismatch" };
 
   const sumFor = (list: unknown): { total: bigint; bad: string | null; seen: boolean } => {
     let total = 0n;
@@ -183,6 +231,8 @@ export async function verifyStellarTestnetUsdcPayment(
   const created = typeof tx.created_at === "string" ? Math.floor(Date.parse(tx.created_at) / 1000) : NaN;
   if (!Number.isSafeInteger(created)) return { ok: false, reason: "tx_block_time_missing" };
   if (created < expected.issuedAt - TX_TIME_SKEW_SECONDS) return { ok: false, reason: "tx_too_old" };
+  if (!expected.expectedMemo || typeof expected.expectedMemo !== "string") return { ok: false, reason: "missing_expected_memo" };
+  if (tx.memo_type !== "text" || tx.memo !== expected.expectedMemo) return { ok: false, reason: "memo_mismatch" };
 
   const ops: any[] = [];
   let url: string | null = base + "/transactions/" + h + "/operations?limit=200&include_failed=false";

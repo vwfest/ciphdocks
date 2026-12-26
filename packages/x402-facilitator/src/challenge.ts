@@ -15,6 +15,7 @@ export interface X402Challenge {
   recipient: string;
   maxAmountMicroUsdc: string;
   nonce: string;
+  memo: string;
   resource: string;
   issuedAt: number;
   expiresAt: number;
@@ -54,6 +55,7 @@ export function canonicalChallengeBinding(c: Omit<X402Challenge, "bindingHash" |
     c.recipient,
     c.maxAmountMicroUsdc,
     c.nonce,
+    c.memo,
     c.resource,
     c.issuedAt,
     c.expiresAt,
@@ -118,14 +120,17 @@ export class ChallengeRegistry {
     this.prune(now);
     if (this.challenges.size >= this.capacity) throw new ChallengeError("challenge_capacity_exceeded", 503);
 
+    const challengeId = "0x" + randomBytes(16).toString("hex");
+    const memo = "ciphdocks:" + challengeId.slice(2, 18);
     const base = {
-      challengeId: "0x" + randomBytes(16).toString("hex"),
+      challengeId,
       chainId: cfg.chainId,
       network: cfg.network,
       asset: cfg.usdcAsset,
       recipient: req.recipient,
       maxAmountMicroUsdc: req.maxAmountMicroUsdc,
       nonce: "0x" + randomBytes(32).toString("hex"),
+      memo,
       resource,
       issuedAt: now,
       expiresAt: now + ttl,
@@ -146,7 +151,7 @@ export class ChallengeRegistry {
     const stored = entry.challenge;
     const fields: (keyof X402Challenge)[] = [
       "challengeId", "chainId", "network", "asset", "recipient", "maxAmountMicroUsdc",
-      "nonce", "resource", "issuedAt", "expiresAt", "bindingHash", "mac",
+      "nonce", "memo", "resource", "issuedAt", "expiresAt", "bindingHash", "mac",
     ];
     for (const f of fields) {
       if (p[f] !== stored[f]) return { ok: false, reason: "challenge_tampered" };

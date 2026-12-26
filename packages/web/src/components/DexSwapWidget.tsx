@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChainId } from "../dex/quotes";
+import { DEFAULT_PAIR, DEFAULT_AMOUNT, amountPresets } from "../dex/amounts";
 import { PresetRow } from "./Presets";
 import { SwapWalletBalances, useSwapBalances, canSelectBalance } from "./SwapWalletBalances";
 import { balanceAmount, displayBalance, shortAddress, type WalletBalance } from "../dex/balances";
@@ -48,12 +49,6 @@ const CHAINS: { id: ChainId; label: string }[] = [
   { id: "stellar", label: "Stellar" },
   { id: "base", label: "Base" },
 ];
-
-const DEFAULT_PAIR: Record<ChainId, [string, string]> = {
-  solana: ["SOL", "USDC"],
-  stellar: ["XLM", "USDC"],
-  base: ["ETH", "USDC"],
-};
 
 const CUSTOM = "__custom__";
 
@@ -121,7 +116,7 @@ function WarningPills({ warnings }: { warnings: string[] }) {
   );
 }
 
-export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
+export function DexSwapWidget({ chain: initialChain, onChainChange }: { chain: ChainId; onChainChange?: (next: ChainId) => void }) {
   const [chain, setChain] = useState<ChainId>(initialChain);
   useEffect(() => setChain(initialChain), [initialChain]);
 
@@ -135,7 +130,8 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
   const [customFromError, setCustomFromError] = useState<string | null>(null);
   const [customToError, setCustomToError] = useState<string | null>(null);
 
-  const [amountIn, setAmountIn] = useState<string>("25");
+  const [amountIn, setAmountIn] = useState<string>(() => DEFAULT_AMOUNT[initialChain]);
+  const previousChain = useRef(initialChain);
   const [slippagePct, setSlippagePct] = useState<string>("0.5");
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
   const [quoteKey, setQuoteKey] = useState("");
@@ -156,6 +152,12 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
     setCustomFrom("");
     setCustomTo("");
     setQuote(null);
+    if (previousChain.current !== chain) {
+      previousChain.current = chain;
+      setAmountIn(DEFAULT_AMOUNT[chain]);
+      amountFromBalance.current = false;
+      setBalanceNote(null);
+    }
   }, [chain]);
 
   useEffect(() => {
@@ -376,7 +378,7 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
 
       <div className="segmented swap-chains" role="group" aria-label="Swap chain">
         {CHAINS.map((c) => (
-          <button key={c.id} type="button" className={chain === c.id ? "active" : ""} aria-pressed={chain === c.id} onClick={() => setChain(c.id)}>
+          <button key={c.id} type="button" className={chain === c.id ? "active" : ""} aria-pressed={chain === c.id} onClick={() => { setChain(c.id); onChainChange?.(c.id); }}>
             {c.label}
           </button>
         ))}
@@ -473,16 +475,14 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
         </label>
       </div>
 
-      <PresetRow
-        label="Amount"
-        current={amountIn}
-        onPick={(value) => { amountFromBalance.current = false; setBalanceNote(null); setAmountIn(value); }}
-        options={[
-          { label: "$10", value: "10" },
-          { label: "$25", value: "25", recommended: true },
-          { label: "$100", value: "100" },
-        ]}
-      />
+      {fromSel !== CUSTOM && (
+        <PresetRow
+          label="Amount"
+          current={amountIn}
+          onPick={(value) => { amountFromBalance.current = false; setBalanceNote(null); setAmountIn(value); }}
+          options={amountPresets(chain, fromSel, fromSymbol)}
+        />
+      )}
       <PresetRow
         label="Slippage"
         current={slippagePct}

@@ -14,6 +14,8 @@ export class SwapError extends Error {
 export const UPSTREAM_TIMEOUT_MS = 4000;
 const MAX_UPSTREAM_BYTES = 256 * 1024;
 const U64_MAX = (1n << 64n) - 1n;
+// Base/EVM uses uint256 amounts; cap quotes at a sane bound well below that limit.
+const EVM_MAX_AMOUNT = 10n ** 30n;
 const MAX_AMOUNT_CHARS = 40;
 
 export const SLIPPAGE_MIN_BPS = 5;
@@ -229,7 +231,7 @@ export function resolveToken(chain, ref, { allowCustom = true } = {}) {
 }
 
 /** Parse a human decimal string into base units exactly. Rejects floats-as-numbers, signs, exponents, dust. */
-export function parseAmountToBaseUnits(amount, decimals) {
+export function parseAmountToBaseUnits(amount, decimals, chain) {
   if (typeof amount === "number") {
     // JSON numbers are IEEE floats; refuse them outright to avoid precision loss.
     throw new SwapError(400, "amount_must_be_string");
@@ -245,7 +247,9 @@ export function parseAmountToBaseUnits(amount, decimals) {
   }
   const scaled = BigInt(whole + frac.padEnd(decimals, "0"));
   if (scaled <= 0n) throw new SwapError(400, "amount_must_be_positive");
-  if (scaled > U64_MAX) throw new SwapError(400, "amount_overflow");
+  // Unspecified chains retain the conservative 64-bit limit.
+  const maxAmount = chain === "base" ? EVM_MAX_AMOUNT : U64_MAX;
+  if (scaled > maxAmount) throw new SwapError(400, "amount_overflow");
   return scaled;
 }
 
@@ -605,7 +609,7 @@ export async function getSwapQuote(input, { fetchImpl = fetch } = {}) {
     throw new SwapError(400, "custom_token_quote_unsupported_on_base");
   }
 
-  const amountIn = parseAmountToBaseUnits(amount, fromDecimals);
+  const amountIn = parseAmountToBaseUnits(amount, fromDecimals, chain);
   const cacheKey = [chain, from.address, to.address, amountIn.toString(), slippageBps].join("|");
   const cached = cacheGet(cacheKey);
   if (cached) return { ...cached, cached: true };

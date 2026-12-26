@@ -1,3 +1,4 @@
+import { verifyWalletAuth, WalletAuthError, parseAuthHeader } from "./wallet-auth.mjs";
 // CiphDocks Phase 2 HTTP handlers: x402 challenges, Launch Pack reverse auctions,
 // and spend-capped Personal Scout agents. Phase 2 state is persisted in the file-wal store (server/db.mjs).
 import { generateKeyPairSync, randomBytes } from "node:crypto";
@@ -93,7 +94,8 @@ async function signDemoPayment(signers, network, auth) {
   });
 }
 
-const MAX_SCOUTS = 500;
+export const MAX_SCOUTS_PER_USER = 10;
+export const SCOUT_TTL_SECONDS = 7 * 24 * 3600;
 
 export function createPhase2({ facilitator, store = null, env = process.env, fetchImpl = undefined }) {
   const challenges = new ChallengeRegistry();
@@ -107,6 +109,46 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
   const PENDING_TTL_SECONDS = 45;
   const MAX_STORED_CHALLENGES = 20_000;
   const MAX_STORED_TX_HASHES = 50_000;
+
+  function assertX402Durable() {
+    if (store && typeof store.x402Allowed === "function" && !store.x402Allowed(env)) {
+      throw new Phase2Error("durable_storage_unavailable", 503);
+    }
+  }
+
+  function requireAuth(body, action) {
+    try {
+      return verifyWalletAuth({ auth: body?.auth, action, payload: body, store, nowSec });
+    } catch (e) {
+      if (e instanceof WalletAuthError) throw new Phase2Error(e.code, e.status);
+      throw new Phase2Error("wallet_auth_required", 401);
+    }
+  }
+
+  function optionalHeaderAuth(authHeader, action) {
+    if (!authHeader) return null;
+    const parsed = typeof authHeader === "string" ? parseAuthHeader(authHeader) : authHeader;
+    if (!parsed) throw new Phase2Error("invalid_wallet_auth", 401);
+    try {
+      return verifyWalletAuth({ auth: parsed, action, payload: {}, store, nowSec });
+    } catch (e) {
+      if (e instanceof WalletAuthError) throw new Phase2Error(e.code, e.status);
+      throw new Phase2Error("invalid_wallet_auth", 401);
+    }
+  }
+
+  function pruneExpiredScouts() {
+    const cutoffMs = (nowSec() - SCOUT_TTL_SECONDS) * 1000;
+    for (const [id, rec] of scouts) {
+      const expMs = rec.expiresAt ? rec.expiresAt * 1000 : (rec.createdAt ?? 0) + SCOUT_TTL_SECONDS * 1000;
+      if (expMs <= nowSec() * 1000 || (rec.createdAt ?? 0) < cutoffMs) {
+        scouts.delete(id);
+        scoutSigners.delete(id);
+        deleteScoutRows(id);
+      }
+    }
+  }
+
 
   /** Load challenges (and the persisted HMAC key) from the store into the registry. */
   function loadChallenges(tx) {
@@ -191,7 +233,9 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
         budgetMicroUsdc: s.config.totalBudgetUsdc.toString(),
         perCallCapMicroUsdc: s.config.perCallCapUsdc.toString(),
         dailyCapMicroUsdc: s.config.dailyCapUsdc.toString(),
+        owner: rec.owner,
         createdAt: rec.createdAt,
+        expiresAt: rec.expiresAt,
         spend: s.exportSpendState(),
       });
       for (const [k] of tx.entries("scout_runs")) if (k.startsWith(rec.id + ":")) tx.del("scout_runs", k);
@@ -222,7 +266,7 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
         agent.importSpendState(row.spend ?? { totalSpent: "0" });
         const runs = rows.runs.filter((r) => r.scoutId === row.scoutId).sort((a, b) => a.index - b.index)
           .map((r) => ({ tool: r.tool, paid: r.paid, txRef: r.txRef }));
-        scouts.set(row.scoutId, { id: row.scoutId, agent, runs, createdAt: row.createdAt ?? 0 });
+        scouts.set(row.scoutId, { id: row.scoutId, owner: row.owner ?? "legacy", agent, runs, createdAt: row.createdAt ?? 0, expiresAt: row.expiresAt ?? (Math.floor((row.createdAt ?? 0) / 1000) + SCOUT_TTL_SECONDS) });
       } catch {
         // Skip corrupt rows rather than refusing to boot.
       }
@@ -250,10 +294,16 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
 
   function x402Health() {
     if (store) store.read((tx) => loadChallenges(tx));
+    const storageDesc = store ? store.describe(env) : { engine: "memory", backend: "memory", durable: false, failClosed: true, ready: false, path: null, persistentAcrossRestarts: false, note: "No persistent store configured." };
+    const durable = Boolean(storageDesc.durable);
+    const ready = Boolean(storageDesc.ready);
     return {
-      ok: true,
+      ok: ready,
+      ready,
+      durable,
+      failClosed: true,
+      backend: storageDesc.backend ?? storageDesc.engine,
       service: "ciphdocks-x402-facilitator",
-      phase: 2,
       selfHostable: true,
       x402Version: 2,
       scheme: "exact",
@@ -274,7 +324,7 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
         };
       }),
       openChallenges: challenges.size(),
-      storage: store ? store.describe() : { engine: "memory", path: null, persistentAcrossRestarts: false, note: "No persistent store configured." },
+      storage: storageDesc,
       onchainVerifiers: {
         "solana:devnet": {
           enabled: true,
@@ -282,7 +332,7 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
           usdcMint: SOLANA_DEVNET_USDC_MINT,
           rpcUrl: env.SOLANA_DEVNET_RPC_URL || DEFAULT_SOLANA_DEVNET_RPC_URL,
           commitment: "confirmed",
-          rule: "successful tx, blockTime >= issuedAt - 60s, net Circle Devnet USDC credit to recipient owner >= required amount",
+          rule: "successful tx, blockTime >= issuedAt - 60s, exact per-challenge SPL Memo match, net Circle Devnet USDC credit to recipient owner >= required amount",
           explorer: "https://explorer.solana.com/tx/{signature}?cluster=devnet",
         },
         "stellar:testnet": {
@@ -291,7 +341,7 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
           usdcAsset: STELLAR_TESTNET_USDC_CODE + ":" + STELLAR_TESTNET_USDC_ISSUER,
           usdcIssuer: STELLAR_TESTNET_USDC_ISSUER,
           horizonUrl: env.STELLAR_HORIZON_URL || DEFAULT_STELLAR_HORIZON_URL,
-          rule: "successful tx, created_at >= issuedAt - 60s, exact Circle Testnet USDC payment to recipient (7-decimal stroops converted exactly)",
+          rule: "successful tx, created_at >= issuedAt - 60s, exact per-challenge text memo match, exact Circle Testnet USDC payment to recipient (7-decimal stroops converted exactly)",
           explorer: "https://stellar.expert/explorer/testnet/tx/{hash}",
         },
       },
@@ -357,6 +407,7 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
 
   /** Verify or settle a payment against a server-issued challenge. */
   function challengeVerifyOrSettle(body, settle) {
+    assertX402Durable();
     if (store) store.read((tx) => loadChallenges(tx));
     const out = challengeVerifyOrSettleInner(body, settle);
     if (settle && out && out.ok && store && out.challengeId) {
@@ -452,10 +503,16 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
     }
   }
 
-  function launchPackList() {
+  function launchPackList(authHeader) {
     loadLaunchPacks();
+    const verified = optionalHeaderAuth(authHeader, "launch_pack.list");
+    const all = launchPacks.list();
+    const scoped = verified
+      ? all.filter((a) => a.founder === verified.wallet)
+      : [];
     return {
-      phase: 2,
+      authenticated: Boolean(verified),
+      wallet: verified ? verified.wallet : null,
       engine: "sealed-bid reverse auction (lowest valid revealed bid wins)",
       tieBreak: "earliest commit, then commitment hash",
       adminOverride: false,
@@ -467,38 +524,59 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
         { label: "Full Launch Pack · $500 USDC", kind: "full-launch", maxBudgetMicroUsdc: "500000000" },
       ],
       chains: [84532, 2001, 900],
-      auctions: launchPacks.list(),
+      auctions: scoped,
     };
   }
 
   function launchPackCreate(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
-    rejectUnknownKeys(body, ["chainId", "kind", "brief", "founder", "maxBudgetMicroUsdc", "commitWindowSeconds", "revealWindowSeconds"]);
+    rejectUnknownKeys(body, ["chainId", "kind", "brief", "founder", "maxBudgetMicroUsdc", "commitWindowSeconds", "revealWindowSeconds", "auth"]);
+    const verified = requireAuth(body, "launch_pack.create");
+    if (body.founder !== undefined && body.founder !== verified.wallet) {
+      throw new Phase2Error("identity_mismatch", 403);
+    }
+    const clean = { ...body, founder: verified.wallet };
+    delete clean.auth;
     return lpAtomic(() => {
-      const a = lpWrap(() => launchPacks.create(body, nowSec()));
+      const a = lpWrap(() => launchPacks.create(clean, nowSec()));
       return lpWrap(() => launchPacks.view(a));
     });
   }
 
   function launchPackCommit(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
-    rejectUnknownKeys(body, ["chainId", "auctionId", "agentId", "commitment"]);
-    return lpAtomic(() => lpWrap(() => launchPacks.commit(body, nowSec())));
+    rejectUnknownKeys(body, ["chainId", "auctionId", "agentId", "commitment", "auth"]);
+    const verified = requireAuth(body, "launch_pack.commit");
+    if (body.agentId !== undefined && body.agentId !== verified.wallet) {
+      throw new Phase2Error("identity_mismatch", 403);
+    }
+    const clean = { ...body, agentId: verified.wallet };
+    delete clean.auth;
+    return lpAtomic(() => lpWrap(() => launchPacks.commit(clean, nowSec())));
   }
 
   function launchPackReveal(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
-    rejectUnknownKeys(body, ["chainId", "auctionId", "agentId", "bidMicroUsdc", "salt"]);
+    rejectUnknownKeys(body, ["chainId", "auctionId", "agentId", "bidMicroUsdc", "salt", "auth"]);
+    const verified = requireAuth(body, "launch_pack.reveal");
+    if (body.agentId !== undefined && body.agentId !== verified.wallet) {
+      throw new Phase2Error("identity_mismatch", 403);
+    }
+    const clean = { ...body, agentId: verified.wallet };
+    delete clean.auth;
     return lpAtomic(() => {
-      const r = lpWrap(() => launchPacks.reveal(body, nowSec()));
+      const r = lpWrap(() => launchPacks.reveal(clean, nowSec()));
       return { ...r, bidMicroUsdc: r.bidMicroUsdc.toString() };
     });
   }
 
   function launchPackSettle(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
+    requireAuth(body, "launch_pack.settle");
+    const clean = { ...body };
+    delete clean.auth;
     return lpAtomic(() => {
-      const s = lpWrap(() => launchPacks.settle(body, nowSec()));
+      const s = lpWrap(() => launchPacks.settle(clean, nowSec()));
       return serializeSettlement(s);
     });
   }
@@ -599,6 +677,8 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
     const now = nowSec();
     return {
       scoutId: rec.id,
+      owner: rec.owner,
+      expiresAt: rec.expiresAt,
       name: s.config.agentName,
       network: s.config.network,
       budgetMicroUsdc: s.config.totalBudgetUsdc.toString(),
@@ -612,22 +692,32 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
     };
   }
 
-  function scoutList() {
+  function scoutList(authHeader) {
+    pruneExpiredScouts();
+    const verified = optionalHeaderAuth(authHeader, "scout.list");
+    const owned = verified
+      ? [...scouts.values()].filter((rec) => rec.owner === verified.wallet).map(scoutView)
+      : [];
     return {
-      phase: 2,
+      authenticated: Boolean(verified),
+      wallet: verified ? verified.wallet : null,
+      maxScoutsPerUser: MAX_SCOUTS_PER_USER,
+      scoutTtlSeconds: SCOUT_TTL_SECONDS,
       bounds: { minBudgetMicroUsdc: MIN_SCOUT_BUDGET_USDC.toString(), maxBudgetMicroUsdc: MAX_SCOUT_BUDGET_USDC.toString() },
       presets: [
         { label: "$5 USDC", budgetMicroUsdc: "5000000" },
         { label: "$10 USDC", budgetMicroUsdc: "10000000", bestPick: true },
         { label: "$20 USDC", budgetMicroUsdc: "20000000" },
       ],
-      scouts: [...scouts.values()].map(scoutView),
+      scouts: owned,
     };
   }
 
   function scoutCreate(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
-    rejectUnknownKeys(body, ["name", "network", "budgetMicroUsdc", "perCallCapMicroUsdc", "dailyCapMicroUsdc"]);
+    rejectUnknownKeys(body, ["name", "network", "budgetMicroUsdc", "perCallCapMicroUsdc", "dailyCapMicroUsdc", "auth"]);
+    const verified = requireAuth(body, "scout.create");
+    pruneExpiredScouts();
     const network = body.network ?? "eip155:84532";
     if (!PHASE2_NETWORKS.includes(network)) throw new Phase2Error("unsupported_network");
     const budget = parseMicroUsdc(body.budgetMicroUsdc);
@@ -638,11 +728,12 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
     if (perCall == null || daily == null) throw new Phase2Error("invalid_cap");
     const name = body.name ?? "personal-scout";
     if (typeof name !== "string" || !/^[A-Za-z0-9_\-]{1,64}$/.test(name)) throw new Phase2Error("invalid_name");
-    if (scouts.size >= MAX_SCOUTS) {
-      const oldest = scouts.keys().next().value;
-      scouts.delete(oldest);
-      scoutSigners.delete(oldest);
-      deleteScoutRows(oldest);
+    let userCount = 0;
+    for (const r of scouts.values()) {
+      if (r.owner === verified.wallet) userCount++;
+    }
+    if (userCount >= MAX_SCOUTS_PER_USER) {
+      throw new Phase2Error("user_scout_limit_exceeded", 429);
     }
     const signers = makeDemoSigners();
     let agent;
@@ -661,11 +752,8 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
       throw new Phase2Error("invalid_cap");
     }
     const id = "sc_" + randomBytes(8).toString("hex");
-    const rec = { id, agent, runs: [], createdAt: Date.now() };
+    const rec = { id, owner: verified.wallet, agent, runs: [], createdAt: Date.now(), expiresAt: nowSec() + SCOUT_TTL_SECONDS };
     scouts.set(id, rec);
-    if (scouts.size > MAX_SCOUTS) {
-      // unreachable guard
-    }
     persistScout(rec);
     return scoutView(rec);
   }
@@ -678,10 +766,13 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
 
   async function scoutRun(body) {
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
-    rejectUnknownKeys(body, ["scoutId", "costMicroUsdc", "tool", "network"]);
+    rejectUnknownKeys(body, ["scoutId", "costMicroUsdc", "tool", "network", "auth"]);
+    const verified = requireAuth(body, "scout.run");
+    pruneExpiredScouts();
     if (typeof body.scoutId !== "string") throw new Phase2Error("invalid_scout_id");
     const rec = scouts.get(body.scoutId);
     if (!rec) throw new Phase2Error("unknown_scout", 404);
+    if (rec.owner !== verified.wallet) throw new Phase2Error("forbidden", 403);
     const network = body.network ?? rec.agent.config.network;
     if (network !== rec.agent.config.network) throw new Phase2Error("network_mismatch");
     const tool = body.tool ?? "launch-scan";
@@ -766,6 +857,7 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
    * body: { mode: "onchain", challengeId | challenge, txHash | txSignature }
    */
   async function settleOnchain(body, consume = true) {
+    assertX402Durable();
     if (!isPlainObject(body)) throw new Phase2Error("invalid_body");
     rejectUnknownKeys(body, ["mode", "challenge", "challengeId", "txHash", "txSignature", "network"]);
     if (body.mode !== undefined && body.mode !== "onchain") return { ok: false, reason: "unsupported_settlement_mode", settlementMode: "rejected" };
@@ -849,6 +941,22 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
     if (!reserved.ok) return { ...reserved, settlementMode: "rejected" };
     const { ch, hash, key } = reserved;
 
+    // If Upstash Redis is configured, atomically reserve the tx hash across all instances.
+    let upstashClaimed = false;
+    if (store && store.upstash) {
+      try {
+        const ok = await store.upstash.claimOnce("x402:tx:" + key, "reserved:" + token, PENDING_TTL_SECONDS);
+        if (!ok) {
+          releaseReservation(ch.challengeId, key, token);
+          return { ok: false, reason: "tx_hash_already_used", settlementMode: "rejected" };
+        }
+        upstashClaimed = true;
+      } catch {
+        releaseReservation(ch.challengeId, key, token);
+        throw new Phase2Error("durable_storage_unavailable", 503);
+      }
+    }
+
     // ---- Phase B: verify against the chain (no locks held).
     let verdict;
     try {
@@ -856,6 +964,7 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
         recipient: ch.recipient,
         requiredMicroUsdc: BigInt(ch.maxAmountMicroUsdc),
         issuedAt: ch.issuedAt,
+        expectedMemo: ch.memo,
       };
       if (ch.chainId === 900) {
         verdict = await verifySolanaDevnetUsdcPayment(hash, expected, { rpcUrl: env.SOLANA_DEVNET_RPC_URL, fetchImpl });
@@ -868,11 +977,13 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
 
     if (!verdict.ok) {
       if (store) releaseReservation(ch.challengeId, key, token);
+      if (upstashClaimed && store?.upstash) { try { await store.upstash.del("x402:tx:" + key); } catch {} }
       return { ok: false, reason: verdict.reason, challengeId: ch.challengeId, network: ch.network, txHash: hash, settlementMode: "rejected" };
     }
 
     if (!consume) {
       if (store) releaseReservation(ch.challengeId, key, token);
+      if (upstashClaimed && store?.upstash) { try { await store.upstash.del("x402:tx:" + key); } catch {} }
       return {
         ok: true,
         verified: true,
@@ -887,6 +998,20 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
     }
 
     // ---- Phase C: atomically finalize (challenge consumed, tx hash recorded, nonce recorded).
+    if (store && store.upstash) {
+      try {
+        const chClaimed = await store.upstash.claimOnce("x402:challenge:" + ch.challengeId, "settled:" + hash, Math.max(60, (ch.expiresAt - nowSec()) + SETTLED_RETENTION_SECONDS));
+        if (!chClaimed) {
+          releaseReservation(ch.challengeId, key, token);
+          if (upstashClaimed) { try { await store.upstash.del("x402:tx:" + key); } catch {} }
+          return { ok: false, reason: "challenge_replayed", settlementMode: "rejected" };
+        }
+        await store.upstash.set("x402:tx:" + key, "settled:" + ch.challengeId, 30 * 24 * 3600);
+      } catch {
+        releaseReservation(ch.challengeId, key, token);
+        throw new Phase2Error("durable_storage_unavailable", 503);
+      }
+    }
     let finalized = { ok: true };
     if (store) {
       finalized = store.transaction((tx) => {
@@ -943,6 +1068,7 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
   }
 
   return {
+    assertX402Durable,
     x402Health,
     issueChallenge,
     challengeVerifyOrSettle,

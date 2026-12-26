@@ -676,3 +676,386 @@ fn owner_can_rotate_agent_spender_without_mutating_cliff_and_zero_spend_rejected
     .expect("new agent spend");
     assert_eq!(f.w.balance(&dest), 40_000);
 }
+
+fn ix_create_fair_launch_atomic(
+    sale_supply: u64,
+    max_budget: u64,
+    commit_dl: i64,
+    reveal_dl: i64,
+    locked_amount: u64,
+    cliff_ts: i64,
+    agent_spender: Key,
+    epoch_duration_secs: i64,
+    epoch_spend_cap: u64,
+) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u8(21);
+    w.u64(sale_supply);
+    w.u64(max_budget);
+    w.i64(commit_dl);
+    w.i64(reveal_dl);
+    w.u64(locked_amount);
+    w.i64(cliff_ts);
+    w.key(&agent_spender);
+    w.i64(epoch_duration_secs);
+    w.u64(epoch_spend_cap);
+    w.b
+}
+
+struct AtomicSetup {
+    w: World,
+    seller: Key,
+    agent: Key,
+    launch_mint: Key,
+    seller_launch_ata: Key,
+    usdc: Key,
+    cfg: Key,
+}
+
+fn setup_atomic_world(
+    mint_supply: u64,
+    seller_balance: u64,
+    mint_authority: Option<Key>,
+    freeze_authority: Option<Key>,
+) -> AtomicSetup {
+    let mut w = World::new();
+    w.programs();
+    let usdc = circle_devnet_usdc_mint();
+    w.mint(usdc, 6);
+    let seller = key(10);
+    let agent = key(20);
+    let launch_mint = key(30);
+    let seller_launch_ata = key(31);
+    w.wallet(seller);
+    w.wallet(agent);
+    w.mint_with_authorities(launch_mint, 6, mint_supply, mint_authority, freeze_authority);
+    w.token_account(seller_launch_ata, launch_mint, seller, seller_balance);
+
+    let (cfg, _) = config_pda(&w.program_id);
+    w.exec(
+        &[sw(seller), wr(cfg), r(usdc), r(TOKEN_PROGRAM_ID), r(SYSTEM_PROGRAM_ID)],
+        &ix_init(seller),
+    )
+    .expect("init config");
+
+    AtomicSetup { w, seller, agent, launch_mint, seller_launch_ata, usdc, cfg }
+}
+
+fn atomic_metas(s: &AtomicSetup, auction_id: u64, token_program: Key) -> Vec<Meta> {
+    let (au, _) = auction_pda(&s.w.program_id, auction_id);
+    let (v, _) = vault_pda(&s.w.program_id, auction_id);
+    let (lv, _) = launch_vault_pda(&s.w.program_id, auction_id);
+    let (tv, _) = treasury_pda(&s.w.program_id, auction_id, &s.launch_mint);
+    let (tv_vault, _) = treasury_vault_pda(&s.w.program_id, auction_id, &s.launch_mint);
+    vec![
+        sw(s.seller),
+        wr(s.cfg),
+        wr(au),
+        wr(v),
+        wr(lv),
+        wr(tv),
+        wr(tv_vault),
+        wr(s.seller_launch_ata),
+        r(s.launch_mint),
+        r(s.usdc),
+        r(token_program),
+        r(SYSTEM_PROGRAM_ID),
+    ]
+}
+
+#[test]
+fn atomic_fair_launch_locks_100_percent_non_auction_supply_and_enforces_cliff_and_no_self_bid() {
+    let mint_supply = 1_000_000;
+    let sale_supply = 300_000; // 30% >= 20%
+    let locked_amount = 700_000; // 70% => 100% of non-auction supply
+    let mut s = setup_atomic_world(mint_supply, mint_supply, None, None);
+    let commit_dl = s.w.now + 3_600;
+    let reveal_dl = s.w.now + 7_200;
+    let cliff_ts = s.w.now + ONE_YEAR_SECS;
+
+    let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+    s.w.exec(
+        &metas,
+        &ix_create_fair_launch_atomic(
+            sale_supply,
+            1_000_000_000,
+            commit_dl,
+            reveal_dl,
+            locked_amount,
+            cliff_ts,
+            s.agent,
+            DAY_SECS,
+            10_000,
+        ),
+    )
+    .expect("atomic create succeeds");
+
+    // Creator wallet ends with 0 unlocked launch tokens.
+    assert_eq!(s.w.balance(&s.seller_launch_ata), 0);
+
+    let (au, _) = auction_pda(&s.w.program_id, 1);
+    let (lv, _) = launch_vault_pda(&s.w.program_id, 1);
+    let (tv, _) = treasury_pda(&s.w.program_id, 1, &s.launch_mint);
+    let (tv_vault, _) = treasury_vault_pda(&s.w.program_id, 1, &s.launch_mint);
+    assert_eq!(s.w.balance(&lv), sale_supply);
+    assert_eq!(s.w.balance(&tv_vault), locked_amount);
+
+    let decoded_au = Auction::decode(&s.w.data(&au)).expect("decode auction");
+    assert_eq!(decoded_au.id, 1);
+    assert_eq!(decoded_au.kind, Kind::ForwardLaunch);
+    assert_eq!(decoded_au.sale_supply, sale_supply);
+    assert_eq!(decoded_au.creator, s.seller);
+
+    let decoded_tv = TreasuryVault::decode(&s.w.data(&tv)).expect("decode treasury");
+    assert_eq!(decoded_tv.auction_id, 1);
+    assert_eq!(decoded_tv.locked_amount, locked_amount);
+    assert_eq!(decoded_tv.cliff_ts, cliff_ts);
+    assert_eq!(decoded_tv.agent_spender, s.agent);
+    assert_eq!(decoded_tv.owner_authority, s.seller);
+
+    // Pre-cliff agent spend is rejected with CliffNotReached.
+    let agent_dest = key(60);
+    s.w.token_account(agent_dest, s.launch_mint, s.agent, 0);
+    let err = s.w.exec(
+        &[sw(s.agent), wr(tv), wr(tv_vault), wr(agent_dest), r(s.launch_mint), r(TOKEN_PROGRAM_ID)],
+        &ix_treasury_agent_spend(1, 5_000),
+    ).unwrap_err();
+    assert_eq!(err, Error::CliffNotReached);
+
+    // Creator self-bidding on the atomically created auction is forbidden.
+    let seller_usdc = key(61);
+    s.w.token_account(seller_usdc, s.usdc, s.seller, 1_000_000_000);
+    let (v, _) = vault_pda(&s.w.program_id, 1);
+    let (bid, _) = bid_pda(&s.w.program_id, 1, &s.seller);
+    let commitment = bid_commitment(
+        CHAIN_ID_SOLANA,
+        &s.w.program_id,
+        1,
+        &s.seller,
+        500_000_000,
+        &fr_from_u64(42),
+    ).expect("commitment");
+    let err = s.w.exec(
+        &[
+            sw(s.seller), r(s.cfg), wr(au), wr(bid), wr(v),
+            wr(seller_usdc), r(s.usdc), r(TOKEN_PROGRAM_ID), r(SYSTEM_PROGRAM_ID),
+        ],
+        &ix_commit(1, commitment),
+    ).unwrap_err();
+    assert_eq!(err, Error::CreatorSelfBidForbidden);
+
+    // Post-cliff fixed-epoch agent spend works.
+    s.w.now = cliff_ts;
+    s.w.exec(
+        &[sw(s.agent), wr(tv), wr(tv_vault), wr(agent_dest), r(s.launch_mint), r(TOKEN_PROGRAM_ID)],
+        &ix_treasury_agent_spend(1, 10_000),
+    )
+    .expect("post-cliff spend succeeds");
+    assert_eq!(s.w.balance(&agent_dest), 10_000);
+    assert_eq!(s.w.balance(&tv_vault), locked_amount - 10_000);
+}
+
+#[test]
+fn exploit_atomic_partial_lock_over_lock_and_zero_lock_rejected() {
+    let mint_supply = 1_000_000;
+    let mut s = setup_atomic_world(mint_supply, mint_supply, None, None);
+    let commit_dl = s.w.now + 3_600;
+    let reveal_dl = s.w.now + 7_200;
+    let cliff_ts = s.w.now + ONE_YEAR_SECS;
+    let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+
+    // 1. Partial lock (30% auction + 50% treasury = 80% < 100%, leaving 20% unlocked in creator wallet)
+    let err = s.w.exec(
+        &metas,
+        &ix_create_fair_launch_atomic(300_000, 1_000_000_000, commit_dl, reveal_dl, 500_000, cliff_ts, s.agent, DAY_SECS, 10_000),
+    ).unwrap_err();
+    assert_eq!(err, Error::FullSupplyNotLocked);
+    assert_eq!(s.w.balance(&s.seller_launch_ata), mint_supply); // atomic rollback
+
+    // 2. Over-allocation (30% auction + 80% treasury = 110% > 100%)
+    let err = s.w.exec(
+        &metas,
+        &ix_create_fair_launch_atomic(300_000, 1_000_000_000, commit_dl, reveal_dl, 800_000, cliff_ts, s.agent, DAY_SECS, 10_000),
+    ).unwrap_err();
+    assert_eq!(err, Error::FullSupplyNotLocked);
+
+    // 3. 100% auction / 0 locked rejected (atomic instruction always requires non-empty TreasuryVault)
+    let err = s.w.exec(
+        &metas,
+        &ix_create_fair_launch_atomic(1_000_000, 1_000_000_000, commit_dl, reveal_dl, 0, cliff_ts, s.agent, DAY_SECS, 10_000),
+    ).unwrap_err();
+    assert_eq!(err, Error::InvalidAmount);
+
+    // 4. < 20% Day-1 auction supply (19.99% auction + 80.01% locked) rejected with FairLaunchShareTooLow
+    let err = s.w.exec(
+        &metas,
+        &ix_create_fair_launch_atomic(199_999, 1_000_000_000, commit_dl, reveal_dl, 800_001, cliff_ts, s.agent, DAY_SECS, 10_000),
+    ).unwrap_err();
+    assert_eq!(err, Error::FairLaunchShareTooLow);
+}
+
+#[test]
+fn exploit_atomic_active_authorities_token2022_short_cliff_and_insufficient_balance_rejected() {
+    let mint_supply = 1_000_000;
+
+    // 1. Active mint authority rejected (Custom(51))
+    {
+        let mut s = setup_atomic_world(mint_supply, mint_supply, Some(key(10)), None);
+        let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, s.w.now + 3600, s.w.now + 7200, 700_000, s.w.now + ONE_YEAR_SECS, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::MintAuthorityNotRevoked);
+    }
+
+    // 2. Active freeze authority rejected (Custom(53))
+    {
+        let mut s = setup_atomic_world(mint_supply, mint_supply, None, Some(key(10)));
+        let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, s.w.now + 3600, s.w.now + 7200, 700_000, s.w.now + ONE_YEAR_SECS, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::FreezeAuthorityNotRevoked);
+    }
+
+    // 3. Token-2022 mint rejected (Custom(7))
+    {
+        let mut s = setup_atomic_world(mint_supply, mint_supply, None, None);
+        let t22 = token_2022_program_id();
+        s.w.accounts.get_mut(&s.launch_mint).unwrap().owner = t22;
+        let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, s.w.now + 3600, s.w.now + 7200, 700_000, s.w.now + ONE_YEAR_SECS, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::InvalidTokenProgram);
+    }
+
+    // 4. Short cliff (< 365 days) rejected (Custom(52))
+    {
+        let mut s = setup_atomic_world(mint_supply, mint_supply, None, None);
+        let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, s.w.now + 3600, s.w.now + 7200, 700_000, s.w.now + ONE_YEAR_SECS - 1, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::CliffTooShort);
+    }
+
+    // 5. Creator missing even 1 base unit of mint_supply rejected (Custom(44))
+    {
+        let mut s = setup_atomic_world(mint_supply, mint_supply - 1, None, None);
+        let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, s.w.now + 3600, s.w.now + 7200, 700_000, s.w.now + ONE_YEAR_SECS, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::InsufficientFunds);
+    }
+
+    // 6. Zero agent_spender, invalid epoch duration, zero epoch cap, and paused protocol rejected
+    {
+        let mut s = setup_atomic_world(mint_supply, mint_supply, None, None);
+        let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, s.w.now + 3600, s.w.now + 7200, 700_000, s.w.now + ONE_YEAR_SECS, ZERO_KEY, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::InvalidKey);
+
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, s.w.now + 3600, s.w.now + 7200, 700_000, s.w.now + ONE_YEAR_SECS, s.agent, 0, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::InvalidEpochDuration);
+
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, s.w.now + 3600, s.w.now + 7200, 700_000, s.w.now + ONE_YEAR_SECS, s.agent, DAY_SECS, 0),
+        ).unwrap_err();
+        assert_eq!(err, Error::InvalidCaps);
+
+        // Pause protocol and verify Custom(9) Paused
+        s.w.exec(&[common::s(s.seller), wr(s.cfg)], &ix_set_pause(true)).expect("pause");
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, s.w.now + 3600, s.w.now + 7200, 700_000, s.w.now + ONE_YEAR_SECS, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::Paused);
+    }
+}
+
+#[test]
+fn exploit_atomic_pda_spoof_usdc_mint_trailing_bytes_fee_on_transfer_and_overflow_rejected() {
+    let mint_supply = 1_000_000;
+    let mut s = setup_atomic_world(mint_supply, mint_supply, None, None);
+    let commit_dl = s.w.now + 3_600;
+    let reveal_dl = s.w.now + 7_200;
+    let cliff_ts = s.w.now + ONE_YEAR_SECS;
+
+    // 1. Launch mint == USDC mint rejected (Custom(6))
+    {
+        let mut metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        metas[8] = r(s.usdc);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, commit_dl, reveal_dl, 700_000, cliff_ts, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::InvalidMint);
+    }
+
+    // 2. Spoofed treasury PDA rejected (Custom(4))
+    {
+        let mut metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        metas[5] = wr(key(99));
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, commit_dl, reveal_dl, 700_000, cliff_ts, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::InvalidPda);
+    }
+
+    // 3. Non-writable seller_launch_ata rejected (Custom(3))
+    {
+        let mut metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        metas[7] = r(s.seller_launch_ata);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, commit_dl, reveal_dl, 700_000, cliff_ts, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::NotWritable);
+    }
+
+    // 4. Trailing garbage bytes rejected (Custom(1))
+    {
+        let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        let mut ix = ix_create_fair_launch_atomic(300_000, 1_000_000_000, commit_dl, reveal_dl, 700_000, cliff_ts, s.agent, DAY_SECS, 10_000);
+        ix.push(0xff);
+        let err = s.w.exec(&metas, &ix).unwrap_err();
+        assert_eq!(err, Error::InvalidInstruction);
+    }
+
+    // 5. u64::MAX overflow in sale_supply + locked_amount rejected (Custom(28))
+    {
+        let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(u64::MAX, 1_000_000_000, commit_dl, reveal_dl, 1, cliff_ts, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::Overflow);
+    }
+
+    // 6. Fee-on-transfer / balance-delta mismatch rolls back atomically (Custom(39))
+    {
+        s.w.fee_bps = 100;
+        let metas = atomic_metas(&s, 1, TOKEN_PROGRAM_ID);
+        let err = s.w.exec(
+            &metas,
+            &ix_create_fair_launch_atomic(300_000, 1_000_000_000, commit_dl, reveal_dl, 700_000, cliff_ts, s.agent, DAY_SECS, 10_000),
+        ).unwrap_err();
+        assert_eq!(err, Error::BalanceDeltaMismatch);
+        assert_eq!(s.w.balance(&s.seller_launch_ata), mint_supply);
+    }
+}

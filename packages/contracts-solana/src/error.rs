@@ -56,6 +56,7 @@ pub enum Error {
     MintAuthorityNotRevoked = 51,
     CliffTooShort = 52,
     FreezeAuthorityNotRevoked = 53,
+    FullSupplyNotLocked = 54,
 }
 
 impl From<Error> for u32 {

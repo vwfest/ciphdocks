@@ -54,6 +54,7 @@ const creator = wallet(), bidder = wallet(), bidder2 = wallet(), agent = wallet(
 const programId = wallet().address;
 const usdc = S.SOLANA_DEVNET_USDC_MINT;
 const launch = wallet().address;
+const atomicLaunch = wallet().address;
 const TOKEN = S.SPL_TOKEN_PROGRAM_ID;
 const CLOCK = "SysvarC1ock11111111111111111111111111111111";
 
@@ -228,6 +229,9 @@ async function main() {
   // by an ephemeral key; no public-network account is cloned or contacted.
   fixture(usdc, TOKEN, mintData(creator, 0n));
   fixture(launch, TOKEN, mintData(creator, 0n));
+  fixture(atomicLaunch, TOKEN, mintData(creator, 0n));
+  const creatorAtomicAta = wallet().address;
+  fixture(creatorAtomicAta, TOKEN, tokenData(atomicLaunch, creator.address));
 
   // Auction 2 gets a post-cliff treasury fixture. The real 365-day cliff remains
   // unchanged in the program. Tokens are minted below into this fixture vault.
@@ -299,6 +303,8 @@ async function main() {
     mintTo(launch, tokens.get(creator).l, 900_000n),
     mintTo(launch, fv, 100_000n),
     S.buildRevokeMintAuthorityIx({ mint: launch, currentAuthority: creator.address }),
+    mintTo(atomicLaunch, creatorAtomicAta, 1_000_000n),
+    S.buildRevokeMintAuthorityIx({ mint: atomicLaunch, currentAuthority: creator.address }),
   ]);
   assert.equal((await data(launch)).readUInt32LE(0), 0);
   await send("initialize", creator, await S.buildInitializeIx({ payer: creator.address, pauseAuthority: creator.address, programId }));
@@ -320,6 +326,15 @@ async function main() {
     lockedAmount: 400_000n, cliffTs: (await chainTime()) + S.MIN_TREASURY_CLIFF_SECS + 5n,
     agentSpender: agent.address, epochDurationSecs: 86_400n, epochSpendCap: 10_000n, programId,
   }), { measure: true, scenario: "New treasury; 365-day cliff; 400,000 tokens locked" });
+
+  const atomicId = 3n;
+  await send("CreateFairLaunchAtomic", creator, await S.buildCreateFairLaunchAtomicIx({
+    seller: creator.address, auctionId: atomicId, launchMint: atomicLaunch, sellerLaunchAta: creatorAtomicAta,
+    saleSupply: 300_000n, maxBudget: 1_000_000n, commitDeadline, revealDeadline,
+    lockedAmount: 700_000n, cliffTs: (await chainTime()) + S.MIN_TREASURY_CLIFF_SECS + 5n,
+    agentSpender: agent.address, epochDurationSecs: 86_400n, epochSpendCap: 10_000n, programId,
+  }), { measure: true, scenario: "Atomic auction + 365d treasury; 300k sale + 700k locked (0 unlocked)" });
+  assert.equal(await balance(creatorAtomicAta), 0n, "Creator must end with 0 unlocked tokens after atomic launch");
 
   const spend = (auctionId, amount) => S.buildTreasuryAgentSpendIx({
     agentSpender: agent.address, auctionId, mint: launch, destination: tokens.get(agent).l, amount, programId,

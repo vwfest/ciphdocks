@@ -134,9 +134,11 @@ impl World {
         let mut before = Vec::new();
         for t in &out.transfers {
             for k in [t.source, t.destination] {
-                let a = loaded.iter().find(|a| a.key == k).ok_or(Error::MissingAccount)?;
-                let ta = parse_token_account(a)?;
-                before.push((k, ta.amount));
+                if !before.iter().any(|(x, _)| *x == k) {
+                    let a = loaded.iter().find(|a| a.key == k).ok_or(Error::MissingAccount)?;
+                    let ta = parse_token_account(a)?;
+                    before.push((k, ta.amount));
+                }
             }
             match &t.authority {
                 TransferAuth::OwnerSigner(o) => {

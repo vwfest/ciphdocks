@@ -369,6 +369,28 @@ pub fn process(
             new_agent_spender,
             new_epoch_spend_cap,
         } => update_treasury_agent(&mut ctx, auction_id, new_agent_spender, new_epoch_spend_cap)?,
+        Instruction::CreateFairLaunchAtomic {
+            sale_supply,
+            max_budget,
+            commit_deadline,
+            reveal_deadline,
+            locked_amount,
+            cliff_ts,
+            agent_spender,
+            epoch_duration_secs,
+            epoch_spend_cap,
+        } => create_fair_launch_atomic(
+            &mut ctx,
+            sale_supply,
+            max_budget,
+            commit_deadline,
+            reveal_deadline,
+            locked_amount,
+            cliff_ts,
+            agent_spender,
+            epoch_duration_secs,
+            epoch_spend_cap,
+        )?,
     }
     Ok(ctx.out)
 }
@@ -1584,6 +1606,167 @@ fn update_treasury_agent(
     tv.agent_spender = new_agent_spender;
     tv.epoch_spend_cap = new_epoch_spend_cap;
     ctx.store(1, tv.encode());
+    Ok(())
+}
+
+
+/// Atomically create a fair-launch ForwardLaunch auction PDA + escrows AND a 365-day 0% TGE
+/// keyless TreasuryVault PDA + vault in a single instruction, locking 100% of non-auction supply.
+///
+/// Security invariants enforced on-chain:
+/// - Protocol must not be paused (`config` at index 1).
+/// - Launch mint must be a classic SPL Token mint (`TOKEN_PROGRAM_ID`, never Token-2022)
+///   with revoked `mint_authority` (Custom(51)), revoked `freeze_authority` (Custom(53)),
+///   and non-zero `supply`.
+/// - Day-1 auction supply >= 20% of `mint_supply` (Custom(49)).
+/// - 100% non-auction supply locked atomically: `locked_amount > 0` AND
+///   `sale_supply + locked_amount == mint_supply` (Custom(54) on mismatch), leaving 0 unlocked
+///   tokens in the creator wallet on Day 1.
+/// - Hard 365-day cliff floor: `cliff_ts >= now + MIN_TREASURY_CLIFF_SECS` (Custom(52)), 0% TGE.
+/// - Non-zero `agent_spender`, positive `epoch_duration_secs`, positive `epoch_spend_cap`.
+/// - Creator self-bidding remains forbidden on the created ForwardLaunch auction.
+#[allow(clippy::too_many_arguments)]
+fn create_fair_launch_atomic(
+    ctx: &mut Ctx,
+    sale_supply: u64,
+    max_budget: u64,
+    commit_deadline: i64,
+    reveal_deadline: i64,
+    locked_amount: u64,
+    cliff_ts: i64,
+    agent_spender: Pubkey,
+    epoch_duration_secs: i64,
+    epoch_spend_cap: u64,
+) -> Result<(), Error> {
+    // 0 seller(s,w), 1 config(w), 2 auction(w), 3 vault(w), 4 launch_vault(w),
+    // 5 treasury(w), 6 treasury_vault(w), 7 seller_launch_ata(w),
+    // 8 launch_mint, 9 usdc_mint, 10 token_program, 11 system_program
+    let seller = ctx.signer(0)?;
+    ctx.writable(0)?;
+    require_not_paused(ctx)?;
+    ctx.writable(2)?;
+    ctx.writable(3)?;
+    ctx.writable(4)?;
+    ctx.writable(5)?;
+    ctx.writable(6)?;
+    ctx.writable(7)?;
+
+    let cancel_after = check_deadlines(ctx.now, commit_deadline, reveal_deadline)?;
+    if sale_supply == 0 || max_budget == 0 || locked_amount == 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if ctx.now < 0 {
+        return Err(Error::InvalidCliff);
+    }
+    let min_cliff = ctx.now.checked_add(MIN_TREASURY_CLIFF_SECS).ok_or(Error::Overflow)?;
+    if cliff_ts < min_cliff {
+        return Err(Error::CliffTooShort);
+    }
+    if agent_spender == ZERO_KEY {
+        return Err(Error::InvalidKey);
+    }
+    if epoch_duration_secs <= 0 {
+        return Err(Error::InvalidEpochDuration);
+    }
+    if epoch_spend_cap == 0 {
+        return Err(Error::InvalidCaps);
+    }
+
+    ctx.usdc_mint(9)?;
+    ctx.token_program(10)?;
+    ctx.system_program(11)?;
+
+    let launch_mint_acc = ctx.get(8)?;
+    let launch_mint = launch_mint_acc.key;
+    if launch_mint == circle_devnet_usdc_mint() {
+        return Err(Error::InvalidMint);
+    }
+    // Classic SPL Token only, revoked mint & freeze authority, non-zero supply, >= 20% Day-1 auction supply.
+    let mint_supply = check_fair_launch_mint(launch_mint_acc, sale_supply)?;
+    // Strict 100% non-auction supply lock: sale_supply + locked_amount MUST equal total on-chain mint_supply.
+    let allocated = sale_supply.checked_add(locked_amount).ok_or(Error::Overflow)?;
+    if allocated != mint_supply {
+        return Err(Error::FullSupplyNotLocked);
+    }
+
+    let src = ctx.token_account(7, &launch_mint, Some(&seller))?;
+    if src.amount < mint_supply {
+        return Err(Error::InsufficientFunds);
+    }
+
+    let id = next_auction_id(ctx)?;
+    let id_le = id.to_le_bytes();
+
+    // Create ForwardLaunch Auction PDA + USDC vault + Launch token vault
+    let auction_bump = ctx.fresh_pda(2, &[SEED_AUCTION, &id_le])?;
+    let auction_key = ctx.get(2)?.key;
+    ctx.create(2, vec![SEED_AUCTION.to_vec(), id_le.to_vec()], auction_bump, AUCTION_LEN, None);
+    let vault_bump = create_vault(ctx, 3, SEED_VAULT, id, circle_devnet_usdc_mint(), auction_key)?;
+    create_vault(ctx, 4, SEED_LAUNCH_VAULT, id, launch_mint, auction_key)?;
+
+    // Create keyless 365-day TreasuryVault PDA + Treasury token vault
+    let treasury_bump = ctx.fresh_pda(5, &[SEED_TREASURY, &id_le, &launch_mint])?;
+    let treasury_key = ctx.get(5)?.key;
+    let treasury_vault_bump = ctx.fresh_pda(6, &[SEED_TREASURY_VAULT, &id_le, &launch_mint])?;
+    ctx.create(
+        5,
+        vec![SEED_TREASURY.to_vec(), id_le.to_vec(), launch_mint.to_vec()],
+        treasury_bump,
+        TREASURY_LEN,
+        None,
+    );
+    ctx.create(
+        6,
+        vec![SEED_TREASURY_VAULT.to_vec(), id_le.to_vec(), launch_mint.to_vec()],
+        treasury_vault_bump,
+        165,
+        Some((launch_mint, treasury_key)),
+    );
+
+    let src_key = ctx.get(7)?.key;
+    let lv_key = ctx.get(4)?.key;
+    let tv_key = ctx.get(6)?.key;
+    // Atomic transfers: sale_supply -> auction launch_vault, locked_amount -> treasury_vault.
+    // Creator ends with 0 unlocked launch tokens.
+    ctx.out.transfers.push(TokenTransfer {
+        source: src_key,
+        destination: lv_key,
+        authority: TransferAuth::OwnerSigner(seller),
+        amount: sale_supply,
+    });
+    ctx.out.transfers.push(TokenTransfer {
+        source: src_key,
+        destination: tv_key,
+        authority: TransferAuth::OwnerSigner(seller),
+        amount: locked_amount,
+    });
+
+    let mut a = blank_auction(id, Kind::ForwardLaunch, seller, auction_bump, vault_bump);
+    a.launch_mint = launch_mint;
+    a.max_budget = max_budget;
+    a.sale_supply = sale_supply;
+    a.commit_deadline = commit_deadline;
+    a.reveal_deadline = reveal_deadline;
+    a.cancel_after = cancel_after;
+    ctx.store(2, a.encode());
+
+    let tv = TreasuryVault {
+        auction_id: id,
+        mint: launch_mint,
+        owner_authority: seller,
+        agent_spender,
+        locked_amount,
+        cliff_ts,
+        created_at: ctx.now,
+        epoch_duration_secs,
+        epoch_spend_cap,
+        current_epoch_index: 0,
+        current_epoch_spent: 0,
+        total_spent: 0,
+        bump: treasury_bump,
+        vault_bump: treasury_vault_bump,
+    };
+    ctx.store(5, tv.encode());
     Ok(())
 }
 

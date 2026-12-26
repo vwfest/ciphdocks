@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.aap .lp-proof-head { flex-wrap: wrap; }
+.landing .aap-copy { color: #a8b5c7; font-size: 14px; line-height: 1.75; max-width: 1000px; }
+.app.app .landing a.aap-link { color: #5af5b1; font-size: 12px; overflow-wrap: anywhere; }
+.app.app .landing a.aap-link:hover { text-decoration: underline; }
+.aap-addresses, .aap-state { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 22px 0 0; }
+.aap-addresses > div, .aap-state > div { min-width: 0; padding: 13px 15px; border: 1px solid #223047; border-radius: 11px; background: #0e1623; }
+.aap dt { color: #94a3b8; font-size: 11px; }
+.aap dd { margin: 5px 0 0; color: #e2e8f0; font-size: 13px; overflow-wrap: anywhere; }
+.aap-attacks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.aap-attack { display: flex; flex-direction: column; min-width: 0; padding: 20px; border: 1px solid #223047; border-radius: 13px; background: #0e1623; }
+.landing .aap-attack h4 { font-size: 16px; margin-bottom: 10px; }
+.landing .aap-attack p { color: #a8b5c7; font-size: 13px; line-height: 1.65; flex: 1; }
+.aap-attack dl { margin: 16px 0; padding: 12px 0 0; border-top: 1px solid #223047; }
+.aap-attack dl > div { display: flex; justify-content: space-between; gap: 12px; margin: 6px 0; }
+.aap-attack dd { margin: 0; text-align: right; font-size: 12px; }
+.aap .aap-error { color: #fbbf77; }
+.aap-balances { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.aap-balances > div { display: flex; flex-direction: column; gap: 8px; padding: 20px; border: 1px solid rgba(20,241,149,.2); border-radius: 13px; background: rgba(20,241,149,.04); min-width: 0; }
+.aap-balances span { color: #a8b5c7; font-size: 12px; }
+.aap-balances strong { color: #f1f5f9; font-size: clamp(26px, 3vw, 36px); letter-spacing: -.04em; }
+.aap-balances small { color: #94a3b8; font-size: 11px; overflow-wrap: anywhere; }
+.landing .aap-subhead { margin-top: 22px; color: #cbd5e1; font-size: 13px; font-weight: 600; }
+.aap-state { margin-top: 10px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.aap-details { margin-top: 20px; border-top: 1px solid #223047; padding-top: 16px; font-size: 13px; }
+.aap-details summary { cursor: pointer; color: #cbd5e1; }
+.aap-details ul { list-style: none; padding: 0; margin: 14px 0 0; display: grid; gap: 12px; }
+.aap-details li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.aap-command { margin: 0; padding: 16px; border: 1px solid #223047; border-radius: 11px; background: #070b12; color: #e2e8f0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.aap-agent-wrap { margin-top: 28px; border-radius: 20px; }
+.aap-agent-wrap .aap { padding: 40px 24px; }
+@media (max-width: 800px) {
+  .aap-addresses { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .aap-attacks { grid-template-columns: 1fr; }
+  .aap-state { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .aap-balances, .aap-state { grid-template-columns: 1fr; }
+  .aap .lp-proof-panel { padding: 16px; }
+  .aap-agent-wrap .aap { padding: 28px 12px; }
+}

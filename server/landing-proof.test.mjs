@@ -78,3 +78,6 @@ test("landing proof decodes Auction #3 clearing and the 365-day TreasuryVault #3
   assert.equal(auction.clearingPrice, 5000n);
   assert.deepEqual(auction.bidders, ["BRJTNYciRnuhpEFSiLPNDXXhtKAazjViEB3rFaeCvy8o"]);
 });
+
+// The root test command lists files explicitly; include the adversarial demo tests here.
+import "./adversarial-demo.test.mjs";

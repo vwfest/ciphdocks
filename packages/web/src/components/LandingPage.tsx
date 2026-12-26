@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   LANDING_MINT,
   LANDING_PROGRAM_ID,
@@ -14,6 +14,7 @@ export type LandingDestination = "launches" | "create" | "commitments" | "agents
 interface Props {
   onNavigate: (destination: LandingDestination) => void;
   swapEnabled: boolean;
+  adversarialProof?: ReactNode;
 }
 
 type IconName = "seal" | "lock" | "code" | "check" | "arrow" | "layers" | "users" | "wallet";
@@ -163,7 +164,7 @@ const faqs = [
   { q: "How does CiphDocks approach post-quantum security?", a: "CiphDocks uses no custom post-quantum crypto. It relies on Solana's native signature verification and is designed for Solana's native post-quantum upgrade, targeted for Q1 2027. Existing authorities would still need to migrate to post-quantum keys." },
 ];
 
-export function LandingPage({ onNavigate, swapEnabled }: Props) {
+export function LandingPage({ onNavigate, swapEnabled, adversarialProof }: Props) {
   const [proof, setProof] = useState<LandingProof | null>(null);
   const [status, setStatus] = useState<"loading" | "loaded" | "unavailable">("loading");
   const [attempt, setAttempt] = useState(0);
@@ -295,6 +296,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
               <button type="button" onClick={() => scrollToSection("lp-how")}>How it works <span aria-hidden="true">↓</span></button>
               <button type="button" onClick={() => scrollToSection("lp-guide")}>Find your way around <span aria-hidden="true">↓</span></button>
               <button type="button" onClick={() => scrollToSection("lp-proof")}>On-chain proof <span aria-hidden="true">↓</span></button>
+              {adversarialProof && <button type="button" onClick={() => scrollToSection("lp-agent-proof")}>AI-agent proof <span aria-hidden="true">↓</span></button>}
             </div>
           </div>
         </div>
@@ -553,6 +555,8 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
           </div>
         </div>
       </section>
+
+      {adversarialProof}
 
       <section className="lp-section lp-container" id="lp-glossary" aria-labelledby="lp-glossary-title">
         <div className="lp-heading">

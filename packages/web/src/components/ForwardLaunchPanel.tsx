@@ -31,11 +31,13 @@ import {
   bytesToHex,
   canWalletBidOnLaunch,
   computeSolanaBidCommitment,
+  computeSubmissionCliffTs,
   createWithSeedAddress,
   deriveLaunchPhase,
   devnetAddressExplorerUrl,
   devnetTxExplorerUrl,
   fetchBidAccountExists,
+  fetchDevnetClockUnixTs,
   fetchDevnetProgramState,
   fetchLiveConfigPda,
   fetchSplMintAndBalance,
@@ -677,7 +679,7 @@ export function ForwardLaunchPanel({
     const treasuryLock: ReviewSummary["treasuryLock"] = {
       lockedAmountBase: lockedBase,
       lockedAmountFormatted: formatBaseUnits(lockedBase, mintInspection.mint.decimals),
-      cliffTs: nowUnix + cliffDays * 86_400n,
+      cliffTs: computeSubmissionCliffTs(cliffDays, nowUnix, null),
       cliffDays,
       agentSpender: trimmedAgent,
       epochDurationSecs: 86_400n,
@@ -726,6 +728,12 @@ export function ForwardLaunchPanel({
         setActionError("Atomic full-supply treasury lock configuration is required.");
         return;
       }
+      const chainNowSec = await fetchDevnetClockUnixTs();
+      const submissionCliffTs = computeSubmissionCliffTs(
+        reviewSummary.treasuryLock.cliffDays,
+        BigInt(Math.floor(Date.now() / 1000)),
+        chainNowSec,
+      );
       const ixs: SolanaInstruction[] = [buildSetComputeUnitLimitIx(300_000)];
       if (liveNeedsInit) {
         ixs.push(
@@ -746,7 +754,7 @@ export function ForwardLaunchPanel({
           commitDeadline: reviewSummary.commitDeadline,
           revealDeadline: reviewSummary.revealDeadline,
           lockedAmount: reviewSummary.treasuryLock.lockedAmountBase,
-          cliffTs: reviewSummary.treasuryLock.cliffTs,
+          cliffTs: submissionCliffTs,
           agentSpender: reviewSummary.treasuryLock.agentSpender,
           epochDurationSecs: reviewSummary.treasuryLock.epochDurationSecs,
           epochSpendCap: reviewSummary.treasuryLock.epochSpendCapBase,
@@ -1562,12 +1570,12 @@ export function ForwardLaunchPanel({
           <div className="quote-box" style={{ display: "grid", gap: 8 }}>
             <div className="row between wrap gap">
               <strong>Atomic Full-Supply Lock &amp; 365-Day Keyless AI-Agent Treasury</strong>
-              <span className="badge ok">100% Non-Auction Supply Locked · 0% Creator TGE</span>
+              <span className="badge ok">100% Non-Auction Supply Locked · 0% Upfront Creator Unlock</span>
             </div>
             <div className="grid-2">
               <label className="field">
-                <span>Unlocked Creator Supply (Enforced On-Chain)</span>
-                <input type="text" value="0 (100% non-auction supply locked atomically)" disabled />
+                <span>Unlocked Creator Supply at Launch (unsold/cancelled auction tokens return on settle_creator)</span>
+                <input type="text" value="0 at launch (100% non-auction supply locked atomically)" disabled />
               </label>
               <label className="field">
                 <span>Locked Dev / Agent Treasury Tokens (auto: total supply − auction supply)</span>

@@ -1194,3 +1194,30 @@ test("describeTreasuryStatus returns clean plain-English copy for missing, locke
   assert.equal(postCliff.state, "post_cliff_capped");
   assert.equal(postCliff.badgeTone, "ok");
 });
+
+test("computeSubmissionCliffTs uses max(localNow, chainNow) + buffer so 365d launches survive signing delay", () => {
+  const localNow = 1_800_000_000n;
+
+  // 1. Default 365-day launch with null chainNow falls back to localNow + 120s buffer
+  const fallback = S.computeSubmissionCliffTs(365n, localNow, null);
+  assert.equal(fallback, localNow + S.MIN_TREASURY_CLIFF_SECS + 120n);
+  // Even after a 90s wallet-signing delay, cliffTs >= executionNow + MIN_TREASURY_CLIFF_SECS
+  assert.ok(fallback >= localNow + 90n + S.MIN_TREASURY_CLIFF_SECS);
+
+  // 2. Faster Devnet chain clock (ahead by 45s) dominates localNow
+  const fasterChain = localNow + 45n;
+  const fromChain = S.computeSubmissionCliffTs(365n, localNow, fasterChain);
+  assert.equal(fromChain, fasterChain + S.MIN_TREASURY_CLIFF_SECS + 120n);
+  assert.ok(fromChain >= fasterChain + 120n + S.MIN_TREASURY_CLIFF_SECS);
+
+  // 3. Slower Devnet chain clock (behind by 30s) uses localNow
+  const slowerChain = localNow - 30n;
+  const fromLocal = S.computeSubmissionCliffTs(365n, localNow, slowerChain);
+  assert.equal(fromLocal, localNow + S.MIN_TREASURY_CLIFF_SECS + 120n);
+
+  // 4. Undefined chainNow and custom buffer work cleanly; invalid inputs throw
+  assert.equal(S.computeSubmissionCliffTs(730n, localNow, undefined, 300n), localNow + 730n * 86_400n + 300n);
+  assert.throws(() => S.computeSubmissionCliffTs(0n, localNow, null), /greater than zero/);
+  assert.throws(() => S.computeSubmissionCliffTs(365n, -1n, null), /negative/);
+  assert.throws(() => S.computeSubmissionCliffTs(365n, localNow, null, -5n), /negative/);
+});

@@ -24,6 +24,8 @@ export const SPL_TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEp
 export const ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 export const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
+export const SYSVAR_CLOCK_PUBKEY = "SysvarC1ock11111111111111111111111111111111";
+export const DEFAULT_CLIFF_SUBMISSION_BUFFER_SECS = 120n;
 
 export const MAX_BIDDERS = 64;
 export const CANCEL_GRACE_SECS = 86_400n;
@@ -647,6 +649,38 @@ export function parseCliffDays(input: string): bigint {
     throw new Error("Cliff duration exceeds i64::MAX.");
   }
   return days;
+}
+
+
+/**
+ * Compute a safe on-chain `cliffTs` for transaction submission so a default 365-day cliff
+ * never fails with Custom(52) CliffTooShort due to review-to-signing delay or clock skew.
+ * Always keeps the on-chain 365-day floor unchanged:
+ *   baseNow = max(localNowSec, chainNowSec ?? 0n)
+ *   cliffTs = baseNow + cliffDays * 86_400n + bufferSecs
+ */
+export function computeSubmissionCliffTs(
+  cliffDays: bigint,
+  localNowSec: bigint,
+  chainNowSec?: bigint | null,
+  bufferSecs = DEFAULT_CLIFF_SUBMISSION_BUFFER_SECS,
+): bigint {
+  if (cliffDays <= 0n) {
+    throw new Error("Cliff days must be greater than zero.");
+  }
+  if (localNowSec < 0n) {
+    throw new Error("Local unix timestamp cannot be negative.");
+  }
+  if (bufferSecs < 0n) {
+    throw new Error("Cliff submission buffer cannot be negative.");
+  }
+  const chainBase = chainNowSec !== undefined && chainNowSec !== null && chainNowSec > 0n ? chainNowSec : 0n;
+  const baseNow = chainBase > localNowSec ? chainBase : localNowSec;
+  const cliffTs = baseNow + cliffDays * 86_400n + bufferSecs;
+  if (cliffTs > I64_MAX) {
+    throw new Error("Computed cliff timestamp exceeds i64::MAX.");
+  }
+  return cliffTs;
 }
 
 export function isNonZeroSolanaAddress(address: string): boolean {
@@ -1927,6 +1961,31 @@ export async function fetchSplMintAndBalance(
   }
   const parsed = decodeSplTokenAccount(fromBase64(ataInfo.value.data[0]), ataInfo.value.owner);
   return { mint, ownerAta: ata, ownerBalance: parsed.amount };
+}
+
+
+/**
+ * Fetch Solana Devnet SysvarClock unix_timestamp (i64 LE at byte offset 32).
+ * Returns null safely if RPC is unreachable or account data is unavailable.
+ */
+export async function fetchDevnetClockUnixTs(
+  rpcUrl = SOLANA_DEVNET_RPC,
+): Promise<bigint | null> {
+  try {
+    const info = await devnetRpc<{ value: { data: [string, string] } | null }>(
+      "getAccountInfo",
+      [SYSVAR_CLOCK_PUBKEY, { encoding: "base64", commitment: "confirmed" }],
+      rpcUrl,
+    );
+    const b64 = info?.value?.data?.[0];
+    if (typeof b64 !== "string") return null;
+    const raw = fromBase64(b64);
+    if (raw.length < 40) return null;
+    const ts = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigInt64(32, true);
+    return ts > 0n ? ts : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function getLatestDevnetBlockhash(rpcUrl = SOLANA_DEVNET_RPC): Promise<string> {

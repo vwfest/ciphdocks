@@ -133,6 +133,36 @@ const guide: {
   },
 ];
 
+const lockedRules = [
+  { title: ">=20% Day-1 circulating supply", body: "Offer at least one fifth of the token supply to everyone through the fair auction." },
+  { title: "0% TGE team unlock · hard 365-day cliff", body: "Team and treasury tokens stay in a keyless on-chain vault (PDA). Nothing in that vault unlocks at the token generation event (TGE)." },
+  { title: "Revoked mint & freeze authority", body: "No one can create additional tokens or freeze holders' token accounts." },
+  { title: "Native Rust SBF on Solana", body: "Solana runs the auction, settlement, and treasury rules directly, with zero off-chain crutches." },
+  { title: "Ready for Solana's native Q1 2027 upgrade", body: "No custom post-quantum crypto; CiphDocks is designed to use Solana's native post-quantum signatures." },
+];
+
+const launcherOptions = [
+  { title: "Day-1 auction supply: 20% to 100%", body: "Choose how much of your token to sell in the opening auction." },
+  { title: "Lock duration: 365+ days", body: "Use the one-year minimum or lock treasury tokens for longer." },
+  { title: "Custom auction windows", body: "Set separate deadlines for submitting sealed bids and revealing them." },
+  { title: "Optional AI agent treasury", body: "Assign an agent wallet and set a spending cap for each period, such as 24 hours. Every agent transaction counts toward that cap." },
+  { title: "Or a pure fair launch", body: "Run an auction without assigning an AI agent. To keep any retained team tokens locked, create a treasury vault for them." },
+];
+
+const glossary = [
+  { term: "Keyless On-Chain Vault (PDA)", definition: "A program-derived address is a Solana account controlled by program rules rather than a person's private key. It releases tokens only when those rules allow it." },
+  { term: "Sealed-Bid Commit-Reveal Auction", definition: "Bidders first submit a hidden, hashed version of their bid. After bidding closes, they reveal their bids, and all winners pay the same clearing price." },
+  { term: "Day-1 Fair-Launch Floor & 365-Day Cliff", definition: "At least 20% of supply is offered in the first auction. Tokens placed in the treasury vault cannot move until at least 365 days have passed." },
+  { term: "Spend-Capped AI Agent Treasury", definition: "An optional vault that lets an AI agent spend a limited amount in each time period after the cliff. The Solana program rejects spending above that limit." },
+];
+
+const faqs = [
+  { q: "Can a founder or AI agent pull locked tokens early?", a: "The program rejects withdrawals by both the treasury owner and the AI agent before the vault's cliff. After the cliff, the agent can spend only within its cap, while the owner can withdraw remaining tokens. These rules apply to tokens actually locked in a TreasuryVault; check the vault for each launch." },
+  { q: "Do I need to connect a wallet just to verify on-chain proofs?", a: "No. The live proof section reads public Solana Devnet accounts automatically, and you can open the same accounts on Solscan without connecting a wallet. You only need a wallet to sign a transaction, such as creating a launch, bidding, or claiming." },
+  { q: "Is CiphDocks on Solana Mainnet right now?", a: "No. CiphDocks is Devnet / Testnet only, experimental, and unaudited. Use test funds only." },
+  { q: "How does CiphDocks approach post-quantum security?", a: "CiphDocks uses no custom post-quantum crypto. It relies on Solana's native signature verification and is designed for Solana's native post-quantum upgrade, targeted for Q1 2027. Existing authorities would still need to migrate to post-quantum keys." },
+];
+
 export function LandingPage({ onNavigate, swapEnabled }: Props) {
   const [proof, setProof] = useState<LandingProof | null>(null);
   const [status, setStatus] = useState<"loading" | "loaded" | "unavailable">("loading");
@@ -291,10 +321,85 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
         </ol>
       </section>
 
+      <section className="lp-section lp-container" id="lp-launchers" aria-labelledby="lp-launchers-title">
+        <div className="lp-heading">
+          <div className="lp-kicker">02 / LAUNCH RULES &amp; OPTIONS</div>
+          <h2 id="lp-launchers-title">Built for Launchers: Hard Anti-Rug Floor, Flexible Options on Top</h2>
+          <p>Every fair launch starts with the same protections. Launchers choose how to run the auction and manage their treasury above that floor.</p>
+        </div>
+        <div className="lp-compare">
+          <div className="lp-compare-col lp-compare-locked">
+            <div className="lp-compare-head">
+              <span className="lp-guide-icon lp-emerald"><Icon name="lock" size={22} /></span>
+              <h3>Locked On-Chain (Cannot Be Bypassed)</h3>
+            </div>
+            <ul>
+              {lockedRules.map((item) => (
+                <li key={item.title}>
+                  <Icon name="check" size={18} />
+                  <div><strong>{item.title}</strong><p>{item.body}</p></div>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="lp-compare-col lp-compare-options">
+            <div className="lp-compare-head">
+              <span className="lp-guide-icon lp-violet"><Icon name="layers" size={22} /></span>
+              <h3>Configurable by Launchers</h3>
+            </div>
+            <ul>
+              {launcherOptions.map((item) => (
+                <li key={item.title}>
+                  <Icon name="arrow" size={18} />
+                  <div><strong>{item.title}</strong><p>{item.body}</p></div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+        <p className="lp-info-note">
+          These locked rules describe the full fair-launch standard. The currently deployed Devnet program has the limitations listed in the{" "}
+          <button type="button" className="lp-inline-btn" onClick={() => scrollToSection("lp-proof")}>on-chain proof section</button>, and the Devnet program is still upgradeable.
+        </p>
+
+        <div className="lp-audience-grid">
+          <article className="lp-audience">
+            <div className="lp-kicker">FOR BUILDERS &amp; LAUNCHERS</div>
+            <h3>Launch fairly, then choose your settings</h3>
+            <p>Meet the anti-rug floor, and customize everything above it to fit your project.</p>
+            <ol>
+              <li><strong>Prepare your token.</strong> Create a classic SPL token, revoke its mint and freeze authority, and choose an auction share between 20% and 100%.</li>
+              <li><strong>Set your auction schedule.</strong> In Launches, open Create Launch (Devnet) and choose when bidding closes and when the reveal window ends.</li>
+              <li><strong>Add an AI agent only if you need one.</strong> Enter the tokens to lock, choose 365 days or longer, add the agent's wallet, and set its 24-hour spending cap. Leave the agent wallet empty for a launch without an agent.</li>
+              <li><strong>Review and sign.</strong> Check the allocation preview, then approve the transaction with your Devnet wallet.</li>
+            </ol>
+            <button type="button" className="lp-btn lp-btn-primary" onClick={() => onNavigate("create")}>
+              Create a Devnet Launch <Icon name="arrow" size={18} />
+            </button>
+          </article>
+
+          <article className="lp-audience">
+            <div className="lp-kicker lp-kicker-violet">FOR BUYERS, COMMUNITY &amp; VERIFIERS</div>
+            <h3>Check every launch yourself, without a wallet</h3>
+            <p>Sealed bids hide your price from snipers and bots while bidding is open, so they cannot see your bid and jump ahead of it. Reveals begin only after bidding closes, and every winner pays the same clearing price.</p>
+            <ol>
+              <li><strong>Open the auction on Solscan Devnet.</strong> Compare the tokens offered in the auction with the token's total supply to confirm at least 20% was offered.</li>
+              <li><strong>Check the keyless vault.</strong> Confirm the TreasuryVault account is owned by the CiphDocks program and matches the auction and token. Compare its creation time and unlock time to verify a cliff of at least 365 days.</li>
+              <li><strong>Check the token mint.</strong> Confirm both <code>mintAuthority</code> and <code>freezeAuthority</code> are empty or disabled.</li>
+            </ol>
+            <div className="lp-verify-links">
+              <a href={solscanAccount(PROOF_ACCOUNTS[2].address)} target="_blank" rel="noreferrer">Auction #2 on Solscan ↗</a>
+              <a href={solscanAccount(PROOF_ACCOUNTS[3].address)} target="_blank" rel="noreferrer">Treasury vault on Solscan ↗</a>
+              <a href={solscanAccount(LANDING_MINT)} target="_blank" rel="noreferrer">Token mint on Solscan ↗</a>
+            </div>
+          </article>
+        </div>
+      </section>
+
       <section className="lp-section lp-container" id="lp-guide" aria-labelledby="lp-guide-title">
         <div className="lp-heading-row">
           <div className="lp-heading">
-            <div className="lp-kicker">02 / APP GUIDE</div>
+            <div className="lp-kicker">03 / APP GUIDE</div>
             <h2 id="lp-guide-title">How to Get Around the App</h2>
             <p>Browse without a wallet. When you're ready to transact, connect Phantom or Solflare on Solana Devnet.</p>
           </div>
@@ -348,7 +453,7 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
 
       <section className="lp-section lp-container" id="lp-proof" aria-labelledby="lp-proof-title">
         <div className="lp-heading">
-          <div className="lp-kicker">03 / ON-CHAIN GUARANTEES</div>
+          <div className="lp-kicker">04 / ON-CHAIN GUARANTEES</div>
           <h2 id="lp-proof-title">Rules you can read.<br /><span>Accounts anyone can verify.</span></h2>
           <p>Auctions, escrow, and treasury limits execute on Solana. This page reads the accounts directly from Solana Devnet.</p>
         </div>
@@ -445,6 +550,39 @@ export function LandingPage({ onNavigate, swapEnabled }: Props) {
           <div>
             <h3>Zero Custom Post-Quantum Crypto</h3>
             <p>CiphDocks relies on Solana's native signature verification and standard 32-byte authorities. It is designed to adopt Solana's native post-quantum upgrade, targeted for Q1 2027, without adding custom verification code or bloating compute units.</p>
+          </div>
+        </div>
+      </section>
+
+      <section className="lp-section lp-container" id="lp-glossary" aria-labelledby="lp-glossary-title">
+        <div className="lp-heading">
+          <div className="lp-kicker">05 / GLOSSARY</div>
+          <h2 id="lp-glossary-title">Key Terms in 10 Seconds</h2>
+        </div>
+        <dl className="lp-glossary">
+          {glossary.map((item) => (
+            <div key={item.term}>
+              <dt>{item.term}</dt>
+              <dd>{item.definition}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+
+      <section className="lp-section lp-container" id="lp-faq" aria-labelledby="lp-faq-title">
+        <div className="lp-faq-layout">
+          <div className="lp-heading">
+            <div className="lp-kicker">06 / FAQ</div>
+            <h2 id="lp-faq-title">Frequently Asked Questions</h2>
+            <p>Quick answers for launchers, bidders, and anyone reviewing the project.</p>
+          </div>
+          <div className="lp-faq">
+            {faqs.map((item) => (
+              <details key={item.q}>
+                <summary>{item.q}<span aria-hidden="true">+</span></summary>
+                <p>{item.a}</p>
+              </details>
+            ))}
           </div>
         </div>
       </section>

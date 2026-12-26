@@ -377,3 +377,69 @@ test("HTTP: plain / has zero Live Tour text", async () => {
   assert.equal(r.status, 200);
   assert.doesNotMatch(r.body, /Live Tour/i);
 });
+
+test("chain-specific amount limits: Base accepts 18-decimal amounts above u64; Solana rejects u64 overflow", async () => {
+  let calls = 0;
+  const noNet = async () => { calls++; throw new Error("offline"); };
+  for (const amount of ["0.01", "20", "25"]) {
+    const q = await getSwapQuote({ chain: "base", fromToken: "ETH", toToken: "USDC", amount }, { fetchImpl: noNet });
+    assert.equal(q.amountIn, parseAmountToBaseUnits(amount, 18, "base").toString());
+    assert.equal(q.amountInFormatted, amount);
+    assert.ok(BigInt(q.outAmount) > 0n);
+  }
+  const q25 = await getSwapQuote({ chain: "base", fromToken: "ETH", toToken: "USDC", amount: "25" }, { fetchImpl: noNet });
+  assert.equal(q25.amountIn, "25000000000000000000");
+  assert.equal(q25.outAmountFormatted, "79760");
+
+  for (const fromToken of ["DAI", "AERO"]) {
+    const q = await getSwapQuote({ chain: "base", fromToken, toToken: "USDC", amount: "100" }, { fetchImpl: noNet });
+    assert.equal(q.amountIn, (100n * 10n ** 18n).toString());
+  }
+
+  assert.equal(parseAmountToBaseUnits("1000000000000", 18, "base"), 10n ** 30n);
+  await rejects(() => getSwapQuote({ chain: "base", fromToken: "ETH", toToken: "USDC", amount: "1000000000000.000000000000000001" }, { fetchImpl: noNet }), "amount_overflow");
+  await rejects(() => getSwapQuote({ chain: "base", fromToken: "ETH", toToken: "USDC", amount: "0.0000000000000000001" }, { fetchImpl: noNet }), "amount_precision_exceeds_decimals");
+  assert.equal(calls, 0);
+
+  assert.equal(parseAmountToBaseUnits("18446744073.709551615", 9, "solana"), (1n << 64n) - 1n);
+  for (const amount of ["18446744073.709551616", "18446744074", "999999999999999999999999999999"]) {
+    await assert.rejects(
+      () => getSwapQuote({ chain: "solana", fromToken: "SOL", toToken: "USDC", amount }, { fetchImpl: noNet }),
+      (e) => e instanceof SwapError && e.status === 400 && e.code === "amount_overflow",
+    );
+  }
+  assert.equal(calls, 0, "invalid Solana amounts must be rejected before contacting upstream");
+  await rejects(() => getSwapQuote({ chain: "stellar", fromToken: "XLM", toToken: "USDC", amount: "1844674407370.9551616" }, { fetchImpl: noNet }), "amount_overflow");
+});
+
+test("swap defaults and amount presets use honest token units", async () => {
+  const { DEFAULT_PAIR, DEFAULT_AMOUNT, amountPresets } = await import("../packages/web/src/dex/amounts.ts");
+  assert.deepEqual(DEFAULT_AMOUNT, { base: "0.01", solana: "0.1", stellar: "10" });
+  const noNet = async () => { throw new Error("offline"); };
+  for (const chain of ["base", "solana", "stellar"]) {
+    const [fromToken, toToken] = DEFAULT_PAIR[chain];
+    const q = await getSwapQuote({ chain, fromToken, toToken, amount: DEFAULT_AMOUNT[chain] }, { fetchImpl: noNet });
+    assert.equal(q.amountInFormatted, DEFAULT_AMOUNT[chain]);
+
+    for (const t of registrySnapshot()[chain]) {
+      const presets = amountPresets(chain, t.id, t.symbol);
+      assert.equal(presets.length, 3);
+      const usd = ["USDC", "USDT", "DAI"].includes(t.symbol);
+      for (const p of presets) {
+        assert.equal(p.label, usd ? "$" + p.value : p.value + " " + t.symbol);
+        assert.ok(parseAmountToBaseUnits(p.value, t.decimals, chain) > 0n);
+      }
+    }
+    assert.deepEqual(amountPresets(chain, "__custom__", "USDC"), []);
+  }
+  assert.deepEqual(amountPresets("base", "ETH", "ETH").map((p) => p.label), ["0.01 ETH", "0.05 ETH", "0.1 ETH"]);
+  assert.deepEqual(amountPresets("solana", "SOL", "SOL").map((p) => p.label), ["0.1 SOL", "0.5 SOL", "1 SOL"]);
+});
+
+test("testnet contract deployment notice is excluded from the mainnet Swap tab", async () => {
+  const fs = await import("node:fs");
+  const app = fs.readFileSync(path.join(root, "packages/web/src/App.tsx"), "utf8");
+  const uses = app.split("\n").filter((line) => line.includes("<DeploymentBanner"));
+  assert.equal(uses.length, 1);
+  assert.match(uses[0], /\(tab === "launches" \|\| tab === "agents"\) && <DeploymentBanner/);
+});

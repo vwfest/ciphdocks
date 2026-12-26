@@ -160,7 +160,8 @@ export function App() {
           </div>
         </div>
 
-        {tab !== "swap" && <DeploymentBanner chain={chain} />}
+        {/* Contract deployment notices apply only to the testnet tabs. */}
+        {(tab === "launches" || tab === "agents") && <DeploymentBanner chain={chain} />}
 
         {tab === "launches" && (
           <div id="panel-launches" role="tabpanel" aria-labelledby="tab-launches" className="two-col">

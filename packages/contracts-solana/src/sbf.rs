@@ -174,6 +174,40 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
         let before = [(t.source, before_src), (t.destination, before_dst)];
         verify_deltas(&before, &after, std::slice::from_ref(t)).map_err(to_program_error)?;
     }
+
+    // External CPIs (e.g., pinned Raydium CPMM initialize signed by keyless lp_authority PDA).
+    for cpi in &out.external_cpis {
+        let target_pid = Pubkey::new_from_array(cpi.program_id);
+        let metas: Vec<AccountMeta> = cpi
+            .accounts
+            .iter()
+            .map(|m| {
+                let k = Pubkey::new_from_array(m.key);
+                if m.is_writable {
+                    AccountMeta::new(k, m.is_signer)
+                } else {
+                    AccountMeta::new_readonly(k, m.is_signer)
+                }
+            })
+            .collect();
+        let mut infos: Vec<AccountInfo> = Vec::with_capacity(cpi.accounts.len() + 1);
+        for m in &cpi.accounts {
+            infos.push(find(&m.key)?.clone());
+        }
+        infos.push(find(&cpi.program_id)?.clone());
+        let b = [cpi.signer_bump];
+        let mut seed_refs: Vec<&[u8]> = cpi.signer_seeds.iter().map(|s| s.as_slice()).collect();
+        seed_refs.push(&b);
+        invoke_signed(
+            &SolInstruction {
+                program_id: target_pid,
+                accounts: metas,
+                data: cpi.data.clone(),
+            },
+            &infos,
+            &[&seed_refs],
+        )?;
+    }
     Ok(())
 }
 

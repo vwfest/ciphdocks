@@ -8,6 +8,8 @@ pub type Pubkey = [u8; 32];
 pub const CONFIG_LEN: usize = 1 + 1 + 32 + 32 + 8 + 8 + 1; // 83
 pub const AUCTION_LEN: usize = 185 + 1 + 1 + 32 * 64; // 2235, V1 layout (live Devnet Auctions #3 & #4)
 pub const AUCTION_LEN_V2: usize = AUCTION_LEN + 8; // 2243, V2 layout (+ trailing u64 min_raise_quote_amount)
+pub const AUCTION_LEN_V3: usize = AUCTION_LEN_V2 + 2; // 2245, V3 layout (+ trailing u16 lp_quote_bps)
+pub const LP_RESERVE_LEN: usize = 1 + 8 + 32 + 32 + 8 + 2 + 1 + 1 + 32 + 8 + 8 + 1 + 1 + 1 + 1; // 137
 pub const BID_LEN: usize = 1 + 8 + 32 + 32 + 8 + 1 + 8 + 8 + 8 + 1 + 1; // 108
 pub const CREDIT_LEN: usize = 1 + 8 + 32 + 32 + 8 + 1; // 82
 pub const AGENT_LEN: usize = 1 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 32 + 1 + 8 + 25 * 16 + 1; // 567
@@ -19,6 +21,7 @@ pub const TAG_BID: u8 = 3;
 pub const TAG_CREDIT: u8 = 4;
 pub const TAG_AGENT: u8 = 5;
 pub const TAG_TREASURY: u8 = 6;
+pub const TAG_LP_RESERVE: u8 = 7;
 
 pub struct Reader<'a> {
     b: &'a [u8],
@@ -47,6 +50,10 @@ impl<'a> Reader<'a> {
             1 => Ok(true),
             _ => Err(Error::InvalidAccountData),
         }
+    }
+    pub fn u16(&mut self) -> Result<u16, Error> {
+        let s = self.take(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
     }
     pub fn u32(&mut self) -> Result<u32, Error> {
         let s = self.take(4)?;
@@ -82,6 +89,9 @@ impl Writer {
     }
     pub fn bool(&mut self, v: bool) {
         self.b.push(if v { 1 } else { 0 });
+    }
+    pub fn u16(&mut self, v: u16) {
+        self.b.extend_from_slice(&v.to_le_bytes());
     }
     pub fn u32(&mut self, v: u32) {
         self.b.extend_from_slice(&v.to_le_bytes());
@@ -174,8 +184,12 @@ pub struct Auction {
     pub bidders: Vec<Pubkey>,
     /// Minimum USDC quote raise required for ForwardLaunch graduation (0 = no floor).
     pub min_raise_quote_amount: u64,
-    /// True for 2243-byte V2 accounts; false for legacy 2235-byte V1 accounts (preserves exact byte length on re-encode).
+    /// Basis points (0..=10000) of raised USDC earmarked for Raydium CPMM Auto-LP (0 = no auto-LP).
+    pub lp_quote_bps: u16,
+    /// True for >=2243-byte V2/V3 accounts; false for legacy 2235-byte V1 accounts (preserves exact byte length on re-encode).
     pub layout_v2: bool,
+    /// True for 2245-byte V3 accounts carrying trailing u16 lp_quote_bps.
+    pub layout_v3: bool,
 }
 
 pub const ZERO_KEY: Pubkey = [0u8; 32];
@@ -208,16 +222,21 @@ impl Auction {
             let k = self.bidders.get(i).copied().unwrap_or(ZERO_KEY);
             w.key(&k);
         }
-        if self.layout_v2 {
+        if self.layout_v2 || self.layout_v3 {
             w.u64(self.min_raise_quote_amount);
+        }
+        if self.layout_v3 {
+            w.u16(self.lp_quote_bps);
         }
         w.b
     }
     pub fn decode(d: &[u8]) -> Result<Self, Error> {
-        let layout_v2 = if d.len() == AUCTION_LEN {
-            false
+        let (layout_v2, layout_v3) = if d.len() == AUCTION_LEN {
+            (false, false)
         } else if d.len() == AUCTION_LEN_V2 {
-            true
+            (true, false)
+        } else if d.len() == AUCTION_LEN_V3 {
+            (true, true)
         } else {
             return Err(Error::InvalidAccountData);
         };
@@ -267,7 +286,9 @@ impl Auction {
                 v
             },
             min_raise_quote_amount: if layout_v2 { r.u64()? } else { 0 },
+            lp_quote_bps: if layout_v3 { r.u16()? } else { 0 },
             layout_v2,
+            layout_v3,
         })
     }
 }
@@ -508,6 +529,73 @@ impl TreasuryVault {
 }
 
 /// Instruction set. Tag byte followed by fixed-width little-endian arguments.
+
+/// Program-owned companion account tracking an atomic fair-launch's Raydium CPMM Auto-LP reserve.
+/// LP tokens minted by Raydium CPMM are permanently locked in the ATA of the keyless `lp_authority`
+/// PDA (zero withdrawal instruction exists anywhere in this program).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LpReserve {
+    pub auction_id: u64,
+    pub launch_mint: Pubkey,
+    pub usdc_mint: Pubkey,
+    pub lp_token_amount: u64,
+    pub lp_quote_bps: u16,
+    pub seeded: bool,
+    pub reclaimed: bool,
+    pub pool_state: Pubkey,
+    pub usdc_seeded: u64,
+    pub open_time: u64,
+    pub bump: u8,
+    pub authority_bump: u8,
+    pub token_vault_bump: u8,
+    pub quote_vault_bump: u8,
+}
+
+impl LpReserve {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(TAG_LP_RESERVE);
+        w.u64(self.auction_id);
+        w.key(&self.launch_mint);
+        w.key(&self.usdc_mint);
+        w.u64(self.lp_token_amount);
+        w.u16(self.lp_quote_bps);
+        w.bool(self.seeded);
+        w.bool(self.reclaimed);
+        w.key(&self.pool_state);
+        w.u64(self.usdc_seeded);
+        w.u64(self.open_time);
+        w.u8(self.bump);
+        w.u8(self.authority_bump);
+        w.u8(self.token_vault_bump);
+        w.u8(self.quote_vault_bump);
+        w.b
+    }
+    pub fn decode(d: &[u8]) -> Result<Self, Error> {
+        if d.len() != LP_RESERVE_LEN || d[0] != TAG_LP_RESERVE {
+            return Err(Error::InvalidAccountData);
+        }
+        let mut r = Reader::new(d);
+        r.u8()?;
+        Ok(LpReserve {
+            auction_id: r.u64()?,
+            launch_mint: r.key()?,
+            usdc_mint: r.key()?,
+            lp_token_amount: r.u64()?,
+            lp_quote_bps: r.u16()?,
+            seeded: r.bool()?,
+            reclaimed: r.bool()?,
+            pool_state: r.key()?,
+            usdc_seeded: r.u64()?,
+            open_time: r.u64()?,
+            bump: r.u8()?,
+            authority_bump: r.u8()?,
+            token_vault_bump: r.u8()?,
+            quote_vault_bump: r.u8()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Instruction {
     /// payer(s,w), config(w, PDA ["config"]), usdc_mint, token_program, system_program; args: pause_authority
@@ -577,6 +665,32 @@ pub enum Instruction {
         epoch_duration_secs: i64,
         epoch_spend_cap: u64,
         min_raise_quote_amount: u64,
+    },
+    /// seller(s,w), config(w), auction(w), vault(w), launch_vault(w), treasury(w), treasury_vault(w),
+    /// lp_reserve(w), lp_authority, lp_token_vault(w), seller_launch_ata(w), launch_mint, usdc_mint,
+    /// token_program, system_program
+    CreateFairLaunchAtomicWithLp {
+        sale_supply: u64,
+        max_budget: u64,
+        commit_deadline: i64,
+        reveal_deadline: i64,
+        locked_amount: u64,
+        cliff_ts: i64,
+        agent_spender: Pubkey,
+        epoch_duration_secs: i64,
+        epoch_spend_cap: u64,
+        min_raise_quote_amount: u64,
+        lp_reserve_amount: u64,
+        lp_quote_bps: u16,
+    },
+    /// Permissionless single-tx Raydium CPMM CPI Auto-LP seeder (24 accounts).
+    SeedRaydiumCpmmLp {
+        auction_id: u64,
+        open_time: u64,
+    },
+    /// Clean wind-down reclaim of unused LP reserve launch tokens on a Cancelled auction (8 accounts).
+    ReclaimCancelledLpReserve {
+        auction_id: u64,
     },
 }
 
@@ -657,6 +771,27 @@ impl Instruction {
                 epoch_duration_secs: r.i64()?,
                 epoch_spend_cap: r.u64()?,
                 min_raise_quote_amount: if r.done() { 0 } else { r.u64()? },
+            },
+            22 => Instruction::CreateFairLaunchAtomicWithLp {
+                sale_supply: r.u64()?,
+                max_budget: r.u64()?,
+                commit_deadline: r.i64()?,
+                reveal_deadline: r.i64()?,
+                locked_amount: r.u64()?,
+                cliff_ts: r.i64()?,
+                agent_spender: r.key()?,
+                epoch_duration_secs: r.i64()?,
+                epoch_spend_cap: r.u64()?,
+                min_raise_quote_amount: r.u64()?,
+                lp_reserve_amount: r.u64()?,
+                lp_quote_bps: r.u16()?,
+            },
+            23 => Instruction::SeedRaydiumCpmmLp {
+                auction_id: r.u64()?,
+                open_time: r.u64()?,
+            },
+            24 => Instruction::ReclaimCancelledLpReserve {
+                auction_id: r.u64()?,
             },
             _ => return Err(Error::InvalidInstruction),
         };

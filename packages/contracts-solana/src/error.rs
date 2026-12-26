@@ -57,6 +57,10 @@ pub enum Error {
     CliffTooShort = 52,
     FreezeAuthorityNotRevoked = 53,
     FullSupplyNotLocked = 54,
+    InvalidRaydiumProgram = 55,
+    LpAlreadySeeded = 56,
+    InvalidLpRecipient = 57,
+    InvalidLpConfig = 58,
 }
 
 impl From<Error> for u32 {

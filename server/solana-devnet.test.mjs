@@ -1125,7 +1125,7 @@ test("formatClearingPriceUsdc handles 0..18 decimals and extreme u64 values with
   assert.throws(() => S.formatBaseUnits(1n, -1), RangeError);
 });
 
-test("SOLANA_PROGRAM_ERRORS matches error.rs 1-to-1 for Custom(1)..Custom(54) and formats plain-English copy", async () => {
+test("SOLANA_PROGRAM_ERRORS matches error.rs 1-to-1 for Custom(1)..Custom(58) and formats plain-English copy", async () => {
   const fs = await import("node:fs");
   const path = await import("node:path");
   const errRs = fs.readFileSync(
@@ -1133,8 +1133,8 @@ test("SOLANA_PROGRAM_ERRORS matches error.rs 1-to-1 for Custom(1)..Custom(54) an
     "utf8",
   );
   const matches = [...errRs.matchAll(/^\s+([A-Z][A-Za-z0-9]+)\s*=\s*(\d+),$/gm)];
-  assert.equal(matches.length, 54, "Expected 54 error variants in error.rs");
-  assert.equal(Object.keys(S.SOLANA_PROGRAM_ERRORS).length, 54);
+  assert.equal(matches.length, 58, "Expected 58 error variants in error.rs");
+  assert.equal(Object.keys(S.SOLANA_PROGRAM_ERRORS).length, 58);
 
   for (const [, variant, codeStr] of matches) {
     const code = Number(codeStr);
@@ -1435,4 +1435,135 @@ test("computeCliffCountdown produces strictly read-only pre-cliff, post-cliff, a
     solscanDevnetAccountUrl("9qtdExamplePda"),
     "https://solscan.io/account/9qtdExamplePda?cluster=devnet",
   );
+});
+
+
+test("Raydium CPMM Devnet constants and sha256('global:initialize')[0..8] discriminator", async () => {
+  const { createHash } = await import("node:crypto");
+  assert.equal(S.RAYDIUM_CPMM_DEVNET_PROGRAM_ID, "CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy4n2BHAbHkCW");
+  assert.equal(S.RAYDIUM_CPMM_DEVNET_AMM_CONFIG, "9zSzfkYy6awexsHvmggeH36pfVUdDGyCcwmjT3AQPBj6");
+  assert.equal(S.RAYDIUM_CPMM_DEVNET_CREATE_POOL_FEE, "G11FKBRaAkHAKuLCgLM6K6NUc9rTjPAznRCjZifrTQe2");
+  const expectedDisc = new Uint8Array(createHash("sha256").update("global:initialize").digest().subarray(0, 8));
+  assert.deepEqual(Array.from(S.RAYDIUM_CPMM_INIT_DISCRIMINATOR), Array.from(expectedDisc));
+  assert.deepEqual(Array.from(S.RAYDIUM_CPMM_INIT_DISCRIMINATOR), [175, 175, 109, 31, 13, 152, 155, 237]);
+});
+
+test("SOLANA_PROGRAM_ERRORS includes Raydium Auto-LP error codes 55..58", () => {
+  assert.equal(S.SOLANA_PROGRAM_ERRORS[55].name, "InvalidRaydiumProgram");
+  assert.equal(S.SOLANA_PROGRAM_ERRORS[56].name, "LpAlreadySeeded");
+  assert.equal(S.SOLANA_PROGRAM_ERRORS[57].name, "InvalidLpRecipient");
+  assert.equal(S.SOLANA_PROGRAM_ERRORS[58].name, "InvalidLpConfig");
+  assert.match(S.formatSolanaProgramError({ InstructionError: [0, { Custom: 55 }] }), /Raydium CPMM Devnet/i);
+  assert.match(S.formatSolanaProgramError({ InstructionError: [0, { Custom: 57 }] }), /lp_authority PDA/i);
+});
+
+test("sortRaydiumTokenPair orders lexicographically by 32-byte pubkey and computeLpUsdcAmount matches on-chain floor", () => {
+  const mintLow = S.encodeBase58(new Uint8Array(32).fill(1));
+  const mintHigh = S.encodeBase58(new Uint8Array(32).fill(255));
+  const p1 = S.sortRaydiumTokenPair(mintLow, mintHigh);
+  assert.equal(p1.token0Mint, mintLow);
+  assert.equal(p1.token1Mint, mintHigh);
+  assert.equal(p1.aIsToken0, true);
+  const p2 = S.sortRaydiumTokenPair(mintHigh, mintLow);
+  assert.equal(p2.token0Mint, mintLow);
+  assert.equal(p2.token1Mint, mintHigh);
+  assert.equal(p2.aIsToken0, false);
+  assert.throws(() => S.sortRaydiumTokenPair(mintLow, mintLow), /distinct/i);
+
+  assert.equal(S.computeLpUsdcAmount(80_000_000n, 5_000), 40_000_000n);
+  assert.equal(S.computeLpUsdcAmount(99_999n, 3_333), 33_329n);
+  assert.equal(S.computeLpUsdcAmount(50_000n, 0), 0n);
+  assert.throws(() => S.computeLpUsdcAmount(50_000n, 10_001), /lpQuoteBps/);
+});
+
+test("decodeAuction V3 (2245 bytes) and decodeLpReserve (137 bytes) preserve backward compatibility", () => {
+  const v3 = new Uint8Array(S.AUCTION_LEN_V3);
+  v3[0] = S.TAG_AUCTION;
+  const dv = new DataView(v3.buffer);
+  dv.setBigUint64(1, 9n, true);
+  v3[9] = 0; // forward_launch
+  v3[10] = 1; // cleared
+  dv.setBigUint64(S.AUCTION_LEN, 25_000_000n, true);
+  dv.setUint16(S.AUCTION_LEN_V2, 5_000, true);
+  const a = S.decodeAuction(v3, "AuctionV3Addr");
+  assert.equal(a.layoutVersion, 3);
+  assert.equal(a.minRaiseQuoteAmount, 25_000_000n);
+  assert.equal(a.lpQuoteBps, 5_000);
+
+  const lpBytes = new Uint8Array(S.LP_RESERVE_LEN);
+  lpBytes[0] = S.TAG_LP_RESERVE;
+  const ldv = new DataView(lpBytes.buffer);
+  ldv.setBigUint64(1, 9n, true);
+  ldv.setBigUint64(73, 200_000_000n, true);
+  ldv.setUint16(81, 5_000, true);
+  lpBytes[83] = 1; // seeded
+  lpBytes[84] = 0; // reclaimed
+  ldv.setBigUint64(117, 40_000_000n, true);
+  ldv.setBigUint64(125, 1_750_000_000n, true);
+  const lp = S.decodeLpReserve(lpBytes, "LpResAddr");
+  assert.equal(lp.auctionId, 9n);
+  assert.equal(lp.lpTokenAmount, 200_000_000n);
+  assert.equal(lp.lpQuoteBps, 5_000);
+  assert.equal(lp.seeded, true);
+  assert.equal(lp.reclaimed, false);
+  assert.equal(lp.usdcSeeded, 40_000_000n);
+  assert.equal(lp.openTime, 1_750_000_000n);
+});
+
+test("buildCreateFairLaunchAtomicWithLpIx, buildSeedRaydiumCpmmLpIx, and buildReclaimCancelledLpReserveIx encode exact layouts", async () => {
+  const seller = S.SOLANA_DEVNET_DEPLOYER;
+  const launchMint = S.encodeBase58(new Uint8Array(32).fill(7));
+  const ata = await S.associatedTokenAddress(seller, launchMint);
+  const ix22 = await S.buildCreateFairLaunchAtomicWithLpIx({
+    seller,
+    auctionId: 5n,
+    launchMint,
+    sellerLaunchAta: ata,
+    saleSupply: 300_000n,
+    maxBudget: 100_000n,
+    commitDeadline: 1_800_001_000n,
+    revealDeadline: 1_800_002_000n,
+    lockedAmount: 500_000n,
+    cliffTs: 1_831_536_200n,
+    agentSpender: seller,
+    epochDurationSecs: 86_400n,
+    epochSpendCap: 10_000n,
+    minRaiseQuoteAmount: 25_000n,
+    lpReserveAmount: 200_000n,
+    lpQuoteBps: 5_000,
+  });
+  assert.equal(ix22.keys.length, 15);
+  assert.equal(ix22.data[0], 22);
+  assert.equal(ix22.data.length, 1 + 8 + 8 + 8 + 8 + 8 + 8 + 32 + 8 + 8 + 8 + 8 + 2);
+
+  const lpMint = S.encodeBase58(new Uint8Array(32).fill(9));
+  const [lpAuth] = await S.lpAuthorityPda(5n, launchMint);
+  const expectedLpAta = await S.associatedTokenAddress(lpAuth, lpMint);
+  const ix23 = await S.buildSeedRaydiumCpmmLpIx({
+    caller: seller,
+    auctionId: 5n,
+    launchMint,
+    openTime: 1_800_003_000n,
+    poolState: S.encodeBase58(new Uint8Array(32).fill(10)),
+    lpMint,
+    token0Vault: S.encodeBase58(new Uint8Array(32).fill(11)),
+    token1Vault: S.encodeBase58(new Uint8Array(32).fill(12)),
+    observationState: S.encodeBase58(new Uint8Array(32).fill(13)),
+    raydiumAuthority: S.encodeBase58(new Uint8Array(32).fill(14)),
+  });
+  assert.equal(ix23.keys.length, 24);
+  assert.equal(ix23.data[0], 23);
+  assert.equal(ix23.data.length, 17);
+  assert.equal(ix23.keys[10].pubkey, S.RAYDIUM_CPMM_DEVNET_PROGRAM_ID);
+  assert.equal(ix23.keys[15].pubkey, expectedLpAta);
+
+  const ix24 = await S.buildReclaimCancelledLpReserveIx({
+    caller: seller,
+    auctionId: 5n,
+    launchMint,
+    creatorDestinationAta: ata,
+  });
+  assert.equal(ix24.keys.length, 8);
+  assert.equal(ix24.data[0], 24);
+  assert.equal(ix24.data.length, 9);
 });

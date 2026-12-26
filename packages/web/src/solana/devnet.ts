@@ -25,6 +25,15 @@ export const ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTN
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 export const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
 export const SYSVAR_CLOCK_PUBKEY = "SysvarC1ock11111111111111111111111111111111";
+export const SYSVAR_RENT_PUBKEY = "SysvarRent111111111111111111111111111111111";
+/** Verified official Raydium CPMM Devnet executable BPF program ID. */
+export const RAYDIUM_CPMM_DEVNET_PROGRAM_ID = "CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy4n2BHAbHkCW";
+/** Verified official Raydium CPMM Devnet default AMM config account (index 0). */
+export const RAYDIUM_CPMM_DEVNET_AMM_CONFIG = "9zSzfkYy6awexsHvmggeH36pfVUdDGyCcwmjT3AQPBj6";
+/** Verified official Raydium CPMM Devnet create_pool_fee receiver wSOL token account. */
+export const RAYDIUM_CPMM_DEVNET_CREATE_POOL_FEE = "G11FKBRaAkHAKuLCgLM6K6NUc9rTjPAznRCjZifrTQe2";
+/** Anchor discriminator for Raydium cp-swap initialize: sha256("global:initialize")[0..8]. */
+export const RAYDIUM_CPMM_INIT_DISCRIMINATOR = new Uint8Array([175, 175, 109, 31, 13, 152, 155, 237]);
 export const DEFAULT_CLIFF_SUBMISSION_BUFFER_SECS = 120n;
 
 export const MAX_BIDDERS = 64;
@@ -36,6 +45,8 @@ export const ZERO_PUBKEY_BASE58 = "11111111111111111111111111111111";
 export const CONFIG_LEN = 83;
 export const AUCTION_LEN = 2235;
 export const AUCTION_LEN_V2 = 2243;
+export const AUCTION_LEN_V3 = 2245;
+export const LP_RESERVE_LEN = 137;
 export const BID_LEN = 108;
 export const CREDIT_LEN = 82;
 export const TREASURY_LEN = 171;
@@ -46,12 +57,17 @@ export const ONE_YEAR_CLIFF_SECS = 365n * 24n * 60n * 60n;
 export const PRICE_SCALE = 1_000_000_000n;
 export const ERROR_FREEZE_AUTHORITY_NOT_REVOKED = 53;
 export const ERROR_FULL_SUPPLY_NOT_LOCKED = 54;
+export const ERROR_INVALID_RAYDIUM_PROGRAM = 55;
+export const ERROR_LP_ALREADY_SEEDED = 56;
+export const ERROR_INVALID_LP_RECIPIENT = 57;
+export const ERROR_INVALID_LP_CONFIG = 58;
 
 export const TAG_CONFIG = 1;
 export const TAG_AUCTION = 2;
 export const TAG_BID = 3;
 export const TAG_CREDIT = 4;
 export const TAG_TREASURY = 6;
+export const TAG_LP_RESERVE = 7;
 
 const PROGRAM_BINDING_DOMAIN = new TextEncoder().encode("ciphdocks-solana-program-v1");
 const BIDDER_BINDING_DOMAIN = new TextEncoder().encode("ciphdocks-solana-bidder-v1");
@@ -177,6 +193,13 @@ function u32le(v: number): Uint8Array {
   const b = new Uint8Array(4);
   new DataView(b.buffer).setUint32(0, v >>> 0, true);
   return b;
+}
+
+function u16le(n: number): Uint8Array {
+  if (!Number.isInteger(n) || n < 0 || n > 0xffff) throw new Error("u16 out of range");
+  const out = new Uint8Array(2);
+  new DataView(out.buffer).setUint16(0, n, true);
+  return out;
 }
 
 function u64le(v: bigint): Uint8Array {
@@ -374,6 +397,89 @@ export async function treasuryVaultPda(
   return [encodeBase58(bytes), bump];
 }
 
+
+export async function lpReservePda(
+  auctionId: bigint,
+  mint: string,
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress(
+    [new TextEncoder().encode("lp_reserve"), u64le(auctionId), decodePubkey(mint)],
+    decodePubkey(programId),
+  );
+  return [encodeBase58(bytes), bump];
+}
+
+export async function lpAuthorityPda(
+  auctionId: bigint,
+  mint: string,
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress(
+    [new TextEncoder().encode("lp_authority"), u64le(auctionId), decodePubkey(mint)],
+    decodePubkey(programId),
+  );
+  return [encodeBase58(bytes), bump];
+}
+
+export async function lpTokenVaultPda(
+  auctionId: bigint,
+  mint: string,
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress(
+    [new TextEncoder().encode("lp_token_vault"), u64le(auctionId), decodePubkey(mint)],
+    decodePubkey(programId),
+  );
+  return [encodeBase58(bytes), bump];
+}
+
+export async function lpQuoteVaultPda(
+  auctionId: bigint,
+  mint: string,
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress(
+    [new TextEncoder().encode("lp_quote_vault"), u64le(auctionId), decodePubkey(mint)],
+    decodePubkey(programId),
+  );
+  return [encodeBase58(bytes), bump];
+}
+
+/**
+ * Canonical Raydium CPMM token ordering: token_0_mint < token_1_mint lexicographically by raw 32-byte pubkey bytes.
+ */
+export function sortRaydiumTokenPair(mintA: string, mintB: string): {
+  token0Mint: string;
+  token1Mint: string;
+  aIsToken0: boolean;
+} {
+  const a = decodePubkey(mintA);
+  const b = decodePubkey(mintB);
+  let cmp = 0;
+  for (let i = 0; i < 32; i++) {
+    if (a[i] !== b[i]) {
+      cmp = a[i] < b[i] ? -1 : 1;
+      break;
+    }
+  }
+  if (cmp === 0) throw new Error("Raydium CPMM token mints must be distinct.");
+  return cmp < 0
+    ? { token0Mint: mintA, token1Mint: mintB, aIsToken0: true }
+    : { token0Mint: mintB, token1Mint: mintA, aIsToken0: false };
+}
+
+/**
+ * Exact on-chain floor calculation of USDC earmarked for Raydium CPMM Auto-LP.
+ */
+export function computeLpUsdcAmount(raised: bigint, lpQuoteBps: number): bigint {
+  if (lpQuoteBps === 0) return 0n;
+  if (!Number.isInteger(lpQuoteBps) || lpQuoteBps < 0 || lpQuoteBps > 10_000) {
+    throw new Error("lpQuoteBps must be within 0..=10000.");
+  }
+  return (raised * BigInt(lpQuoteBps)) / 10_000n;
+}
+
 export async function associatedTokenAddress(owner: string, mint: string): Promise<string> {
   const [bytes] = await findProgramAddress(
     [decodePubkey(owner), decodePubkey(SPL_TOKEN_PROGRAM_ID), decodePubkey(mint)],
@@ -521,6 +627,10 @@ export const SOLANA_PROGRAM_ERRORS: Readonly<Record<number, SolanaProgramErrorIn
   52: { code: 52, name: "CliffTooShort", message: "Treasury cliff must be at least 365 days (31,536,000 seconds) from now." },
   53: { code: 53, name: "FreezeAuthorityNotRevoked", message: "Launch token freeze authority is still active. Revoke freeze authority before launching." },
   54: { code: 54, name: "FullSupplyNotLocked", message: "Atomic fair launch requires 100% of non-auction supply to be locked in the treasury vault (sale supply + locked amount must equal total mint supply)." },
+  55: { code: 55, name: "InvalidRaydiumProgram", message: "CPI target program does not match the pinned official Raydium CPMM Devnet program ID." },
+  56: { code: 56, name: "LpAlreadySeeded", message: "Auto-LP reserve has already been seeded to Raydium CPMM or reclaimed after cancellation." },
+  57: { code: 57, name: "InvalidLpRecipient", message: "Raydium LP token destination must be the canonical ATA owned by the keyless lp_authority PDA." },
+  58: { code: 58, name: "InvalidLpConfig", message: "Invalid Auto-LP configuration: LP token reserve must be > 0 and USDC LP share must be between 1 and 10,000 bps." },
 };
 
 export function parseSolanaCustomErrorCode(input: unknown): number | null {
@@ -860,7 +970,8 @@ export interface OnChainAuction {
   /** On-chain minimum USDC raise floor in micro-USDC (0n = no floor; V1 accounts decode as 0n). */
   minRaiseQuoteAmount: bigint;
   /** 1 for legacy 2235-byte V1 accounts (e.g. Devnet Auctions #3 & #4), 2 for 2243-byte V2 accounts. */
-  layoutVersion: 1 | 2;
+  lpQuoteBps: number;
+  layoutVersion: 1 | 2 | 3;
 }
 
 export interface OnChainBid {
@@ -884,6 +995,24 @@ export interface OnChainCredit {
   mint: string;
   amount: bigint;
   bump: number;
+}
+
+export interface OnChainLpReserve {
+  address: string;
+  auctionId: bigint;
+  launchMint: string;
+  usdcMint: string;
+  lpTokenAmount: bigint;
+  lpQuoteBps: number;
+  seeded: boolean;
+  reclaimed: boolean;
+  poolState: string;
+  usdcSeeded: bigint;
+  openTime: bigint;
+  bump: number;
+  authorityBump: number;
+  tokenVaultBump: number;
+  quoteVaultBump: number;
 }
 
 export interface OnChainTreasuryVault {
@@ -940,7 +1069,8 @@ export function decodeConfig(data: Uint8Array): ProgramConfig {
 }
 
 export function decodeAuction(data: Uint8Array, address = ""): OnChainAuction {
-  const isV2 = data.length === AUCTION_LEN_V2;
+  const isV3 = data.length === AUCTION_LEN_V3;
+  const isV2 = data.length === AUCTION_LEN_V2 || isV3;
   if ((data.length !== AUCTION_LEN && !isV2) || data[0] !== TAG_AUCTION) {
     throw new Error("Invalid Auction account data.");
   }
@@ -987,7 +1117,8 @@ export function decodeAuction(data: Uint8Array, address = ""): OnChainAuction {
     clearingDone: clearingDoneByte === 1,
     bidders,
     minRaiseQuoteAmount: isV2 ? dv.getBigUint64(AUCTION_LEN, true) : 0n,
-    layoutVersion: isV2 ? 2 : 1,
+    lpQuoteBps: isV3 ? dv.getUint16(AUCTION_LEN_V2, true) : 0,
+    layoutVersion: isV3 ? 3 : isV2 ? 2 : 1,
   };
 }
 
@@ -1028,6 +1159,36 @@ export function decodeCredit(data: Uint8Array, address = ""): OnChainCredit {
     mint: encodeBase58(data.subarray(41, 73)),
     amount: dv.getBigUint64(73, true),
     bump: data[81],
+  };
+}
+
+
+export function decodeLpReserve(data: Uint8Array, address = ""): OnChainLpReserve {
+  if (data.length !== LP_RESERVE_LEN || data[0] !== TAG_LP_RESERVE) {
+    throw new Error("Invalid LpReserve account data.");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const seededByte = data[83];
+  const reclaimedByte = data[84];
+  if ((seededByte !== 0 && seededByte !== 1) || (reclaimedByte !== 0 && reclaimedByte !== 1)) {
+    throw new Error("Invalid LpReserve boolean flags.");
+  }
+  return {
+    address,
+    auctionId: dv.getBigUint64(1, true),
+    launchMint: encodeBase58(data.subarray(9, 41)),
+    usdcMint: encodeBase58(data.subarray(41, 73)),
+    lpTokenAmount: dv.getBigUint64(73, true),
+    lpQuoteBps: dv.getUint16(81, true),
+    seeded: seededByte === 1,
+    reclaimed: reclaimedByte === 1,
+    poolState: encodeBase58(data.subarray(85, 117)),
+    usdcSeeded: dv.getBigUint64(117, true),
+    openTime: dv.getBigUint64(125, true),
+    bump: data[133],
+    authorityBump: data[134],
+    tokenVaultBump: data[135],
+    quoteVaultBump: data[136],
   };
 }
 
@@ -1580,6 +1741,191 @@ export async function buildCreateFairLaunchAtomicIx(params: {
   };
 }
 
+
+export async function buildCreateFairLaunchAtomicWithLpIx(params: {
+  seller: string;
+  auctionId: bigint;
+  launchMint: string;
+  sellerLaunchAta: string;
+  saleSupply: bigint;
+  maxBudget: bigint;
+  commitDeadline: bigint;
+  revealDeadline: bigint;
+  lockedAmount: bigint;
+  cliffTs: bigint;
+  agentSpender: string;
+  epochDurationSecs: bigint;
+  epochSpendCap: bigint;
+  minRaiseQuoteAmount?: bigint;
+  lpReserveAmount: bigint;
+  lpQuoteBps: number;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const minRaise = params.minRaiseQuoteAmount ?? 0n;
+  if (params.saleSupply <= 0n || params.saleSupply > U64_MAX) throw new Error("saleSupply out of range.");
+  if (params.maxBudget <= 0n || params.maxBudget > U64_MAX) throw new Error("maxBudget out of range.");
+  if (params.lockedAmount <= 0n || params.lockedAmount > U64_MAX) throw new Error("lockedAmount out of range.");
+  if (params.lpReserveAmount <= 0n || params.lpReserveAmount > U64_MAX) throw new Error("lpReserveAmount out of range.");
+  if (!Number.isInteger(params.lpQuoteBps) || params.lpQuoteBps < 1 || params.lpQuoteBps > 10_000) {
+    throw new Error("lpQuoteBps must be within 1..=10000.");
+  }
+  if (minRaise < 0n || minRaise > U64_MAX) throw new Error("minRaiseQuoteAmount out of range.");
+  if (params.epochDurationSecs <= 0n || params.epochDurationSecs > I64_MAX) throw new Error("epochDurationSecs out of range.");
+  if (params.epochSpendCap <= 0n || params.epochSpendCap > U64_MAX) throw new Error("epochSpendCap out of range.");
+  const [
+    [config],
+    [auction],
+    [vault],
+    [launchVault],
+    [treasury],
+    [treasuryVault],
+    [lpReserve],
+    [lpAuthority],
+    [lpTokenVault],
+  ] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    vaultPda(params.auctionId, programId),
+    launchVaultPda(params.auctionId, programId),
+    treasuryPda(params.auctionId, params.launchMint, programId),
+    treasuryVaultPda(params.auctionId, params.launchMint, programId),
+    lpReservePda(params.auctionId, params.launchMint, programId),
+    lpAuthorityPda(params.auctionId, params.launchMint, programId),
+    lpTokenVaultPda(params.auctionId, params.launchMint, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.seller, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: true },
+      { pubkey: auction, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: launchVault, isSigner: false, isWritable: true },
+      { pubkey: treasury, isSigner: false, isWritable: true },
+      { pubkey: treasuryVault, isSigner: false, isWritable: true },
+      { pubkey: lpReserve, isSigner: false, isWritable: true },
+      { pubkey: lpAuthority, isSigner: false, isWritable: false },
+      { pubkey: lpTokenVault, isSigner: false, isWritable: true },
+      { pubkey: params.sellerLaunchAta, isSigner: false, isWritable: true },
+      { pubkey: params.launchMint, isSigner: false, isWritable: false },
+      { pubkey: SOLANA_DEVNET_USDC_MINT, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([
+      new Uint8Array([22]),
+      u64le(params.saleSupply),
+      u64le(params.maxBudget),
+      i64le(params.commitDeadline),
+      i64le(params.revealDeadline),
+      u64le(params.lockedAmount),
+      i64le(params.cliffTs),
+      decodePubkey(params.agentSpender),
+      i64le(params.epochDurationSecs),
+      u64le(params.epochSpendCap),
+      u64le(minRaise),
+      u64le(params.lpReserveAmount),
+      u16le(params.lpQuoteBps),
+    ]),
+  };
+}
+
+export async function buildSeedRaydiumCpmmLpIx(params: {
+  caller: string;
+  auctionId: bigint;
+  launchMint: string;
+  openTime: bigint;
+  poolState: string;
+  poolStateIsSigner?: boolean;
+  lpMint: string;
+  token0Vault: string;
+  token1Vault: string;
+  observationState: string;
+  raydiumAuthority: string;
+  ammConfig?: string;
+  createPoolFee?: string;
+  raydiumProgramId?: string;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const raydiumProgramId = params.raydiumProgramId ?? RAYDIUM_CPMM_DEVNET_PROGRAM_ID;
+  const ammConfig = params.ammConfig ?? RAYDIUM_CPMM_DEVNET_AMM_CONFIG;
+  const createPoolFee = params.createPoolFee ?? RAYDIUM_CPMM_DEVNET_CREATE_POOL_FEE;
+  const [[config], [auction], [vault], [lpReserve], [lpAuthority], [lpTokenVault], [lpQuoteVault]] =
+    await Promise.all([
+      configPda(programId),
+      auctionPda(params.auctionId, programId),
+      vaultPda(params.auctionId, programId),
+      lpReservePda(params.auctionId, params.launchMint, programId),
+      lpAuthorityPda(params.auctionId, params.launchMint, programId),
+      lpTokenVaultPda(params.auctionId, params.launchMint, programId),
+      lpQuoteVaultPda(params.auctionId, params.launchMint, programId),
+    ]);
+  const creatorLpToken = await associatedTokenAddress(lpAuthority, params.lpMint);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.caller, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: auction, isSigner: false, isWritable: false },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: lpReserve, isSigner: false, isWritable: true },
+      { pubkey: lpAuthority, isSigner: false, isWritable: true },
+      { pubkey: lpTokenVault, isSigner: false, isWritable: true },
+      { pubkey: lpQuoteVault, isSigner: false, isWritable: true },
+      { pubkey: params.launchMint, isSigner: false, isWritable: false },
+      { pubkey: SOLANA_DEVNET_USDC_MINT, isSigner: false, isWritable: false },
+      { pubkey: raydiumProgramId, isSigner: false, isWritable: false },
+      { pubkey: ammConfig, isSigner: false, isWritable: false },
+      { pubkey: params.raydiumAuthority, isSigner: false, isWritable: false },
+      { pubkey: params.poolState, isSigner: Boolean(params.poolStateIsSigner), isWritable: true },
+      { pubkey: params.lpMint, isSigner: false, isWritable: true },
+      { pubkey: creatorLpToken, isSigner: false, isWritable: true },
+      { pubkey: params.token0Vault, isSigner: false, isWritable: true },
+      { pubkey: params.token1Vault, isSigner: false, isWritable: true },
+      { pubkey: createPoolFee, isSigner: false, isWritable: true },
+      { pubkey: params.observationState, isSigner: false, isWritable: true },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: ASSOCIATED_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([23]), u64le(params.auctionId), u64le(params.openTime)]),
+  };
+}
+
+export async function buildReclaimCancelledLpReserveIx(params: {
+  caller: string;
+  auctionId: bigint;
+  launchMint: string;
+  creatorDestinationAta: string;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const [[config], [auction], [lpReserve], [lpAuthority], [lpTokenVault]] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    lpReservePda(params.auctionId, params.launchMint, programId),
+    lpAuthorityPda(params.auctionId, params.launchMint, programId),
+    lpTokenVaultPda(params.auctionId, params.launchMint, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.caller, isSigner: true, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: auction, isSigner: false, isWritable: false },
+      { pubkey: lpReserve, isSigner: false, isWritable: true },
+      { pubkey: lpAuthority, isSigner: false, isWritable: false },
+      { pubkey: lpTokenVault, isSigner: false, isWritable: true },
+      { pubkey: params.creatorDestinationAta, isSigner: false, isWritable: true },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([24]), u64le(params.auctionId)]),
+  };
+}
+
 export async function buildTreasuryAgentSpendIx(params: {
   agentSpender: string;
   auctionId: bigint;
@@ -1912,6 +2258,7 @@ export interface DevnetProgramState {
   bids: OnChainBid[];
   credits: OnChainCredit[];
   treasuries: OnChainTreasuryVault[];
+  lpReserves: OnChainLpReserve[];
 }
 
 export async function fetchDevnetProgramState(
@@ -1928,6 +2275,7 @@ export async function fetchDevnetProgramState(
   const bids: OnChainBid[] = [];
   const credits: OnChainCredit[] = [];
   const treasuries: OnChainTreasuryVault[] = [];
+  const lpReserves: OnChainLpReserve[] = [];
 
   for (const item of rawAccounts ?? []) {
     const b64 = item?.account?.data?.[0];
@@ -1935,7 +2283,7 @@ export async function fetchDevnetProgramState(
     const data = fromBase64(b64);
     if (data.length === CONFIG_LEN && data[0] === TAG_CONFIG) {
       try { config = decodeConfig(data); } catch {}
-    } else if ((data.length === AUCTION_LEN || data.length === AUCTION_LEN_V2) && data[0] === TAG_AUCTION) {
+    } else if ((data.length === AUCTION_LEN || data.length === AUCTION_LEN_V2 || data.length === AUCTION_LEN_V3) && data[0] === TAG_AUCTION) {
       try {
         const a = decodeAuction(data, item.pubkey);
         if (a.kind === "forward_launch") auctions.push(a);
@@ -1946,10 +2294,12 @@ export async function fetchDevnetProgramState(
       try { credits.push(decodeCredit(data, item.pubkey)); } catch {}
     } else if (data.length === TREASURY_LEN && data[0] === TAG_TREASURY) {
       try { treasuries.push(decodeTreasuryVault(data, item.pubkey)); } catch {}
+    } else if (data.length === LP_RESERVE_LEN && data[0] === TAG_LP_RESERVE) {
+      try { lpReserves.push(decodeLpReserve(data, item.pubkey)); } catch {}
     }
   }
   auctions.sort((a, b) => (a.id > b.id ? -1 : a.id < b.id ? 1 : 0));
-  return { config, auctions, bids, credits, treasuries };
+  return { config, auctions, bids, credits, treasuries, lpReserves };
 }
 
 export interface MintInspection {

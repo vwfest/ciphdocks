@@ -20,6 +20,10 @@ import {
   buildCreateAccountWithSeedIx,
   buildCreateAtaIdempotentIx,
   buildCreateFairLaunchAtomicIx,
+  buildCreateFairLaunchAtomicWithLpIx,
+  computeLpUsdcAmount,
+  RAYDIUM_CPMM_DEVNET_PROGRAM_ID,
+  ZERO_PUBKEY_BASE58,
   buildSetComputeUnitLimitIx,
   buildEmergencyCancelIx,
   buildInitializeIx,
@@ -212,6 +216,11 @@ interface ReviewSummary {
     epochSpendCapBase: bigint;
     epochSpendCapFormatted: string;
   };
+  autoLp?: {
+    lpReserveAmountBase: bigint;
+    lpReserveAmountFormatted: string;
+    lpQuoteBps: number;
+  };
 }
 
 export function ForwardLaunchPanel({
@@ -235,6 +244,7 @@ export function ForwardLaunchPanel({
     bids: [],
     credits: [],
     treasuries: [],
+    lpReserves: [],
   });
   const [loadingState, setLoadingState] = useState(false);
   const [stateError, setStateError] = useState<string | null>(null);
@@ -269,6 +279,8 @@ export function ForwardLaunchPanel({
   const [epochCapInput, setEpochCapInput] = useState("5000");
   const [maxBidUsdcInput, setMaxBidUsdcInput] = useState("50");
   const [minRaiseUsdcInput, setMinRaiseUsdcInput] = useState("0");
+  const [lpReserveInput, setLpReserveInput] = useState("0");
+  const [lpQuoteBpsInput, setLpQuoteBpsInput] = useState("5000");
   const [commitInput, setCommitInput] = useState(() =>
     toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 15 * 60),
   );
@@ -648,7 +660,31 @@ export function ForwardLaunchPanel({
     const auctionId = state.config ? state.config.nextId : 1n;
 
     const trimmedAgent = agentSpenderInput.trim();
-    const lockedBase = mintInspection.mint.supply - saleSupplyBase;
+    let lpReserveBase = 0n;
+    let lpQuoteBps = 0;
+    try {
+      const trimmedLp = lpReserveInput.trim();
+      if (trimmedLp.length > 0) {
+        lpReserveBase = parseDecimalToBaseUnits(trimmedLp, mintInspection.mint.decimals);
+        if (lpReserveBase < 0n) throw new Error("Auto-LP token reserve cannot be negative.");
+      }
+      if (lpReserveBase > 0n) {
+        lpQuoteBps = Number(lpQuoteBpsInput.trim());
+        if (!Number.isInteger(lpQuoteBps) || lpQuoteBps < 1 || lpQuoteBps > 10_000) {
+          throw new Error("Auto-LP USDC share (bps) must be an integer between 1 and 10000.");
+        }
+      }
+    } catch (e) {
+      setActionError(walletErrMessage(e));
+      return;
+    }
+    const lockedBase = mintInspection.mint.supply - saleSupplyBase - lpReserveBase;
+    if (lockedBase <= 0n) {
+      setActionError(
+        "Auction supply + Auto-LP reserve must leave at least 1 base unit for the 365-day keyless TreasuryVault lock.",
+      );
+      return;
+    }
     if (!trimmedAgent || !isNonZeroSolanaAddress(trimmedAgent)) {
       setActionError("AI-Agent Spender Wallet is required and must be a valid non-zero Base58 Solana address for atomic full-supply locking.");
       return;
@@ -712,6 +748,13 @@ export function ForwardLaunchPanel({
       revealDeadline: revealSec,
       sellerLaunchAta,
       treasuryLock,
+      autoLp: lpReserveBase > 0n
+        ? {
+            lpReserveAmountBase: lpReserveBase,
+            lpReserveAmountFormatted: formatBaseUnits(lpReserveBase, mintInspection.mint.decimals),
+            lpQuoteBps,
+          }
+        : undefined,
     });
   }
 
@@ -756,22 +799,41 @@ export function ForwardLaunchPanel({
         );
       }
       ixs.push(
-        await buildCreateFairLaunchAtomicIx({
-          seller: solanaAddress,
-          auctionId: liveAuctionId,
-          launchMint: reviewSummary.launchMint,
-          sellerLaunchAta: reviewSummary.sellerLaunchAta,
-          saleSupply: reviewSummary.saleSupplyBase,
-          maxBudget: reviewSummary.maxBudgetBase,
-          commitDeadline: reviewSummary.commitDeadline,
-          revealDeadline: reviewSummary.revealDeadline,
-          lockedAmount: reviewSummary.treasuryLock.lockedAmountBase,
-          cliffTs: submissionCliffTs,
-          agentSpender: reviewSummary.treasuryLock.agentSpender,
-          epochDurationSecs: reviewSummary.treasuryLock.epochDurationSecs,
-          epochSpendCap: reviewSummary.treasuryLock.epochSpendCapBase,
-          minRaiseQuoteAmount: reviewSummary.minRaiseQuoteAmountBase,
-        }),
+        reviewSummary.autoLp
+          ? await buildCreateFairLaunchAtomicWithLpIx({
+              seller: solanaAddress,
+              auctionId: liveAuctionId,
+              launchMint: reviewSummary.launchMint,
+              sellerLaunchAta: reviewSummary.sellerLaunchAta,
+              saleSupply: reviewSummary.saleSupplyBase,
+              maxBudget: reviewSummary.maxBudgetBase,
+              commitDeadline: reviewSummary.commitDeadline,
+              revealDeadline: reviewSummary.revealDeadline,
+              lockedAmount: reviewSummary.treasuryLock.lockedAmountBase,
+              cliffTs: submissionCliffTs,
+              agentSpender: reviewSummary.treasuryLock.agentSpender,
+              epochDurationSecs: reviewSummary.treasuryLock.epochDurationSecs,
+              epochSpendCap: reviewSummary.treasuryLock.epochSpendCapBase,
+              minRaiseQuoteAmount: reviewSummary.minRaiseQuoteAmountBase,
+              lpReserveAmount: reviewSummary.autoLp.lpReserveAmountBase,
+              lpQuoteBps: reviewSummary.autoLp.lpQuoteBps,
+            })
+          : await buildCreateFairLaunchAtomicIx({
+              seller: solanaAddress,
+              auctionId: liveAuctionId,
+              launchMint: reviewSummary.launchMint,
+              sellerLaunchAta: reviewSummary.sellerLaunchAta,
+              saleSupply: reviewSummary.saleSupplyBase,
+              maxBudget: reviewSummary.maxBudgetBase,
+              commitDeadline: reviewSummary.commitDeadline,
+              revealDeadline: reviewSummary.revealDeadline,
+              lockedAmount: reviewSummary.treasuryLock.lockedAmountBase,
+              cliffTs: submissionCliffTs,
+              agentSpender: reviewSummary.treasuryLock.agentSpender,
+              epochDurationSecs: reviewSummary.treasuryLock.epochDurationSecs,
+              epochSpendCap: reviewSummary.treasuryLock.epochSpendCapBase,
+              minRaiseQuoteAmount: reviewSummary.minRaiseQuoteAmountBase,
+            }),
       );
 
       const { signature: sig, confirmed } = await signAndSendDevnetTx({
@@ -1591,6 +1653,30 @@ export function ForwardLaunchPanel({
             />
           </label>
 
+          <div className="grid-2">
+            <label className="field">
+              <span>Optional Raydium CPMM Auto-LP Token Reserve (0 = disabled; carved atomically from 100% locked supply)</span>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={lpReserveInput}
+                onChange={(e) => setLpReserveInput(e.target.value)}
+                placeholder="0"
+              />
+            </label>
+            <label className="field">
+              <span>Auto-LP Raised USDC Share (bps · 1–10000, e.g. 5000 = 50% of raised USDC)</span>
+              <input
+                type="number"
+                min={1}
+                max={10000}
+                value={lpQuoteBpsInput}
+                onChange={(e) => setLpQuoteBpsInput(e.target.value)}
+                disabled={lpReserveInput.trim() === "" || lpReserveInput.trim() === "0"}
+              />
+            </label>
+          </div>
+
           <div className="quote-box" style={{ display: "grid", gap: 8 }}>
             <div className="row between wrap gap">
               <strong>Atomic Full-Supply Lock &amp; 365-Day Keyless AI-Agent Treasury</strong>
@@ -1822,6 +1908,51 @@ export function ForwardLaunchPanel({
                     decimals={selectedMintDecimals}
                     symbol={meta?.symbol ?? "tokens"}
                   />
+                );
+              })()}
+
+              {(() => {
+                const lp = state.lpReserves.find((r) => r.auctionId === selectedAuction.id);
+                if (!lp) return null;
+                const meta = tokenMeta[selectedAuction.launchMint];
+                const sym = meta?.symbol ?? "tokens";
+                const earmarkedUsdc = lp.seeded
+                  ? lp.usdcSeeded
+                  : computeLpUsdcAmount(selectedAuction.raised, lp.lpQuoteBps);
+                const statusLabel = lp.seeded
+                  ? "Seeded on Raydium CPMM (LP Locked Forever)"
+                  : lp.reclaimed
+                    ? "Reclaimed After Cancellation"
+                    : "Armed — Permissionless Single-Tx Raydium CPMM Seeder";
+                return (
+                  <div className="quote-box small" style={{ display: "grid", gap: 6 }}>
+                    <div className="row between wrap gap">
+                      <strong>Raydium CPMM Auto-LP Reserve (Read-Only On-Chain Proof)</strong>
+                      <span className={lp.seeded ? "badge ok" : "badge"}>{statusLabel}</span>
+                    </div>
+                    <div>
+                      LP Token Reserve: <strong>{formatBaseUnits(lp.lpTokenAmount, selectedMintDecimals)} {sym}</strong> ·
+                      USDC LP Share: <strong>{(lp.lpQuoteBps / 100).toFixed(2)}%</strong>
+                      {earmarkedUsdc > 0n ? (
+                        <> · {lp.seeded ? "Seeded USDC" : "Earmarked USDC"}: <strong>${formatBaseUnits(earmarkedUsdc, SOLANA_DEVNET_USDC_DECIMALS)} USDC</strong></>
+                      ) : null}
+                    </div>
+                    <div className="mono">
+                      LpReserve PDA:{" "}
+                      <a href={devnetAddressExplorerUrl(lp.address)} target="_blank" rel="noreferrer">
+                        {shortAddr(lp.address)}
+                      </a>
+                      {lp.seeded && lp.poolState !== ZERO_PUBKEY_BASE58 ? (
+                        <>
+                          {" "}· Raydium Pool:{" "}
+                          <a href={devnetAddressExplorerUrl(lp.poolState)} target="_blank" rel="noreferrer">
+                            {shortAddr(lp.poolState)}
+                          </a>
+                        </>
+                      ) : null}
+                      {" "}· Pinned CPMM: {shortAddr(RAYDIUM_CPMM_DEVNET_PROGRAM_ID)}
+                    </div>
+                  </div>
                 );
               })()}
 

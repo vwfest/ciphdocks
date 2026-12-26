@@ -358,7 +358,12 @@ fn exploit_admin_withdrawal_instruction_does_not_exist() {
         let mut d = vec![tag];
         d.extend_from_slice(&id.to_le_bytes());
         let m = [sw(e.pause_auth), wr(e.config), wr(e.auction(id)), wr(e.vault(id)), wr(key(21)), r(e.usdc), r(TOKEN_PROGRAM_ID)];
-        assert_eq!(e.w.exec(&m, &d), Err(Error::InvalidInstruction), "tag {tag}");
+        if tag == 24 {
+            // Tag 24 is ReclaimCancelledLpReserve(auction_id: u64) — must reject Open auction.
+            assert_eq!(e.w.exec(&m, &d), Err(Error::WrongStatus), "tag {tag}");
+        } else {
+            assert_eq!(e.w.exec(&m, &d), Err(Error::InvalidInstruction), "tag {tag}");
+        }
     }
     // pause authority cannot claim someone else's credit
     assert_eq!(e.w.balance(&e.vault(id)), before);

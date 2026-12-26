@@ -74,6 +74,41 @@ pub fn circle_devnet_usdc_mint() -> Pubkey {
     base58_pubkey("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU").expect("mint")
 }
 
+
+/// Verified official Raydium CPMM Devnet program ID (executable BPF program on Solana Devnet).
+pub const RAYDIUM_CPMM_DEVNET_PROGRAM_ID_STR: &str = "CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy4n2BHAbHkCW";
+/// SPL Associated Token Account program ID.
+pub const ASSOCIATED_TOKEN_PROGRAM_ID_STR: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+/// Solana Rent sysvar ID.
+pub const SYSVAR_RENT_ID_STR: &str = "SysvarRent111111111111111111111111111111111";
+/// Anchor discriminator for Raydium cp-swap `initialize`: sha256("global:initialize")[0..8].
+pub const RAYDIUM_CPMM_INIT_DISCRIMINATOR: [u8; 8] = [175, 175, 109, 31, 13, 152, 155, 237];
+
+pub fn raydium_cpmm_devnet_program_id() -> Pubkey {
+    base58_pubkey(RAYDIUM_CPMM_DEVNET_PROGRAM_ID_STR).expect("valid raydium cpmm devnet program id")
+}
+
+pub fn associated_token_program_id() -> Pubkey {
+    base58_pubkey(ASSOCIATED_TOKEN_PROGRAM_ID_STR).expect("valid associated token program id")
+}
+
+pub fn sysvar_rent_id() -> Pubkey {
+    base58_pubkey(SYSVAR_RENT_ID_STR).expect("valid sysvar rent id")
+}
+
+/// Canonical Raydium CPMM LP USDC carve-out (floor division, identical in settle_creator and seed_raydium_cpmm_lp).
+pub fn compute_lp_usdc_amount(raised: u64, lp_quote_bps: u16) -> Result<u64, Error> {
+    if lp_quote_bps == 0 {
+        return Ok(0);
+    }
+    if (lp_quote_bps as u128) > BPS_DENOM {
+        return Err(Error::InvalidLpConfig);
+    }
+    let num = (raised as u128).checked_mul(lp_quote_bps as u128).ok_or(Error::Overflow)?;
+    let out = num / BPS_DENOM;
+    u64::try_from(out).map_err(|_| Error::Overflow)
+}
+
 #[derive(Clone, Debug)]
 pub struct AccountData {
     pub key: Pubkey,
@@ -109,10 +144,27 @@ pub struct CreatePda {
     pub token_account_for: Option<(Pubkey, Pubkey)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalCpiMeta {
+    pub key: Pubkey,
+    pub is_signer: bool,
+    pub is_writable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalCpi {
+    pub program_id: Pubkey,
+    pub accounts: Vec<ExternalCpiMeta>,
+    pub data: Vec<u8>,
+    pub signer_seeds: Vec<Vec<u8>>,
+    pub signer_bump: u8,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub creates: Vec<CreatePda>,
     pub transfers: Vec<TokenTransfer>,
+    pub external_cpis: Vec<ExternalCpi>,
 }
 
 struct Ctx<'a> {
@@ -404,6 +456,40 @@ pub fn process(
             epoch_spend_cap,
             min_raise_quote_amount,
         )?,
+        Instruction::CreateFairLaunchAtomicWithLp {
+            sale_supply,
+            max_budget,
+            commit_deadline,
+            reveal_deadline,
+            locked_amount,
+            cliff_ts,
+            agent_spender,
+            epoch_duration_secs,
+            epoch_spend_cap,
+            min_raise_quote_amount,
+            lp_reserve_amount,
+            lp_quote_bps,
+        } => create_fair_launch_atomic_with_lp(
+            &mut ctx,
+            sale_supply,
+            max_budget,
+            commit_deadline,
+            reveal_deadline,
+            locked_amount,
+            cliff_ts,
+            agent_spender,
+            epoch_duration_secs,
+            epoch_spend_cap,
+            min_raise_quote_amount,
+            lp_reserve_amount,
+            lp_quote_bps,
+        )?,
+        Instruction::SeedRaydiumCpmmLp { auction_id, open_time } => {
+            seed_raydium_cpmm_lp(&mut ctx, auction_id, open_time)?
+        }
+        Instruction::ReclaimCancelledLpReserve { auction_id } => {
+            reclaim_cancelled_lp_reserve(&mut ctx, auction_id)?
+        }
     }
     Ok(ctx.out)
 }
@@ -495,7 +581,9 @@ fn blank_auction(id: u64, kind: Kind, creator: Pubkey, bump: u8, vault_bump: u8)
         clearing_done: false,
         bidders: vec![ZERO_KEY; 64],
         min_raise_quote_amount: 0,
+        lp_quote_bps: 0,
         layout_v2: true,
+        layout_v3: false,
     }
 }
 
@@ -1025,7 +1113,9 @@ fn settle_creator(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
             if a.min_raise_quote_amount > 0 && a.raised < a.min_raise_quote_amount {
                 return Err(Error::WrongStatus);
             }
-            (a.raised, a.sale_supply.checked_sub(a.sold).ok_or(Error::Overflow)?)
+            let lp_usdc = compute_lp_usdc_amount(a.raised, a.lp_quote_bps)?;
+            let creator_usdc = a.raised.checked_sub(lp_usdc).ok_or(Error::Overflow)?;
+            (creator_usdc, a.sale_supply.checked_sub(a.sold).ok_or(Error::Overflow)?)
         }
         (Status::Cleared, Kind::ReverseAgent) => (a.max_budget.checked_sub(a.winning_bid).ok_or(Error::Overflow)?, 0),
         _ => return Err(Error::WrongStatus),
@@ -1822,6 +1912,505 @@ fn create_fair_launch_atomic(
         vault_bump: treasury_vault_bump,
     };
     ctx.store(5, tv.encode());
+    Ok(())
+}
+
+
+fn load_lp_reserve(ctx: &Ctx, i: usize, auction_id: u64, launch_mint: &Pubkey) -> Result<LpReserve, Error> {
+    ctx.program_owned(i)?;
+    let a = ctx.get(i)?;
+    let lp = LpReserve::decode(&a.data)?;
+    if lp.auction_id != auction_id || lp.launch_mint != *launch_mint {
+        return Err(Error::InvalidAccountData);
+    }
+    let id_le = auction_id.to_le_bytes();
+    verify_pda(&a.key, &[SEED_LP_RESERVE, &id_le, launch_mint], lp.bump, ctx.program_id)?;
+    Ok(lp)
+}
+
+/// Atomic full-supply fair-launch with 365-day keyless TreasuryVault AND Raydium CPMM Auto-LP reserve.
+/// Enforces sale_supply + locked_amount + lp_reserve_amount == mint_supply (0% unlocked creator Day-1 supply).
+#[allow(clippy::too_many_arguments)]
+fn create_fair_launch_atomic_with_lp(
+    ctx: &mut Ctx,
+    sale_supply: u64,
+    max_budget: u64,
+    commit_deadline: i64,
+    reveal_deadline: i64,
+    locked_amount: u64,
+    cliff_ts: i64,
+    agent_spender: Pubkey,
+    epoch_duration_secs: i64,
+    epoch_spend_cap: u64,
+    min_raise_quote_amount: u64,
+    lp_reserve_amount: u64,
+    lp_quote_bps: u16,
+) -> Result<(), Error> {
+    // 0 seller(s,w), 1 config(w), 2 auction(w), 3 vault(w), 4 launch_vault(w),
+    // 5 treasury(w), 6 treasury_vault(w), 7 lp_reserve(w), 8 lp_authority,
+    // 9 lp_token_vault(w), 10 seller_launch_ata(w), 11 launch_mint, 12 usdc_mint,
+    // 13 token_program, 14 system_program
+    let seller = ctx.signer(0)?;
+    ctx.writable(0)?;
+    require_not_paused(ctx)?;
+    let cancel_after = check_deadlines(ctx.now, commit_deadline, reveal_deadline)?;
+    if sale_supply == 0 || max_budget == 0 || locked_amount == 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if lp_reserve_amount == 0 || lp_quote_bps == 0 || (lp_quote_bps as u128) > BPS_DENOM {
+        return Err(Error::InvalidLpConfig);
+    }
+    let min_cliff = ctx.now.checked_add(MIN_TREASURY_CLIFF_SECS).ok_or(Error::Overflow)?;
+    if cliff_ts < min_cliff {
+        return Err(Error::CliffTooShort);
+    }
+    if agent_spender == ZERO_KEY {
+        return Err(Error::InvalidKey);
+    }
+    if epoch_duration_secs <= 0 {
+        return Err(Error::InvalidEpochDuration);
+    }
+    if epoch_spend_cap == 0 {
+        return Err(Error::InvalidCaps);
+    }
+    ctx.token_program(13)?;
+    ctx.system_program(14)?;
+    ctx.usdc_mint(12)?;
+    let launch_mint = ctx.get(11)?.key;
+    let usdc_mint = ctx.get(12)?.key;
+    if launch_mint == usdc_mint {
+        return Err(Error::InvalidMint);
+    }
+    // Classic SPL Token only, revoked mint_authority (51), revoked freeze_authority (53), >= 20% sale_supply (49).
+    let mint_supply = check_fair_launch_mint(ctx.get(11)?, sale_supply)?;
+    // Enforce 100% full-supply lock across all 3 buckets: 0% remains unlocked in creator wallet on Day 1.
+    let total_allocated = sale_supply
+        .checked_add(locked_amount)
+        .and_then(|s| s.checked_add(lp_reserve_amount))
+        .ok_or(Error::Overflow)?;
+    if total_allocated != mint_supply {
+        return Err(Error::FullSupplyNotLocked);
+    }
+
+    let seller_ta = ctx.token_account(10, &launch_mint, Some(&seller))?;
+    ctx.writable(10)?;
+    if seller_ta.amount < total_allocated {
+        return Err(Error::InsufficientFunds);
+    }
+
+    let id = next_auction_id(ctx)?;
+    let id_le = id.to_le_bytes();
+    let auction_bump = ctx.fresh_pda(2, &[SEED_AUCTION, &id_le])?;
+    let auction_key = ctx.get(2)?.key;
+    let vault_bump = create_vault(ctx, 3, SEED_VAULT, id, usdc_mint, auction_key)?;
+    let _launch_vault_bump = create_vault(ctx, 4, SEED_LAUNCH_VAULT, id, launch_mint, auction_key)?;
+
+    let treasury_bump = ctx.fresh_pda(5, &[SEED_TREASURY, &id_le, &launch_mint])?;
+    let treasury_key = ctx.get(5)?.key;
+    let treasury_vault_bump = ctx.fresh_pda(6, &[SEED_TREASURY_VAULT, &id_le, &launch_mint])?;
+
+    let lp_reserve_bump = ctx.fresh_pda(7, &[SEED_LP_RESERVE, &id_le, &launch_mint])?;
+    let (expected_lp_auth, lp_authority_bump) = lp_authority_pda(ctx.program_id, id, &launch_mint);
+    let lp_auth_acct = ctx.get(8)?;
+    if lp_auth_acct.key != expected_lp_auth {
+        return Err(Error::InvalidPda);
+    }
+    if lp_auth_acct.owner != SYSTEM_PROGRAM_ID || !lp_auth_acct.data.is_empty() {
+        return Err(Error::WrongOwner);
+    }
+    let lp_token_vault_bump = ctx.fresh_pda(9, &[SEED_LP_TOKEN_VAULT, &id_le, &launch_mint])?;
+
+    ctx.create(2, vec![SEED_AUCTION.to_vec(), id_le.to_vec()], auction_bump, AUCTION_LEN_V3, None);
+    ctx.create(
+        5,
+        vec![SEED_TREASURY.to_vec(), id_le.to_vec(), launch_mint.to_vec()],
+        treasury_bump,
+        TREASURY_LEN,
+        None,
+    );
+    ctx.create(
+        6,
+        vec![SEED_TREASURY_VAULT.to_vec(), id_le.to_vec(), launch_mint.to_vec()],
+        treasury_vault_bump,
+        165,
+        Some((launch_mint, treasury_key)),
+    );
+    ctx.create(
+        7,
+        vec![SEED_LP_RESERVE.to_vec(), id_le.to_vec(), launch_mint.to_vec()],
+        lp_reserve_bump,
+        LP_RESERVE_LEN,
+        None,
+    );
+    ctx.create(
+        9,
+        vec![SEED_LP_TOKEN_VAULT.to_vec(), id_le.to_vec(), launch_mint.to_vec()],
+        lp_token_vault_bump,
+        165,
+        Some((launch_mint, expected_lp_auth)),
+    );
+
+    let src_key = ctx.get(10)?.key;
+    let lv_key = ctx.get(4)?.key;
+    let tv_key = ctx.get(6)?.key;
+    let lp_tv_key = ctx.get(9)?.key;
+    ctx.out.transfers.push(TokenTransfer {
+        source: src_key,
+        destination: lv_key,
+        authority: TransferAuth::OwnerSigner(seller),
+        amount: sale_supply,
+    });
+    ctx.out.transfers.push(TokenTransfer {
+        source: src_key,
+        destination: tv_key,
+        authority: TransferAuth::OwnerSigner(seller),
+        amount: locked_amount,
+    });
+    ctx.out.transfers.push(TokenTransfer {
+        source: src_key,
+        destination: lp_tv_key,
+        authority: TransferAuth::OwnerSigner(seller),
+        amount: lp_reserve_amount,
+    });
+
+    let mut a = blank_auction(id, Kind::ForwardLaunch, seller, auction_bump, vault_bump);
+    a.launch_mint = launch_mint;
+    a.max_budget = max_budget;
+    a.sale_supply = sale_supply;
+    a.commit_deadline = commit_deadline;
+    a.reveal_deadline = reveal_deadline;
+    a.cancel_after = cancel_after;
+    a.min_raise_quote_amount = min_raise_quote_amount;
+    a.lp_quote_bps = lp_quote_bps;
+    a.layout_v2 = true;
+    a.layout_v3 = true;
+    ctx.store(2, a.encode());
+
+    let tv = TreasuryVault {
+        auction_id: id,
+        mint: launch_mint,
+        owner_authority: seller,
+        agent_spender,
+        locked_amount,
+        cliff_ts,
+        created_at: ctx.now,
+        epoch_duration_secs,
+        epoch_spend_cap,
+        current_epoch_index: 0,
+        current_epoch_spent: 0,
+        total_spent: 0,
+        bump: treasury_bump,
+        vault_bump: treasury_vault_bump,
+    };
+    ctx.store(5, tv.encode());
+
+    let lp = LpReserve {
+        auction_id: id,
+        launch_mint,
+        usdc_mint,
+        lp_token_amount: lp_reserve_amount,
+        lp_quote_bps,
+        seeded: false,
+        reclaimed: false,
+        pool_state: ZERO_KEY,
+        usdc_seeded: 0,
+        open_time: 0,
+        bump: lp_reserve_bump,
+        authority_bump: lp_authority_bump,
+        token_vault_bump: lp_token_vault_bump,
+        quote_vault_bump: 0,
+    };
+    ctx.store(7, lp.encode());
+    Ok(())
+}
+
+/// Permissionless single-transaction Raydium CPMM CPI Auto-LP Seeder.
+/// Callable by any signer/crank once the ForwardLaunch auction has graduated (Status::Cleared,
+/// clearing_done == true, raised >= min_raise_quote_amount).
+/// Pins CPI to official Raydium CPMM Devnet program ID, enforces canonical token_0 < token_1
+/// ordering, and locks Raydium LP tokens immutably in the ATA of the keyless `lp_authority` PDA.
+fn seed_raydium_cpmm_lp(ctx: &mut Ctx, auction_id: u64, open_time: u64) -> Result<(), Error> {
+    // 0 caller(s,w), 1 config, 2 auction, 3 vault(w), 4 lp_reserve(w), 5 lp_authority(w),
+    // 6 lp_token_vault(w), 7 lp_quote_vault(w), 8 launch_mint, 9 usdc_mint,
+    // 10 raydium_cpmm_program, 11 amm_config, 12 raydium_authority, 13 pool_state(w,s*),
+    // 14 lp_mint(w), 15 creator_lp_token(w), 16 token_0_vault(w), 17 token_1_vault(w),
+    // 18 create_pool_fee(w), 19 observation_state(w), 20 token_program,
+    // 21 associated_token_program, 22 system_program, 23 rent_sysvar
+    let _caller = ctx.signer(0)?;
+    ctx.writable(0)?;
+    let c = ctx.config(1)?;
+    let a = ctx.auction(2, auction_id)?;
+    if a.kind != Kind::ForwardLaunch || a.status != Status::Cleared || !a.clearing_done {
+        return Err(Error::WrongStatus);
+    }
+    if a.min_raise_quote_amount > 0 && a.raised < a.min_raise_quote_amount {
+        return Err(Error::WrongStatus);
+    }
+    if a.lp_quote_bps == 0 {
+        return Err(Error::InvalidLpConfig);
+    }
+
+    ctx.writable(3)?;
+    ctx.writable(4)?;
+    ctx.writable(5)?;
+    ctx.writable(6)?;
+    ctx.writable(7)?;
+    ctx.writable(13)?;
+    ctx.writable(14)?;
+    ctx.writable(15)?;
+    ctx.writable(16)?;
+    ctx.writable(17)?;
+    ctx.writable(18)?;
+    ctx.writable(19)?;
+
+    ctx.token_program(20)?;
+    if ctx.get(21)?.key != associated_token_program_id() {
+        return Err(Error::InvalidTokenProgram);
+    }
+    ctx.system_program(22)?;
+    if ctx.get(23)?.key != sysvar_rent_id() {
+        return Err(Error::InvalidAccountData);
+    }
+
+    // Strict pinned Raydium CPMM Devnet program ID — zero arbitrary CPI possible.
+    let raydium_pid = raydium_cpmm_devnet_program_id();
+    if ctx.get(10)?.key != raydium_pid {
+        return Err(Error::InvalidRaydiumProgram);
+    }
+
+    if ctx.get(8)?.key != a.launch_mint || ctx.get(9)?.key != c.usdc_mint {
+        return Err(Error::InvalidMint);
+    }
+    if a.launch_mint == c.usdc_mint {
+        return Err(Error::InvalidMint);
+    }
+
+    let mut lp = load_lp_reserve(ctx, 4, auction_id, &a.launch_mint)?;
+    if lp.usdc_mint != c.usdc_mint || lp.lp_quote_bps != a.lp_quote_bps {
+        return Err(Error::InvalidLpConfig);
+    }
+    if lp.seeded || lp.reclaimed {
+        return Err(Error::LpAlreadySeeded);
+    }
+
+    let id_le = auction_id.to_le_bytes();
+    let lp_auth_acct = ctx.get(5)?;
+    verify_pda(
+        &lp_auth_acct.key,
+        &[SEED_LP_AUTHORITY, &id_le, &a.launch_mint],
+        lp.authority_bump,
+        ctx.program_id,
+    )?;
+    // Must be SystemProgram-owned with 0 bytes of data so Raydium's system_program::transfer/create_account
+    // from lp_authority succeeds on-chain.
+    if lp_auth_acct.owner != SYSTEM_PROGRAM_ID || !lp_auth_acct.data.is_empty() {
+        return Err(Error::WrongOwner);
+    }
+    let lp_authority_key = lp_auth_acct.key;
+
+    // Verify LP launch token vault PDA & balance.
+    let lp_token_vault_key = ctx.get(6)?.key;
+    verify_pda(
+        &lp_token_vault_key,
+        &[SEED_LP_TOKEN_VAULT, &id_le, &a.launch_mint],
+        lp.token_vault_bump,
+        ctx.program_id,
+    )?;
+    let lp_tv = ctx.token_account(6, &a.launch_mint, Some(&lp_authority_key))?;
+    if lp.lp_token_amount == 0 || lp_tv.amount < lp.lp_token_amount {
+        return Err(Error::InsufficientFunds);
+    }
+
+    // Compute exact LP USDC share (identical math to settle_creator -> zero double-withdraw).
+    let lp_usdc_amount = compute_lp_usdc_amount(a.raised, lp.lp_quote_bps)?;
+    if lp_usdc_amount == 0 {
+        return Err(Error::InvalidAmount);
+    }
+    let auction_vault = ctx.vault(3, auction_id, &a, false)?;
+    if auction_vault.amount < lp_usdc_amount {
+        return Err(Error::InsufficientFunds);
+    }
+
+    // Verify immutable LP lock: creator_lp_token MUST be the canonical ATA of (lp_authority, lp_mint).
+    let lp_mint_key = ctx.get(14)?.key;
+    let atp_id = associated_token_program_id();
+    let (expected_lp_ata, _) =
+        find_program_address(&[&lp_authority_key, &TOKEN_PROGRAM_ID, &lp_mint_key], &atp_id)
+            .ok_or(Error::InvalidLpRecipient)?;
+    if ctx.get(15)?.key != expected_lp_ata {
+        return Err(Error::InvalidLpRecipient);
+    }
+
+    // Create fresh lp_quote_vault PDA owned by lp_authority for USDC.
+    let lp_quote_vault_bump = ctx.fresh_pda(7, &[SEED_LP_QUOTE_VAULT, &id_le, &a.launch_mint])?;
+    let lp_quote_vault_key = ctx.get(7)?.key;
+    ctx.create(
+        7,
+        vec![SEED_LP_QUOTE_VAULT.to_vec(), id_le.to_vec(), a.launch_mint.to_vec()],
+        lp_quote_vault_bump,
+        165,
+        Some((c.usdc_mint, lp_authority_key)),
+    );
+
+    // Checks-Effects-Interactions: mark seeded BEFORE transfers and external CPI.
+    let pool_state_acct = ctx.get(13)?;
+    let pool_state_key = pool_state_acct.key;
+    let pool_state_is_signer = pool_state_acct.is_signer;
+    lp.seeded = true;
+    lp.pool_state = pool_state_key;
+    lp.usdc_seeded = lp_usdc_amount;
+    lp.open_time = open_time;
+    lp.quote_vault_bump = lp_quote_vault_bump;
+    ctx.store(4, lp.encode());
+
+    // Transfer earmarked USDC from auction vault -> lp_quote_vault via auction PDA signer.
+    let auction_vault_key = ctx.get(3)?.key;
+    ctx.out.transfers.push(TokenTransfer {
+        source: auction_vault_key,
+        destination: lp_quote_vault_key,
+        authority: TransferAuth::Pda {
+            seeds: vec![SEED_AUCTION.to_vec(), id_le.to_vec()],
+            bump: a.bump,
+        },
+        amount: lp_usdc_amount,
+    });
+
+    // Canonical Raydium CPMM token ordering: token_0_mint < token_1_mint lexicographically by pubkey bytes.
+    let (token_0_mint, token_1_mint, creator_token_0, creator_token_1, init_amount_0, init_amount_1) =
+        if a.launch_mint < c.usdc_mint {
+            (
+                a.launch_mint,
+                c.usdc_mint,
+                lp_token_vault_key,
+                lp_quote_vault_key,
+                lp.lp_token_amount,
+                lp_usdc_amount,
+            )
+        } else {
+            (
+                c.usdc_mint,
+                a.launch_mint,
+                lp_quote_vault_key,
+                lp_token_vault_key,
+                lp_usdc_amount,
+                lp.lp_token_amount,
+            )
+        };
+
+    // Build exact 32-byte Raydium cp-swap initialize instruction payload.
+    let mut cpi_data = Vec::with_capacity(32);
+    cpi_data.extend_from_slice(&RAYDIUM_CPMM_INIT_DISCRIMINATOR);
+    cpi_data.extend_from_slice(&init_amount_0.to_le_bytes());
+    cpi_data.extend_from_slice(&init_amount_1.to_le_bytes());
+    cpi_data.extend_from_slice(&open_time.to_le_bytes());
+
+    let amm_config_key = ctx.get(11)?.key;
+    let raydium_auth_key = ctx.get(12)?.key;
+    let token_0_vault_key = ctx.get(16)?.key;
+    let token_1_vault_key = ctx.get(17)?.key;
+    let create_pool_fee_key = ctx.get(18)?.key;
+    let observation_state_key = ctx.get(19)?.key;
+    let rent_key = sysvar_rent_id();
+
+    // Exact 20-account Raydium CPMM Initialize layout.
+    let cpi_accounts = vec![
+        ExternalCpiMeta { key: lp_authority_key, is_signer: true, is_writable: true }, // 1. creator
+        ExternalCpiMeta { key: amm_config_key, is_signer: false, is_writable: false }, // 2. amm_config
+        ExternalCpiMeta { key: raydium_auth_key, is_signer: false, is_writable: false }, // 3. authority
+        ExternalCpiMeta { key: pool_state_key, is_signer: pool_state_is_signer, is_writable: true }, // 4. pool_state
+        ExternalCpiMeta { key: token_0_mint, is_signer: false, is_writable: false }, // 5. token_0_mint
+        ExternalCpiMeta { key: token_1_mint, is_signer: false, is_writable: false }, // 6. token_1_mint
+        ExternalCpiMeta { key: lp_mint_key, is_signer: false, is_writable: true }, // 7. lp_mint
+        ExternalCpiMeta { key: creator_token_0, is_signer: false, is_writable: true }, // 8. creator_token_0
+        ExternalCpiMeta { key: creator_token_1, is_signer: false, is_writable: true }, // 9. creator_token_1
+        ExternalCpiMeta { key: expected_lp_ata, is_signer: false, is_writable: true }, // 10. creator_lp_token
+        ExternalCpiMeta { key: token_0_vault_key, is_signer: false, is_writable: true }, // 11. token_0_vault
+        ExternalCpiMeta { key: token_1_vault_key, is_signer: false, is_writable: true }, // 12. token_1_vault
+        ExternalCpiMeta { key: create_pool_fee_key, is_signer: false, is_writable: true }, // 13. create_pool_fee
+        ExternalCpiMeta { key: observation_state_key, is_signer: false, is_writable: true }, // 14. observation_state
+        ExternalCpiMeta { key: TOKEN_PROGRAM_ID, is_signer: false, is_writable: false }, // 15. token_program
+        ExternalCpiMeta { key: TOKEN_PROGRAM_ID, is_signer: false, is_writable: false }, // 16. token_0_program
+        ExternalCpiMeta { key: TOKEN_PROGRAM_ID, is_signer: false, is_writable: false }, // 17. token_1_program
+        ExternalCpiMeta { key: atp_id, is_signer: false, is_writable: false }, // 18. associated_token_program
+        ExternalCpiMeta { key: SYSTEM_PROGRAM_ID, is_signer: false, is_writable: false }, // 19. system_program
+        ExternalCpiMeta { key: rent_key, is_signer: false, is_writable: false }, // 20. rent
+    ];
+
+    ctx.out.external_cpis.push(ExternalCpi {
+        program_id: raydium_pid,
+        accounts: cpi_accounts,
+        data: cpi_data,
+        signer_seeds: vec![
+            SEED_LP_AUTHORITY.to_vec(),
+            id_le.to_vec(),
+            a.launch_mint.to_vec(),
+        ],
+        signer_bump: lp.authority_bump,
+    });
+    Ok(())
+}
+
+/// Clean wind-down reclaim of unused LP reserve launch tokens ONLY when a ForwardLaunch auction
+/// transitions to Status::Cancelled (missed min_raise_quote_amount or emergency cancel).
+/// Permissionless push-capable: destination MUST be an SPL Token account owned by auction.creator.
+fn reclaim_cancelled_lp_reserve(ctx: &mut Ctx, auction_id: u64) -> Result<(), Error> {
+    // 0 caller(s), 1 config, 2 auction, 3 lp_reserve(w), 4 lp_authority, 5 lp_token_vault(w),
+    // 6 destination(w), 7 token_program
+    let _caller = ctx.signer(0)?;
+    let _c = ctx.config(1)?;
+    let a = ctx.auction(2, auction_id)?;
+    if a.kind != Kind::ForwardLaunch || a.status != Status::Cancelled {
+        return Err(Error::WrongStatus);
+    }
+    ctx.writable(3)?;
+    ctx.writable(5)?;
+    ctx.writable(6)?;
+    ctx.token_program(7)?;
+
+    let mut lp = load_lp_reserve(ctx, 3, auction_id, &a.launch_mint)?;
+    if lp.seeded || lp.reclaimed {
+        return Err(Error::LpAlreadySeeded);
+    }
+
+    let id_le = auction_id.to_le_bytes();
+    let lp_authority_key = ctx.get(4)?.key;
+    verify_pda(
+        &lp_authority_key,
+        &[SEED_LP_AUTHORITY, &id_le, &a.launch_mint],
+        lp.authority_bump,
+        ctx.program_id,
+    )?;
+    let lp_token_vault_key = ctx.get(5)?.key;
+    verify_pda(
+        &lp_token_vault_key,
+        &[SEED_LP_TOKEN_VAULT, &id_le, &a.launch_mint],
+        lp.token_vault_bump,
+        ctx.program_id,
+    )?;
+    let lp_tv = ctx.token_account(5, &a.launch_mint, Some(&lp_authority_key))?;
+    if lp.lp_token_amount == 0 || lp_tv.amount < lp.lp_token_amount {
+        return Err(Error::InsufficientFunds);
+    }
+    // Strictly lock destination owner to auction.creator — zero fund redirection possible.
+    let _dst = ctx.token_account(6, &a.launch_mint, Some(&a.creator))?;
+    let dst_key = ctx.get(6)?.key;
+
+    lp.reclaimed = true;
+    ctx.store(3, lp.encode());
+
+    ctx.out.transfers.push(TokenTransfer {
+        source: lp_token_vault_key,
+        destination: dst_key,
+        authority: TransferAuth::Pda {
+            seeds: vec![
+                SEED_LP_AUTHORITY.to_vec(),
+                id_le.to_vec(),
+                a.launch_mint.to_vec(),
+            ],
+            bump: lp.authority_bump,
+        },
+        amount: lp.lp_token_amount,
+    });
     Ok(())
 }
 

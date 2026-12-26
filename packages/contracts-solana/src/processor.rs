@@ -23,6 +23,7 @@ pub const HOUR_SECS: i64 = 3_600;
 pub const WINDOW_HOURS: u64 = 25;
 pub const FAIR_LAUNCH_MIN_AUCTION_BPS: u128 = 2_000; // >= 20% Day-1 circulating auction supply
 pub const BPS_DENOM: u128 = 10_000;
+pub const MIN_TREASURY_CLIFF_SECS: i64 = 30 * 24 * 60 * 60; // 30-day hard on-chain floor
 
 /// SPL Token program (classic). Token-2022 is deliberately NOT accepted.
 pub const TOKEN_PROGRAM_ID: Pubkey = [
@@ -1257,7 +1258,16 @@ fn treasury_vault_checked(
 
 /// Create a fair-launch locked dev/treasury vault PDA with a hard on-chain cliff and
 /// spend-capped AI-agent spender authority.
-/// Enforces >= 20% (2000 bps) Day-1 circulating auction supply and standard SPL Token only.
+///
+/// Security invariants enforced on-chain:
+/// - Protocol must not be paused (`config` at index 1).
+/// - Auction must be a non-cancelled `ForwardLaunch` owned by `owner_authority`.
+/// - Launch mint must be a classic SPL Token mint (`TOKEN_PROGRAM_ID`, never Token-2022)
+///   with **revoked mint authority** (`mint_authority_option == 0`) and non-zero `supply`.
+/// - Fair-launch supply rule: `sale_supply + locked_amount <= mint_supply` AND
+///   `sale_supply / mint_supply >= 20%` (`2000 bps` of total real on-chain mint supply).
+/// - Hard on-chain cliff floor: `cliff_ts >= now + MIN_TREASURY_CLIFF_SECS` (30 days).
+/// - Spend cap uses a **fixed-epoch window** resetting at each `epoch_duration_secs` boundary from `cliff_ts`.
 fn create_treasury_vault(
     ctx: &mut Ctx,
     auction_id: u64,
@@ -1267,15 +1277,16 @@ fn create_treasury_vault(
     epoch_duration_secs: i64,
     epoch_spend_cap: u64,
 ) -> Result<(), Error> {
-    // 0 owner_authority(s,w), 1 auction, 2 treasury(w), 3 treasury_vault(w),
-    // 4 owner_token_ata(w), 5 mint, 6 token_program, 7 system_program
+    // 0 owner_authority(s,w), 1 config, 2 auction, 3 treasury(w), 4 treasury_vault(w),
+    // 5 owner_token_ata(w), 6 mint, 7 token_program, 8 system_program
     let owner = ctx.signer(0)?;
     ctx.writable(0)?;
-    ctx.writable(2)?;
+    require_not_paused(ctx)?;
     ctx.writable(3)?;
     ctx.writable(4)?;
-    let auction = ctx.auction(1, auction_id)?;
-    if auction.kind != Kind::ForwardLaunch {
+    ctx.writable(5)?;
+    let auction = ctx.auction(2, auction_id)?;
+    if auction.kind != Kind::ForwardLaunch || auction.status == Status::Cancelled {
         return Err(Error::WrongStatus);
     }
     if owner != auction.creator {
@@ -1284,8 +1295,12 @@ fn create_treasury_vault(
     if locked_amount == 0 {
         return Err(Error::InvalidAmount);
     }
-    if ctx.now < 0 || cliff_ts < ctx.now {
+    if ctx.now < 0 {
         return Err(Error::InvalidCliff);
+    }
+    let min_cliff = ctx.now.checked_add(MIN_TREASURY_CLIFF_SECS).ok_or(Error::Overflow)?;
+    if cliff_ts < min_cliff {
+        return Err(Error::CliffTooShort);
     }
     if agent_spender == ZERO_KEY {
         return Err(Error::InvalidKey);
@@ -1296,51 +1311,76 @@ fn create_treasury_vault(
     if epoch_spend_cap == 0 {
         return Err(Error::InvalidCaps);
     }
-    // Fair-launch supply check: auction.sale_supply / (auction.sale_supply + locked_amount) >= 20%
-    let sale_u128 = auction.sale_supply as u128;
-    let total_u128 = sale_u128.checked_add(locked_amount as u128).ok_or(Error::Overflow)?;
-    let lhs = sale_u128.checked_mul(BPS_DENOM).ok_or(Error::Overflow)?;
-    let rhs = total_u128.checked_mul(FAIR_LAUNCH_MIN_AUCTION_BPS).ok_or(Error::Overflow)?;
-    if lhs < rhs {
-        return Err(Error::FairLaunchShareTooLow);
-    }
 
-    ctx.token_program(6)?;
-    ctx.system_program(7)?;
-    let mint_key = ctx.get(5)?.key;
+    ctx.token_program(7)?;
+    ctx.system_program(8)?;
+    let mint_acc = ctx.get(6)?;
+    let mint_key = mint_acc.key;
     if mint_key != auction.launch_mint || mint_key == circle_devnet_usdc_mint() {
         return Err(Error::InvalidMint);
     }
     // Standard SPL Token only (rejects Token-2022 and uninitialized mints).
-    check_mint(ctx.get(5)?, None)?;
+    check_mint(mint_acc, None)?;
 
-    let src = ctx.token_account(4, &mint_key, Some(&owner))?;
+    // HIGH-1: Inspect live SPL Mint bytes (82 bytes):
+    //   [0..4]   mint_authority_option (0 = None/revoked, 1 = Some/active)
+    //   [36..44] total on-chain supply (u64 LE)
+    let mint_auth_opt = u32::from_le_bytes([
+        mint_acc.data[0],
+        mint_acc.data[1],
+        mint_acc.data[2],
+        mint_acc.data[3],
+    ]);
+    if mint_auth_opt != 0 {
+        return Err(Error::MintAuthorityNotRevoked);
+    }
+    let mut supply_bytes = [0u8; 8];
+    supply_bytes.copy_from_slice(&mint_acc.data[36..44]);
+    let mint_supply = u64::from_le_bytes(supply_bytes);
+    if mint_supply == 0 {
+        return Err(Error::InvalidMint);
+    }
+    let allocated = auction.sale_supply.checked_add(locked_amount).ok_or(Error::Overflow)?;
+    if allocated > mint_supply {
+        return Err(Error::InvalidAmount);
+    }
+    // Fair-launch supply check against TOTAL real on-chain mint supply:
+    //   sale_supply / mint_supply >= 20% (2000 bps)
+    let sale_u128 = auction.sale_supply as u128;
+    let supply_u128 = mint_supply as u128;
+    let lhs = sale_u128.checked_mul(BPS_DENOM).ok_or(Error::Overflow)?;
+    let rhs = supply_u128.checked_mul(FAIR_LAUNCH_MIN_AUCTION_BPS).ok_or(Error::Overflow)?;
+    if lhs < rhs {
+        return Err(Error::FairLaunchShareTooLow);
+    }
+
+    let src = ctx.token_account(5, &mint_key, Some(&owner))?;
     if src.amount < locked_amount {
         return Err(Error::InsufficientFunds);
     }
 
     let id_le = auction_id.to_le_bytes();
-    let bump = ctx.fresh_pda(2, &[SEED_TREASURY, &id_le, &mint_key])?;
+    let bump = ctx.fresh_pda(3, &[SEED_TREASURY, &id_le, &mint_key])?;
     let (treasury_key, _) = treasury_pda(ctx.program_id, auction_id, &mint_key);
-    let vault_bump = ctx.fresh_pda(3, &[SEED_TREASURY_VAULT, &id_le, &mint_key])?;
+    let vault_bump = ctx.fresh_pda(4, &[SEED_TREASURY_VAULT, &id_le, &mint_key])?;
 
     ctx.create(
-        2,
+        3,
         vec![SEED_TREASURY.to_vec(), id_le.to_vec(), mint_key.to_vec()],
         bump,
         TREASURY_LEN,
         None,
     );
     ctx.create(
-        3,
+        4,
         vec![SEED_TREASURY_VAULT.to_vec(), id_le.to_vec(), mint_key.to_vec()],
         vault_bump,
         165,
         Some((mint_key, treasury_key)),
     );
 
-    let src_key = ctx.get(4)?.key;
-    let vault_key = ctx.get(3)?.key;
+    let src_key = ctx.get(5)?.key;
+    let vault_key = ctx.get(4)?.key;
     ctx.out.transfers.push(TokenTransfer {
         source: src_key,
         destination: vault_key,
@@ -1364,11 +1404,12 @@ fn create_treasury_vault(
         bump,
         vault_bump,
     };
-    ctx.store(2, tv.encode());
+    ctx.store(3, tv.encode());
     Ok(())
 }
 
-/// Post-cliff, epoch-spend-capped transfer initiated strictly by `agent_spender`.
+/// Post-cliff, fixed-epoch spend-capped transfer initiated strictly by `agent_spender`.
+/// Spend cap resets at each fixed `epoch_duration_secs` boundary from `cliff_ts` (not a sliding window).
 fn treasury_agent_spend(ctx: &mut Ctx, auction_id: u64, amount: u64) -> Result<(), Error> {
     // 0 agent_spender(s), 1 treasury(w), 2 treasury_vault(w), 3 destination(w), 4 mint, 5 token_program
     let signer = ctx.signer(0)?;

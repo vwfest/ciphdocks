@@ -51,6 +51,17 @@ impl World {
         d[45] = 1;
         self.accounts.insert(k, Stored { owner: TOKEN_PROGRAM_ID, lamports: 1, data: d });
     }
+    pub fn mint_with_supply(&mut self, k: Key, decimals: u8, supply: u64, mint_authority: Option<Key>) {
+        let mut d = vec![0u8; 82];
+        if let Some(auth) = mint_authority {
+            d[0..4].copy_from_slice(&1u32.to_le_bytes());
+            d[4..36].copy_from_slice(&auth);
+        }
+        d[36..44].copy_from_slice(&supply.to_le_bytes());
+        d[44] = decimals;
+        d[45] = 1;
+        self.accounts.insert(k, Stored { owner: TOKEN_PROGRAM_ID, lamports: 1, data: d });
+    }
     pub fn token_account(&mut self, k: Key, mint: Key, owner: Key, amount: u64) {
         let mut d = vec![0u8; 165];
         d[0..32].copy_from_slice(&mint);

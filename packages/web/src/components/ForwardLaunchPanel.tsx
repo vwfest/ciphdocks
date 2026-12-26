@@ -19,6 +19,7 @@ import {
   buildCreateAccountWithSeedIx,
   buildCreateAtaIdempotentIx,
   buildCreateForwardLaunchIx,
+  buildCreateTreasuryVaultIx,
   buildEmergencyCancelIx,
   buildInitializeIx,
   buildInitializeMint2Ix,
@@ -42,7 +43,9 @@ import {
   generateCanonicalSalt,
   getMinimumRentForMint,
   hexToBytes,
+  isNonZeroSolanaAddress,
   isValidSolanaAddress,
+  parseCliffDays,
   parseDecimalToBaseUnits,
   signAndSendDevnetTx,
   treasuryPda,
@@ -191,6 +194,16 @@ interface ReviewSummary {
   commitDeadline: bigint;
   revealDeadline: bigint;
   sellerLaunchAta: string;
+  treasuryLock?: {
+    lockedAmountBase: bigint;
+    lockedAmountFormatted: string;
+    cliffTs: bigint;
+    cliffDays: bigint;
+    agentSpender: string;
+    epochDurationSecs: bigint;
+    epochSpendCapBase: bigint;
+    epochSpendCapFormatted: string;
+  };
 }
 
 export function ForwardLaunchPanel({
@@ -363,7 +376,7 @@ export function ForwardLaunchPanel({
       const lockedTreasury = lockedTreasuryInput.trim()
         ? parseDecimalToBaseUnits(lockedTreasuryInput, dec)
         : 0n;
-      const cliffDays = BigInt(Math.max(0, Math.floor(Number(cliffDaysPreset) || 0)));
+      const cliffDays = lockedTreasury > 0n ? parseCliffDays(cliffDaysPreset) : 0n;
       const alloc = validateFairLaunchAllocation({
         auctionSupply,
         liquidityReserve,
@@ -584,7 +597,7 @@ export function ForwardLaunchPanel({
       const lockedBase = lockedTreasuryInput.trim()
         ? parseDecimalToBaseUnits(lockedTreasuryInput, mintInspection.mint.decimals)
         : 0n;
-      const cliffDays = BigInt(Math.max(0, Math.floor(Number(cliffDaysPreset) || 0)));
+      const cliffDays = lockedBase > 0n ? parseCliffDays(cliffDaysPreset) : 0n;
       validateFairLaunchAllocation({
         auctionSupply: saleSupplyBase,
         liquidityReserve: liqBase,
@@ -618,6 +631,47 @@ export function ForwardLaunchPanel({
     const needsInitialize = state.config === null;
     const auctionId = state.config ? state.config.nextId : 1n;
 
+    let treasuryLock: ReviewSummary["treasuryLock"] = undefined;
+    const trimmedAgent = agentSpenderInput.trim();
+    const lockedBase = lockedTreasuryInput.trim()
+      ? parseDecimalToBaseUnits(lockedTreasuryInput, mintInspection.mint.decimals)
+      : 0n;
+    if (lockedBase > 0n && trimmedAgent) {
+      if (!isNonZeroSolanaAddress(trimmedAgent)) {
+        setActionError("AI-Agent Spender Wallet must be a valid non-zero Base58 Solana address.");
+        return;
+      }
+      if (!mintInspection.mint.mintAuthorityRevoked) {
+        setActionError("On-chain TreasuryVault lock requires mint authority to be revoked first.");
+        return;
+      }
+      if (saleSupplyBase + lockedBase > mintInspection.ownerBalance) {
+        setActionError("Auction supply + locked treasury exceeds your Devnet token balance.");
+        return;
+      }
+      let cliffDays: bigint;
+      let epochCapBase: bigint;
+      try {
+        cliffDays = parseCliffDays(cliffDaysPreset);
+        epochCapBase = parseDecimalToBaseUnits(epochCapInput, mintInspection.mint.decimals);
+        if (epochCapBase <= 0n) throw new Error("Fixed-epoch spend cap must be greater than 0.");
+      } catch (e) {
+        setActionError(walletErrMessage(e));
+        return;
+      }
+      const nowUnix = BigInt(Math.floor(Date.now() / 1000));
+      treasuryLock = {
+        lockedAmountBase: lockedBase,
+        lockedAmountFormatted: formatBaseUnits(lockedBase, mintInspection.mint.decimals),
+        cliffTs: nowUnix + cliffDays * 86_400n,
+        cliffDays,
+        agentSpender: trimmedAgent,
+        epochDurationSecs: 86_400n,
+        epochSpendCapBase: epochCapBase,
+        epochSpendCapFormatted: formatBaseUnits(epochCapBase, mintInspection.mint.decimals),
+      };
+    }
+
     setReviewSummary({
       auctionId,
       needsInitialize,
@@ -630,6 +684,7 @@ export function ForwardLaunchPanel({
       commitDeadline: commitSec,
       revealDeadline: revealSec,
       sellerLaunchAta,
+      treasuryLock,
     });
   }
 
@@ -675,6 +730,21 @@ export function ForwardLaunchPanel({
           revealDeadline: reviewSummary.revealDeadline,
         }),
       );
+      if (reviewSummary.treasuryLock) {
+        ixs.push(
+          await buildCreateTreasuryVaultIx({
+            ownerAuthority: solanaAddress,
+            auctionId: liveAuctionId,
+            mint: reviewSummary.launchMint,
+            ownerTokenAta: reviewSummary.sellerLaunchAta,
+            lockedAmount: reviewSummary.treasuryLock.lockedAmountBase,
+            cliffTs: reviewSummary.treasuryLock.cliffTs,
+            agentSpender: reviewSummary.treasuryLock.agentSpender,
+            epochDurationSecs: reviewSummary.treasuryLock.epochDurationSecs,
+            epochSpendCap: reviewSummary.treasuryLock.epochSpendCapBase,
+          }),
+        );
+      }
 
       const { signature: sig, confirmed } = await signAndSendDevnetTx({
         instructions: ixs,
@@ -1489,7 +1559,7 @@ export function ForwardLaunchPanel({
             </div>
             <div className="grid-2">
               <label className="field">
-                <span>Liquidity / Reserve Tokens</span>
+                <span>Unescrowed (Creator / Liquidity) Tokens</span>
                 <input
                   type="text"
                   inputMode="decimal"
@@ -1518,7 +1588,7 @@ export function ForwardLaunchPanel({
                 />
               </label>
               <label className="field">
-                <span>AI-Agent Spender Wallet (optional · post-cliff cap: {epochCapInput}/day)</span>
+                <span>AI-Agent Spender Wallet (sets on-chain lock · fixed-epoch 24h cap: {epochCapInput})</span>
                 <input
                   type="text"
                   className="mono"
@@ -1544,7 +1614,7 @@ export function ForwardLaunchPanel({
               <div className="notice ok small">
                 <strong>Pre-Auction Fair-Launch Split:</strong>{" "}
                 Auction <strong>{(Number(createAllocationPreview.alloc.auctionBps) / 100).toFixed(1)}%</strong> (min {Number(FAIR_LAUNCH_MIN_AUCTION_BPS) / 100}% Day-1) ·{" "}
-                Liquidity <strong>{(Number(createAllocationPreview.alloc.liquidityBps) / 100).toFixed(1)}%</strong> ·{" "}
+                Unescrowed (Creator / Liquidity) <strong>{(Number(createAllocationPreview.alloc.liquidityBps) / 100).toFixed(1)}%</strong> ·{" "}
                 Locked Treasury <strong>{(Number(createAllocationPreview.alloc.lockedTreasuryBps) / 100).toFixed(1)}%</strong> ({createAllocationPreview.cliffDays.toString()}d hard cliff, {ONE_YEAR_CLIFF_SECS === createAllocationPreview.cliffDays * 86_400n ? "1-year preset" : "custom cliff"}) ·{" "}
                 Team TGE Unlock: <strong>0%</strong>
               </div>
@@ -1735,7 +1805,11 @@ export function ForwardLaunchPanel({
                 <div className="quote-box small" style={{ display: "grid", gap: 6, marginTop: 4 }}>
                   <div className="row between wrap gap">
                     <strong>Transparent Pre-Auction Allocation &amp; Public Wallet Disclosure</strong>
-                    <span className="badge ok">0% Team TGE Unlock</span>
+                    {selectedTreasury !== null && selectedTreasury.cliffTs > nowSec ? (
+                      <span className="badge ok">0% Team TGE Unlock</span>
+                    ) : (
+                      <span className="badge warn">No On-Chain Treasury Lock</span>
+                    )}
                   </div>
                   {(() => {
                     const totalSupply = selectedMintInfo?.supply ?? selectedAuction.saleSupply;
@@ -1750,7 +1824,7 @@ export function ForwardLaunchPanel({
                       <div style={{ display: "grid", gap: 4 }}>
                         <div>
                           Auction Escrow: <strong>{formatBaseUnits(selectedAuction.saleSupply, selectedMintDecimals)}</strong> ({pct(selectedAuction.saleSupply)}) ·{" "}
-                          Liquidity / Reserve: <strong>{formatBaseUnits(liqAmt, selectedMintDecimals)}</strong> ({pct(liqAmt)}) ·{" "}
+                          Unescrowed (Creator / Liquidity): <strong>{formatBaseUnits(liqAmt, selectedMintDecimals)}</strong> ({pct(liqAmt)}) ·{" "}
                           Locked Dev/Agent Treasury: <strong>{formatBaseUnits(lockedAmt, selectedMintDecimals)}</strong> ({pct(lockedAmt)})
                         </div>
                         <div className="muted">
@@ -1772,7 +1846,7 @@ export function ForwardLaunchPanel({
                               <a href={devnetAddressExplorerUrl(selectedTreasury.agentSpender)} target="_blank" rel="noreferrer" className="mono">
                                 {shortAddr(selectedTreasury.agentSpender)}
                               </a>{" "}
-                              (Cliff: {formatDualTime(selectedTreasury.cliffTs)} · Cap:{" "}
+                              (Cliff: {formatDualTime(selectedTreasury.cliffTs)} · Fixed-epoch cap:{" "}
                               {formatBaseUnits(selectedTreasury.epochSpendCap, selectedMintDecimals)} /{" "}
                               {(selectedTreasury.epochDurationSecs / 3600n).toString()}h)
                             </>

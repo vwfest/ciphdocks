@@ -53,6 +53,8 @@ pub enum Error {
     EpochCapExceeded = 48,
     FairLaunchShareTooLow = 49,
     InvalidEpochDuration = 50,
+    MintAuthorityNotRevoked = 51,
+    CliffTooShort = 52,
 }
 
 impl From<Error> for u32 {

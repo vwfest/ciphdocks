@@ -27,6 +27,8 @@ export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 export const MAX_BIDDERS = 64;
 export const CANCEL_GRACE_SECS = 86_400n;
 export const U64_MAX = (1n << 64n) - 1n;
+export const I64_MAX = (1n << 63n) - 1n;
+export const ZERO_PUBKEY_BASE58 = "11111111111111111111111111111111";
 
 export const CONFIG_LEN = 83;
 export const AUCTION_LEN = 2235;
@@ -34,6 +36,7 @@ export const BID_LEN = 108;
 export const CREDIT_LEN = 82;
 export const TREASURY_LEN = 171;
 export const FAIR_LAUNCH_MIN_AUCTION_BPS = 2_000n;
+export const MIN_TREASURY_CLIFF_SECS = 30n * 24n * 60n * 60n;
 export const ONE_YEAR_CLIFF_SECS = 365n * 24n * 60n * 60n;
 
 export const TAG_CONFIG = 1;
@@ -459,6 +462,28 @@ export interface FairLaunchAllocation {
   teamTgeUnlockBps: bigint;
 }
 
+export function parseCliffDays(input: string): bigint {
+  const trimmed = input.trim();
+  if (!/^[0-9]+$/.test(trimmed)) {
+    throw new Error("Cliff days must be a finite non-negative whole number.");
+  }
+  const days = BigInt(trimmed);
+  if (days <= 0n) {
+    throw new Error("Cliff days must be greater than zero (minimum 30 days for on-chain treasury lock).");
+  }
+  const secs = days * 86_400n;
+  if (secs > I64_MAX) {
+    throw new Error("Cliff duration exceeds i64::MAX.");
+  }
+  return days;
+}
+
+export function isNonZeroSolanaAddress(address: string): boolean {
+  if (!isValidSolanaAddress(address)) return false;
+  const bytes = decodePubkey(address);
+  return bytes.some((b) => b !== 0);
+}
+
 export function validateFairLaunchAllocation(params: {
   auctionSupply: bigint;
   liquidityReserve?: bigint;
@@ -477,8 +502,11 @@ export function validateFairLaunchAllocation(params: {
   if (teamTge !== 0n) {
     throw new Error("Fair-launch policy requires 0% team/investor unlock at TGE.");
   }
-  if (params.cliffSecs < 0n) {
-    throw new Error("Cliff duration cannot be negative.");
+  if (params.cliffSecs < 0n || params.cliffSecs > I64_MAX) {
+    throw new Error("Cliff duration must be within 0..=i64::MAX.");
+  }
+  if (params.lockedTreasury > 0n && params.cliffSecs < MIN_TREASURY_CLIFF_SECS) {
+    throw new Error("On-chain treasury lock requires a minimum 30-day hard cliff (2,592,000 seconds).");
   }
   const totalAllocation = params.auctionSupply + liquidity + params.lockedTreasury + teamTge;
   if (totalAllocation <= 0n || totalAllocation > U64_MAX) {
@@ -1147,6 +1175,11 @@ export async function buildClaimIx(params: {
 
 // ---------------- System & SPL Token Instruction Builders ----------------
 
+/**
+ * Build CreateTreasuryVault (tag 17) instruction.
+ * Account order matches Rust processor.rs::create_treasury_vault (with config PDA at index 1).
+ * Spend cap uses a fixed-epoch window resetting at each fixed epochDurationSecs boundary from cliffTs.
+ */
 export async function buildCreateTreasuryVaultIx(params: {
   ownerAuthority: string;
   auctionId: bigint;
@@ -1163,12 +1196,19 @@ export async function buildCreateTreasuryVaultIx(params: {
   if (params.lockedAmount <= 0n || params.lockedAmount > U64_MAX) {
     throw new Error("lockedAmount must be within 1..=u64::MAX.");
   }
-  if (params.epochDurationSecs <= 0n) {
-    throw new Error("epochDurationSecs must be positive.");
+  if (params.cliffTs < 0n || params.cliffTs > I64_MAX) {
+    throw new Error("cliffTs must be within 0..=i64::MAX.");
+  }
+  if (!isNonZeroSolanaAddress(params.agentSpender)) {
+    throw new Error("agentSpender must be a valid non-zero 32-byte Solana pubkey.");
+  }
+  if (params.epochDurationSecs <= 0n || params.epochDurationSecs > I64_MAX) {
+    throw new Error("epochDurationSecs must be within 1..=i64::MAX.");
   }
   if (params.epochSpendCap <= 0n || params.epochSpendCap > U64_MAX) {
     throw new Error("epochSpendCap must be within 1..=u64::MAX.");
   }
+  const [config] = await configPda(programId);
   const [auction] = await auctionPda(params.auctionId, programId);
   const [treasury] = await treasuryPda(params.auctionId, params.mint, programId);
   const [treasuryVault] = await treasuryVaultPda(params.auctionId, params.mint, programId);
@@ -1176,6 +1216,7 @@ export async function buildCreateTreasuryVaultIx(params: {
     programId,
     keys: [
       { pubkey: params.ownerAuthority, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: false },
       { pubkey: auction, isSigner: false, isWritable: false },
       { pubkey: treasury, isSigner: false, isWritable: true },
       { pubkey: treasuryVault, isSigner: false, isWritable: true },
@@ -1261,6 +1302,9 @@ export async function buildUpdateTreasuryAgentIx(params: {
   programId?: string;
 }): Promise<SolanaInstruction> {
   const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  if (!isNonZeroSolanaAddress(params.newAgentSpender)) {
+    throw new Error("newAgentSpender must be a valid non-zero 32-byte Solana pubkey.");
+  }
   if (params.newEpochSpendCap <= 0n || params.newEpochSpendCap > U64_MAX) {
     throw new Error("newEpochSpendCap must be within 1..=u64::MAX.");
   }

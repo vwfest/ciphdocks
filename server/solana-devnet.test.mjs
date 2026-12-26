@@ -7,6 +7,8 @@ import {
   CONFIG_LEN,
   CREDIT_LEN,
   FAIR_LAUNCH_MIN_AUCTION_BPS,
+  I64_MAX,
+  MIN_TREASURY_CLIFF_SECS,
   ONE_YEAR_CLIFF_SECS,
   TREASURY_LEN,
   SOLANA_DEVNET_DEPLOYER,
@@ -23,6 +25,7 @@ import {
   TAG_TREASURY,
   Token2022RejectedError,
   U64_MAX,
+  ZERO_PUBKEY_BASE58,
   associatedTokenAddress,
   auctionPda,
   bidPda,
@@ -65,8 +68,10 @@ import {
   generateCanonicalSalt,
   hashToField248,
   isCanonicalFr,
+  isNonZeroSolanaAddress,
   isOnCurve,
   launchVaultPda,
+  parseCliffDays,
   parseDecimalToBaseUnits,
   treasuryPda,
   treasuryVaultPda,
@@ -700,9 +705,11 @@ test("TreasuryVault instruction builders (tags 17..20) encode exact little-endia
   // tag(1) + auction_id(8) + locked_amount(8) + cliff_ts(8) + agent_spender(32) + epoch_duration(8) + epoch_cap(8) = 73
   assert.equal(createIx.data.length, 73);
   assert.equal(createIx.data[0], 17);
-  assert.equal(createIx.keys.length, 8);
-  assert.equal(createIx.keys[6].pubkey, SPL_TOKEN_PROGRAM_ID);
-  assert.equal(createIx.keys[7].pubkey, SYSTEM_PROGRAM_ID);
+  const [expectedCfg] = await configPda(SOLANA_DEVNET_PROGRAM_ID);
+  assert.equal(createIx.keys.length, 9);
+  assert.equal(createIx.keys[1].pubkey, expectedCfg);
+  assert.equal(createIx.keys[7].pubkey, SPL_TOKEN_PROGRAM_ID);
+  assert.equal(createIx.keys[8].pubkey, SYSTEM_PROGRAM_ID);
 
   const spendIx = await buildTreasuryAgentSpendIx({
     agentSpender: agent,
@@ -854,4 +861,91 @@ test("canWalletBidOnLaunch blocks creator self-bidding and disconnected wallets"
 
   const ok = canWalletBidOnLaunch(bidder, creator);
   assert.equal(ok.allowed, true);
+});
+
+test("TS bounds checks reject I64_MAX overflow, zero agentSpender, NaN/non-positive cliff days, and <30d cliff floor", async () => {
+  const owner = encodeBase58(new Uint8Array(32).fill(10));
+  const agent = encodeBase58(new Uint8Array(32).fill(20));
+  const mint = encodeBase58(new Uint8Array(32).fill(50));
+  const ata = encodeBase58(new Uint8Array(32).fill(60));
+
+  assert.equal(MIN_TREASURY_CLIFF_SECS, 30n * 86_400n);
+  assert.equal(isNonZeroSolanaAddress(ZERO_PUBKEY_BASE58), false);
+  assert.equal(isNonZeroSolanaAddress(agent), true);
+
+  // cliffTs > I64_MAX rejected
+  await assert.rejects(
+    buildCreateTreasuryVaultIx({
+      ownerAuthority: owner,
+      auctionId: 1n,
+      mint,
+      ownerTokenAta: ata,
+      lockedAmount: 800_000n,
+      cliffTs: I64_MAX + 1n,
+      agentSpender: agent,
+      epochDurationSecs: 86_400n,
+      epochSpendCap: 50_000n,
+    }),
+    /i64::MAX/,
+  );
+
+  // epochDurationSecs > I64_MAX rejected
+  await assert.rejects(
+    buildCreateTreasuryVaultIx({
+      ownerAuthority: owner,
+      auctionId: 1n,
+      mint,
+      ownerTokenAta: ata,
+      lockedAmount: 800_000n,
+      cliffTs: 1_800_000_000n,
+      agentSpender: agent,
+      epochDurationSecs: I64_MAX + 1n,
+      epochSpendCap: 50_000n,
+    }),
+    /i64::MAX/,
+  );
+
+  // Zero pubkey agentSpender rejected in both create & update
+  await assert.rejects(
+    buildCreateTreasuryVaultIx({
+      ownerAuthority: owner,
+      auctionId: 1n,
+      mint,
+      ownerTokenAta: ata,
+      lockedAmount: 800_000n,
+      cliffTs: 1_800_000_000n,
+      agentSpender: ZERO_PUBKEY_BASE58,
+      epochDurationSecs: 86_400n,
+      epochSpendCap: 50_000n,
+    }),
+    /non-zero 32-byte Solana pubkey/,
+  );
+  await assert.rejects(
+    buildUpdateTreasuryAgentIx({
+      ownerAuthority: owner,
+      auctionId: 1n,
+      mint,
+      newAgentSpender: ZERO_PUBKEY_BASE58,
+      newEpochSpendCap: 50_000n,
+    }),
+    /non-zero 32-byte Solana pubkey/,
+  );
+
+  // parseCliffDays rejects NaN, negative, zero, decimals, non-numeric
+  for (const bad of ["", "NaN", "Infinity", "-30", "0", "30.5", "30d"]) {
+    assert.throws(() => parseCliffDays(bad));
+  }
+  assert.equal(parseCliffDays("365"), 365n);
+
+  // < 30-day cliff rejected when lockedTreasury > 0
+  assert.throws(
+    () =>
+      validateFairLaunchAllocation({
+        auctionSupply: 200_000n,
+        lockedTreasury: 800_000n,
+        teamTgeUnlock: 0n,
+        cliffSecs: MIN_TREASURY_CLIFF_SECS - 1n,
+      }),
+    /minimum 30-day hard cliff/i,
+  );
 });

@@ -526,7 +526,7 @@ pub enum Instruction {
     SetPqPolicy { policy: [u8; 32], required: bool },
     /// owner(s), agent, agent_vault, vault_authority(PDA), destination, usdc_mint, token_program
     AgentOwnerWithdraw { amount: u64 },
-    /// owner_authority(s,w), auction, treasury(w), treasury_vault(w), owner_token_ata(w), mint, token_program, system_program
+    /// owner_authority(s,w), config, auction, treasury(w), treasury_vault(w), owner_token_ata(w), mint, token_program, system_program
     CreateTreasuryVault {
         auction_id: u64,
         locked_amount: u64,

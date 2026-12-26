@@ -106,6 +106,67 @@ test("security-2: Upstash HTTP Redis replay guard atomically blocks replay and f
   await assert.rejects(() => store.upstash.claimOnce("nonce:def", "1", 60));
 });
 
+test("security-2: Vercel KV REST variables provide the same Upstash replay protection", async () => {
+  const baseEnv = { NODE_ENV: "production", VERCEL: "1", CIPHDOCKS_DB_PATH: ":memory:" };
+  const kvEnv = { KV_REST_API_URL: "https://kv.example.test/", KV_REST_API_TOKEN: "test-kv-token" };
+  const primaryEnv = { UPSTASH_REDIS_REST_URL: "https://redis.example.test", UPSTASH_REDIS_REST_TOKEN: "test-token" };
+  const keys = new Set();
+  const calls = [];
+  let failUpstream = false;
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, authorization: init.headers.authorization, method: init.method, command: JSON.parse(init.body) });
+    if (failUpstream) throw new Error("network_down");
+    const cmd = JSON.parse(init.body);
+    if (keys.has(cmd[1])) return { ok: true, status: 200, json: async () => ({ result: null }) };
+    keys.add(cmd[1]);
+    return { ok: true, status: 200, json: async () => ({ result: "OK" }) };
+  };
+  const env = { ...baseEnv, ...kvEnv };
+  const store = openPhase2Store(env, { fetchImpl });
+  const p2 = createPhase2({ facilitator: new X402Facilitator(new PersistentNonceStore(store)), store, env });
+  const health = p2.x402Health();
+  assert.equal(health.ok, true);
+  assert.equal(health.ready, true);
+  assert.equal(health.durable, true);
+  assert.equal(health.backend, "upstash-redis");
+  assert.equal(store.describe(env).persistentAcrossRestarts, true);
+  assert.equal(await store.upstash.claimOnce("nonce:kv", "1", 60), true);
+  const restarted = openPhase2Store(env, { fetchImpl });
+  assert.equal(await restarted.upstash.claimOnce("nonce:kv", "1", 60), false);
+  assert.deepEqual(calls[0], {
+    url: "https://kv.example.test",
+    authorization: "Bearer test-kv-token",
+    method: "POST",
+    command: ["SET", "ciphdocks:nonce:kv", "1", "NX", "EX", "60"],
+  });
+
+  const primary = openPhase2Store({ ...env, ...primaryEnv }, { fetchImpl });
+  await primary.upstash.claimOnce("nonce:primary", "1", 60);
+  assert.equal(calls.at(-1).url, "https://redis.example.test");
+  assert.equal(calls.at(-1).authorization, "Bearer test-token");
+
+  for (const partial of [{ UPSTASH_REDIS_REST_URL: primaryEnv.UPSTASH_REDIS_REST_URL }, { UPSTASH_REDIS_REST_TOKEN: primaryEnv.UPSTASH_REDIS_REST_TOKEN }]) {
+    const fallback = openPhase2Store({ ...env, ...partial }, { fetchImpl });
+    assert.equal(fallback.upstash.url, "https://kv.example.test");
+    assert.equal(fallback.upstash.token, "test-kv-token");
+  }
+
+  for (const incomplete of [
+    { KV_REST_API_URL: kvEnv.KV_REST_API_URL },
+    { KV_REST_API_TOKEN: kvEnv.KV_REST_API_TOKEN },
+    { KV_REST_API_URL: kvEnv.KV_REST_API_URL, KV_REST_API_READ_ONLY_TOKEN: "test-read-only-token" },
+    { UPSTASH_REDIS_REST_URL: primaryEnv.UPSTASH_REDIS_REST_URL, KV_REST_API_TOKEN: kvEnv.KV_REST_API_TOKEN },
+  ]) {
+    const badEnv = { ...baseEnv, ...incomplete };
+    const badStore = openPhase2Store(badEnv, { fetchImpl });
+    assert.equal(badStore.isDurable(), false);
+    assert.equal(badStore.x402Allowed(badEnv), false);
+  }
+
+  failUpstream = true;
+  await assert.rejects(() => store.upstash.claimOnce("nonce:outage", "1", 60));
+});
+
 test("security-2: on-chain Solana and Stellar x402 verifiers enforce exact per-challenge memo", async () => {
   const now = Math.floor(Date.now() / 1000);
   const solSig = base58Encode(Buffer.alloc(64, 7));

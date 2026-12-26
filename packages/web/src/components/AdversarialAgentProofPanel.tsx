@@ -34,7 +34,7 @@ function date(value: string): string {
 
 function AddressLink({ address }: { address: string }) {
   return (
-    <a className="lp-mono aap-link" href={solscanAccount(address)} target="_blank" rel="noreferrer" title={address}>
+    <a className="lp-mono aap-link" href={solscanAccount(address)} target="_blank" rel="noopener noreferrer" title={address}>
       {short(address)} <span aria-hidden="true">↗</span>
     </a>
   );
@@ -147,7 +147,7 @@ export function AdversarialAgentProofPanel() {
                 <div><dt>Program error</dt><dd className="lp-mono aap-error">{formatDemoError(attack.errorCode)}</dd></div>
                 <div><dt>Finalized slot</dt><dd className="lp-mono">{attack.slot.toLocaleString("en-US")}</dd></div>
               </dl>
-              <a className="aap-link" href={solscanDevnetTx(attack.signature)} target="_blank" rel="noreferrer"
+              <a className="aap-link" href={solscanDevnetTx(attack.signature)} target="_blank" rel="noopener noreferrer"
                 aria-label={"View " + attack.name + " transaction on Solscan Devnet"}>
                 View rejected transaction on Solscan <span aria-hidden="true">↗</span>
               </a>
@@ -204,7 +204,7 @@ export function AdversarialAgentProofPanel() {
           <ul>
             {[...receipt.setup, ...receipt.cleanup].map((tx) => (
               <li key={tx.signature}>
-                <a className="aap-link" href={solscanDevnetTx(tx.signature)} target="_blank" rel="noreferrer">{tx.label} ↗</a>
+                <a className="aap-link" href={solscanDevnetTx(tx.signature)} target="_blank" rel="noopener noreferrer">{tx.label} ↗</a>
                 <span className="lp-mono lp-muted">slot {tx.slot.toLocaleString("en-US")}</span>
               </li>
             ))}

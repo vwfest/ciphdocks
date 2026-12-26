@@ -26,7 +26,7 @@ export function DeploymentBanner({ chain }: { chain: ChainId }) {
             <div className="row between">
               <span>Program</span>
               {deployed && solana.explorer ? (
-                <a className="mono" href={solana.explorer} target="_blank" rel="noreferrer">{solana.programId}</a>
+                <a className="mono" href={solana.explorer} target="_blank" rel="noopener noreferrer">{solana.programId}</a>
               ) : (
                 <span className="mono">{deployed ? solana.programId : "Not deployed yet"}</span>
               )}
@@ -35,7 +35,7 @@ export function DeploymentBanner({ chain }: { chain: ChainId }) {
             {deployed && solana.deploySignature ? (
               <div className="row between">
                 <span>Deploy transaction</span>
-                <a className="mono" href={solana.deployTxExplorer} target="_blank" rel="noreferrer">
+                <a className="mono" href={solana.deployTxExplorer} target="_blank" rel="noopener noreferrer">
                   {solana.deploySignature.slice(0, 8)}…{solana.deploySignature.slice(-8)}
                 </a>
               </div>
@@ -65,11 +65,11 @@ export function DeploymentBanner({ chain }: { chain: ChainId }) {
             <div className="row between"><span>Chain ID</span><span className="mono">2001 · stellar:testnet</span></div>
             <div className="row between">
               <span>Auction escrow</span>
-              <a className="mono" href={auction.explorer} target="_blank" rel="noreferrer">{auction.contractId}</a>
+              <a className="mono" href={auction.explorer} target="_blank" rel="noopener noreferrer">{auction.contractId}</a>
             </div>
             <div className="row between">
               <span>ML-DSA account v2</span>
-              <a className="mono" href={account.explorer} target="_blank" rel="noreferrer">{account.contractId}</a>
+              <a className="mono" href={account.explorer} target="_blank" rel="noopener noreferrer">{account.contractId}</a>
             </div>
             <div className="row between"><span>Circle USDC SAC</span><span className="mono">{stellar.usdcSac}</span></div>
           </div>

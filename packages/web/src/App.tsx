@@ -10,11 +10,18 @@ import { WalletBar, useWallets } from "./components/WalletBar";
 import { Phase2Panel } from "./components/Phase2Panel";
 import { isMainnetSwapEnabled, resolveAppTab } from "./mainnet-swap";
 import { LandingPage, type LandingDestination } from "./components/LandingPage";
-import { AdversarialAgentProofPanel } from "./components/AdversarialAgentProofPanel";
+import { SecurityPage } from "./components/SecurityPage";
+import { HowItWorksPage } from "./components/HowItWorksPage";
+import "./components/ux-polish.css";
 import "./components/landing.css";
 
 type Tab = "launches" | "agents" | "swap";
-type View = "overview" | Tab;
+type InfoView = "how-it-works" | "security";
+type View = "overview" | InfoView | Tab;
+
+function isInfoView(value: string | null | undefined): value is InfoView {
+  return value === "how-it-works" || value === "security";
+}
 type LaunchView = "launches" | "create" | "commitments";
 
 const MAINNET_SWAP_ENABLED = isMainnetSwapEnabled(import.meta.env.VITE_ENABLE_MAINNET_SWAP);
@@ -27,7 +34,9 @@ const TABS: readonly { id: Tab; label: string }[] = [
 
 const VIEWS: readonly { id: View; label: string }[] = [
   { id: "overview", label: "Overview" },
+  { id: "how-it-works", label: "How It Works" },
   ...TABS,
+  { id: "security", label: "Security & Audits" },
 ];
 
 const THEME_STORAGE_KEY = "ciphdocks-theme";
@@ -47,6 +56,8 @@ function readViewFromUrl(): View {
   try {
     const param = new URLSearchParams(window.location.search).get("tab");
     if (!param || param.toLowerCase() === "overview") return "overview";
+    const info = param.toLowerCase();
+    if (isInfoView(info)) return info;
     return resolveAppTab(param, MAINNET_SWAP_ENABLED);
   } catch {}
   return "overview";
@@ -72,6 +83,8 @@ export function App() {
   const wallets = useWallets();
   const tabRefs = useRef<Record<View, HTMLButtonElement | null>>({
     overview: null,
+    "how-it-works": null,
+    security: null,
     launches: null,
     agents: null,
     swap: null,
@@ -84,8 +97,8 @@ export function App() {
   }, [theme]);
 
   const navigate = useCallback((requested: View | LandingDestination, fromLanding = false) => {
-    const next: View = requested === "overview"
-      ? "overview"
+    const next: View = requested === "overview" || isInfoView(requested)
+      ? requested
       : resolveAppTab(requested === "create" || requested === "commitments" ? "launches" : requested, MAINNET_SWAP_ENABLED);
     const nextLaunchView: LaunchView = requested === "create" || requested === "commitments" ? requested : "launches";
     setTab(next);
@@ -141,9 +154,10 @@ export function App() {
   }
 
   const isMainnetView = MAINNET_SWAP_ENABLED && tab === "swap";
+  const isInfo = isInfoView(tab);
 
   return (
-    <div className={"app " + (isOverview ? "dark landing-active" : theme)}>
+    <div className={"app " + (isOverview || isInfo ? "dark landing-active" : theme)}>
       <div className="site-header">
       <header className="topbar">
         <div className="brand">
@@ -160,7 +174,7 @@ export function App() {
         </div>
 
         <div className="topbar-controls">
-          {!isOverview && <div className="segmented" role="group" aria-label="Active chain">
+          {!isOverview && !isInfo && <div className="segmented" role="group" aria-label="Active chain">
             <button type="button" className={chain === "base" ? "active" : ""} aria-pressed={chain === "base"} onClick={() => setChain("base")}>
               Base
             </button>
@@ -174,7 +188,7 @@ export function App() {
 
           <WalletBar wallets={wallets} chain={chain} />
 
-          {!isOverview && <button
+          {!isOverview && !isInfo && <button
             type="button"
             className="btn subtle"
             aria-label={"Switch to " + (theme === "dark" ? "light" : "dark") + " theme"}
@@ -210,7 +224,7 @@ export function App() {
       </nav>
       <span className="site-nav-hint">Open infrastructure · Solana Devnet</span>
       </div>
-      {isOverview && (
+      {(isOverview || isInfo) && (
         <div className="landing-disclaimer" role="note">
           <strong>Devnet / Testnet Only · Experimental &amp; Unaudited</strong>
           <span>Use test funds only.</span>
@@ -220,7 +234,11 @@ export function App() {
 
       {isOverview ? (
         <main className="landing-main">
-          <LandingPage onNavigate={(destination) => navigate(destination, true)} swapEnabled={MAINNET_SWAP_ENABLED} adversarialProof={<AdversarialAgentProofPanel />} />
+          <LandingPage onNavigate={(destination) => navigate(destination, true)} swapEnabled={MAINNET_SWAP_ENABLED} />
+        </main>
+      ) : isInfo ? (
+        <main className="landing-main">
+          {tab === "security" ? <SecurityPage /> : <HowItWorksPage onNavigate={(destination) => navigate(destination, true)} />}
         </main>
       ) : (
       <main className="container">
@@ -266,7 +284,13 @@ export function App() {
               <ScoutBudgetPanel chain={chain} />
             </div>
             <Phase2Panel chain={chain} wallets={wallets.state} />
-            {chain === "solana" && <div className="landing aap-agent-wrap"><AdversarialAgentProofPanel /></div>}
+            {chain === "solana" && (
+              <div className="card ux-agent-link">
+                <h2>AI-agent security proofs</h2>
+                <p className="muted">See the rejected Devnet attacks and verify the treasury locks in Security &amp; Audits.</p>
+                <button type="button" className="btn" onClick={() => selectTab("security")}>Explore Security &amp; Audits</button>
+              </div>
+            )}
           </div>
         )}
 

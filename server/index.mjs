@@ -7,6 +7,7 @@ import { COMMIT_MAX_BODY_BYTES, CommitError, buildCommitResponse } from "./commi
 import { createPhase2, Phase2Error } from "./phase2.mjs";
 import { openPhase2Store, PersistentNonceStore } from "./db.mjs";
 import { listTokens, getSwapQuote, validateCustomToken, SwapError } from "./swap.mjs";
+import { getWalletBalances, balanceInputFromSearch } from "./balances.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -658,6 +659,25 @@ const server = http.createServer(async (req, res) => {
     }
     if (Object.prototype.hasOwnProperty.call(phase2Posts, pathname) && pathname !== "/api/launch-packs") {
       sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "POST" });
+      return;
+    }
+
+    if (pathname === "/api/swap/balances") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "GET, HEAD" });
+        return;
+      }
+      if (swapRateLimited(req)) {
+        sendJson(res, 429, { error: "rate_limited" }, { "Retry-After": "60" });
+        return;
+      }
+      try {
+        const sp = new URL(url, "http://localhost").searchParams;
+        sendJson(res, 200, await getWalletBalances(balanceInputFromSearch(sp)));
+      } catch (err) {
+        if (err instanceof SwapError) sendJson(res, err.status, { error: err.code });
+        else sendJson(res, 500, { error: "internal_error" });
+      }
       return;
     }
 

@@ -40,6 +40,7 @@ import {
   fetchLiveConfigPda,
   fetchSplMintAndBalance,
   formatBaseUnits,
+  formatClearingPriceUsdc,
   generateCanonicalSalt,
   getMinimumRentForMint,
   hexToBytes,
@@ -546,6 +547,8 @@ export function ForwardLaunchPanel({
           isInitialized: true,
           mintAuthority: revokeMintAuthority ? null : solanaAddress,
           mintAuthorityRevoked: revokeMintAuthority,
+          freezeAuthority: null,
+          freezeAuthorityRevoked: true,
         },
         ownerAta: creatorAta,
         ownerBalance: totalSupplyBase,
@@ -642,7 +645,11 @@ export function ForwardLaunchPanel({
         return;
       }
       if (!mintInspection.mint.mintAuthorityRevoked) {
-        setActionError("On-chain TreasuryVault lock requires mint authority to be revoked first.");
+        setActionError("On-chain fair-launch requires mint authority to be revoked first.");
+        return;
+      }
+      if (!mintInspection.mint.freezeAuthorityRevoked) {
+        setActionError("On-chain fair-launch requires freeze authority to be revoked first.");
         return;
       }
       if (saleSupplyBase + lockedBase > mintInspection.ownerBalance) {
@@ -1579,10 +1586,10 @@ export function ForwardLaunchPanel({
             </div>
             <div className="grid-2">
               <label className="field">
-                <span>Hard On-Chain Cliff (days · 1-year = 365d preset)</span>
+                <span>Hard On-Chain Cliff (days · minimum 365d enforced on-chain)</span>
                 <input
                   type="number"
-                  min={0}
+                  min={365}
                   value={cliffDaysPreset}
                   onChange={(e) => setCliffDaysPreset(e.target.value)}
                 />
@@ -1866,7 +1873,7 @@ export function ForwardLaunchPanel({
                   <div className="notice ok small">
                     Cleared at{" "}
                     <strong>
-                      {"$" + formatBaseUnits(selectedAuction.clearingPrice, SOLANA_DEVNET_USDC_DECIMALS)} USDC / base unit
+                      {"$" + formatClearingPriceUsdc(selectedAuction.clearingPrice, selectedMintInfo?.decimals ?? 6)} USDC / token
                     </strong>{" "}
                     · Sold: <strong>{formatBaseUnits(selectedAuction.sold, selectedMintDecimals)}</strong>{" "}
                     · Raised:{" "}

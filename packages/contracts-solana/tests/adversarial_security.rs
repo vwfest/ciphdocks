@@ -397,7 +397,7 @@ fn cross_auction_commitment_and_reveal_replay_rejected() {
     t.clear(b);
     t.settle_all(a);
     t.settle_all(b);
-    assert_eq!(t.bal(launch_of(A)), 2);
+    assert_eq!(t.bal(launch_of(A)), 300_000);
 }
 
 #[test]
@@ -415,14 +415,15 @@ fn duplicate_clear_settle_and_claim_rejected() {
     reject!(t, t.settle_call(id, A), Error::NotSettled);
     accept!(t, t.creator_call(id));
     reject!(t, t.creator_call(id), Error::NotSettled);
-    for (u, launch) in [(A, false), (A, true), (CREATOR, false), (CREATOR, true)] {
+    for (u, launch) in [(A, false), (A, true), (CREATOR, false)] {
         accept!(t, t.claim_call(id, u, launch));
         reject!(t, t.claim_call(id, u, launch), Error::NothingToClaim);
     }
-    assert_eq!(t.bal(usdc_of(A)), 9_200_000);
-    assert_eq!(t.bal(launch_of(A)), 2);
-    assert_eq!(t.bal(usdc_of(CREATOR)), 10_800_000);
-    assert_eq!(t.bal(launch_of(CREATOR)), 999_998);
+    reject!(t, t.claim_call(id, CREATOR, true), Error::WrongOwner);
+    assert_eq!(t.bal(usdc_of(A)), 9_600_000);
+    assert_eq!(t.bal(launch_of(A)), 300_000);
+    assert_eq!(t.bal(usdc_of(CREATOR)), 10_400_000);
+    assert_eq!(t.bal(launch_of(CREATOR)), 700_000);
     assert_eq!(t.bal(t.e.vault(id)), 0);
     assert_eq!(t.bal(t.e.launch_vault(id)), 0);
 }
@@ -433,6 +434,7 @@ fn cross_auction_bid_and_credit_substitution_rejected() {
     let a = t.id;
     let b = t.create(300_000, 1_000_000).unwrap();
     t.commit(a, A, 400_000);
+    t.commit(a, B, 300_000);
     let c = t.e.commitment(b, &A, 400_000, 77);
     let (mut m, d) = t.commit_call(b, A, c);
     m[3] = wr(t.e.bid(a, &A));
@@ -441,13 +443,16 @@ fn cross_auction_bid_and_credit_substitution_rejected() {
     m[4] = wr(t.e.vault(a));
     t.fail(m, d, Error::InvalidPda);
     t.commit(b, A, 400_000);
+    t.commit(b, B, 300_000);
 
     t.e.w.now = CD;
     let (mut m, d) = t.reveal_call(b, A, 400_000, 77);
     m[3] = wr(t.e.bid(a, &A));
     t.fail(m, d, Error::BidNotFound);
     t.reveal(a, A, 400_000);
+    t.reveal(a, B, 300_000);
     t.reveal(b, A, 400_000);
+    t.reveal(b, B, 300_000);
     t.e.w.now = RD;
     let (mut m, d) = t.clear_call(b);
     m[5] = wr(t.e.bid(a, &A));
@@ -480,8 +485,10 @@ fn cross_auction_bid_and_credit_substitution_rejected() {
     m[5] = wr(t.e.launch_vault(b));
     t.fail(m, d, Error::InvalidPda);
     t.settle_all(b);
+    accept!(t, t.settle_call(a, B));
     for launch in [false, true] {
         accept!(t, t.claim_call(a, A, launch));
+        accept!(t, t.claim_call(a, B, launch));
         accept!(t, t.claim_call(a, CREATOR, launch));
     }
     assert_eq!(t.bal(t.e.vault(a)) + t.bal(t.e.vault(b)), 0);
@@ -529,27 +536,26 @@ fn active_or_malformed_mint_authority_rejected() {
 
 #[test]
 fn hidden_supply_below_twenty_percent_rejected_at_exact_boundary() {
-    // 19.99% and 19.9999% are rejected; exactly 20% is accepted.
+    // 19.99% and 19.9999% are rejected directly in CreateAuction; exactly 20% is accepted.
     for (sale, total, accepted) in [
         (199_999u64, 1_000_000u64, false),
         (199_990, 1_000_000, false),
-        (199_999, 1_000_000, false),
         (1_999_999, 10_000_000, false),
         (200_000, 1_000_001, false),
         (200_000, 1_000_000, true),
         (2_000_000, 10_000_000, true),
         (200_001, 1_000_000, true),
     ] {
-        let mut t = T::with(sale, 1_000, total, 10_000);
-        let id = t.id;
-        let p = Params { locked: 1, ..t.params() };
+        let mut t = T::base(total, 10_000);
         if accepted {
+            let id = t.create(sale, 1_000).unwrap();
+            t.id = id;
+            let p = Params { locked: 1, ..t.params() };
             t.lock(p);
             assert_eq!(t.bal(t.tvault(id)), 1);
         } else {
-            reject!(t, t.treasury_call(id, p), Error::FairLaunchShareTooLow);
-            assert!(t.e.w.data(&t.treasury(id)).is_empty());
-            assert_eq!(t.bal(launch_of(CREATOR)), total - sale);
+            reject!(t, t.create_call(sale, 1_000, CD, RD), Error::FairLaunchShareTooLow);
+            assert_eq!(t.bal(launch_of(CREATOR)), total);
         }
     }
 }
@@ -578,7 +584,7 @@ fn zero_and_inflated_mint_supply_rejected() {
 // ---------- 5. Treasury cliff and authorization ----------
 
 #[test]
-fn treasury_cliff_shorter_than_thirty_days_rejected() {
+fn treasury_cliff_shorter_than_365_days_rejected() {
     let mut t = T::new();
     let id = t.id;
     let min = t.e.w.now + MIN_TREASURY_CLIFF_SECS;
@@ -876,8 +882,8 @@ fn paused_config_blocks_creation_but_allows_cleared_withdrawals() {
     t.reveal(id, A, 400_000);
     t.clear(id);
     t.settle_all(id);
-    assert_eq!(t.bal(launch_of(A)), 2);
-    assert_eq!(t.bal(usdc_of(A)), 9_200_000);
+    assert_eq!(t.bal(launch_of(A)), 300_000);
+    assert_eq!(t.bal(usdc_of(A)), 9_600_000);
     assert!(Config::decode(&t.e.w.data(&t.e.config)).unwrap().paused_new);
 }
 
@@ -944,7 +950,7 @@ fn extreme_auction_parameters_fail_without_partial_state() {
     reject!(t, t.create_call(1, 1, i64::MIN, RD), Error::InvalidDeadlines);
     reject!(t, t.create_call(1, 1, RD, CD), Error::InvalidDeadlines);
 
-    let id = t.create(10, u64::MAX).unwrap();
+    let id = t.create(200_000, u64::MAX).unwrap();
     let c = t.e.commitment(id, &A, 1, 77);
     reject!(t, t.commit_call(id, A, c), Error::InsufficientFunds);
 
@@ -952,7 +958,7 @@ fn extreme_auction_parameters_fail_without_partial_state() {
     let mut cfg = Config::decode(&t.e.w.data(&k)).unwrap();
     cfg.next_id = u64::MAX;
     t.e.w.accounts.get_mut(&k).unwrap().data = cfg.encode();
-    reject!(t, t.create_call(1, 1, CD, RD), Error::Overflow);
+    reject!(t, t.create_call(200_000, 1, CD, RD), Error::Overflow);
 }
 
 #[test]
@@ -965,14 +971,14 @@ fn maximum_bid_and_supply_clear_and_conserve_funds() {
     t.reveal(id, A, u64::MAX);
     t.clear(id);
     let a = t.e.auction_state(id);
-    assert_eq!(a.sold, 1);
-    assert_eq!(a.clearing_price, u64::MAX);
+    assert_eq!(a.sold, u64::MAX);
+    assert_eq!(a.clearing_price, PRICE_SCALE as u64);
     assert_eq!(a.raised, u64::MAX);
     t.settle_all(id);
     assert_eq!(t.bal(usdc_of(A)), 0);
     assert_eq!(t.bal(usdc_of(CREATOR)), u64::MAX);
-    assert_eq!(t.bal(launch_of(A)), 1);
-    assert_eq!(t.bal(launch_of(CREATOR)), u64::MAX - 1);
+    assert_eq!(t.bal(launch_of(A)), u64::MAX);
+    assert_eq!(t.bal(launch_of(CREATOR)), 0);
 }
 
 #[test]
@@ -986,16 +992,15 @@ fn demand_overflow_blocks_clearing_and_preserves_refunds() {
     t.reveal(id, A, 1);
     t.reveal(id, B, 1);
 
-    // Real escrow is bounded by one u64 token balance, so two deposits cannot
-    // overflow. Inject an inconsistent escrow value to exercise the defensive
-    // checked addition, then restore the original state.
+    // Inject an inconsistent bid where revealed amount exceeds escrowed balance
+    // to exercise the defensive check, then restore the original state.
     let k = t.e.bid(id, &B);
     let original = t.e.w.data(&k);
     let mut b = t.bid(id, B);
-    b.escrowed = u64::MAX;
+    b.amount = half + 1;
     t.e.w.accounts.get_mut(&k).unwrap().data = b.encode();
     t.e.w.now = RD;
-    reject!(t, t.clear_call(id), Error::Overflow);
+    reject!(t, t.clear_call(id), Error::InvalidReveal);
     assert_eq!(t.e.auction_state(id).status, Status::Open);
     t.e.w.accounts.get_mut(&k).unwrap().data = original;
 
@@ -1111,18 +1116,19 @@ fn pro_rata_dust_returns_to_creator_and_cannot_be_claimed_twice() {
     for u in [A, B, C] {
         let b = t.bid(id, u);
         assert_eq!(b.allocation, 3);
-        assert_eq!(b.payment, 30);
+        assert_eq!(b.payment, 9);
         allocated += b.allocation;
         paid += b.payment;
     }
     assert_eq!((allocated, paid), (a.sold, a.raised));
+    assert_eq!(a.clearing_price, (30 * PRICE_SCALE / 10) as u64);
     assert!(allocated <= a.sale_supply);
-    assert!(paid <= 300);
+    assert!(paid <= 30);
     t.settle_all(id);
     assert_eq!(t.bal(launch_of(CREATOR)), 40 + 1);
-    assert_eq!(t.bal(usdc_of(CREATOR)), 1_000 + 90);
+    assert_eq!(t.bal(usdc_of(CREATOR)), 1_000 + 27);
     for u in [A, B, C] {
-        assert_eq!(t.bal(usdc_of(u)), 970);
+        assert_eq!(t.bal(usdc_of(u)), 991);
         reject!(t, t.claim_call(id, u, true), Error::NothingToClaim);
     }
 }
@@ -1152,27 +1158,39 @@ fn varied_clearing_scenarios_conserve_every_base_unit() {
         (100, 37, [1, 2, 3]),
         (1, 1_000_000, [1_000_000, 999_999, 1]),
         (u64::MAX / 4, 9, [1, 1, 2]),
-        (5, u64::MAX / 8, [u64::MAX / 8, u64::MAX / 16, 7]),
+        (300_000_000_000, 5_000_000, [3_000_000, 1_000_000, 1_000_000]),
     ];
-    for (sale, budget, prices) in scenarios {
+    for (sale, budget, bids) in scenarios {
         let total = sale.checked_mul(2).unwrap_or(u64::MAX);
         let mut t = T::with(sale, budget, total, budget);
         let id = t.id;
         t.e.w.set_balance(&usdc_of(CREATOR), 0);
-        for (u, p) in [A, B, C].into_iter().zip(prices) { t.commit(id, u, p); }
+        for (u, p) in [A, B, C].into_iter().zip(bids) { t.commit(id, u, p); }
         t.e.w.now = CD;
-        for (u, p) in [A, B, C].into_iter().zip(prices) { t.reveal(id, u, p); }
+        for (u, p) in [A, B, C].into_iter().zip(bids) { t.reveal(id, u, p); }
         t.clear(id);
         let a = t.e.auction_state(id);
         let escrow = budget as u128 * 3;
+        let total_demand: u128 = bids.iter().map(|&x| x as u128).sum();
         assert!(a.sold <= sale);
+        assert!(a.raised as u128 <= total_demand);
         assert!(a.raised as u128 <= escrow);
+        if a.sold == 0 {
+            assert_eq!(a.clearing_price, 0);
+        } else {
+            assert_eq!(a.clearing_price as u128, (total_demand * PRICE_SCALE) / sale as u128);
+        }
         let mut alloc = 0u128;
         let mut pay = 0u128;
         for u in [A, B, C] {
             let b = t.bid(id, u);
+            assert!(b.payment <= b.amount);
             assert!(b.payment <= b.escrowed);
-            assert_eq!(b.payment, b.allocation * a.clearing_price);
+            if b.allocation == 0 {
+                assert_eq!(b.payment, 0);
+            } else {
+                assert!(b.payment >= 1, "zero free tokens");
+            }
             alloc += b.allocation as u128;
             pay += b.payment as u128;
         }
@@ -1184,4 +1202,165 @@ fn varied_clearing_scenarios_conserve_every_base_unit() {
         assert_eq!(usdc, escrow);
         assert_eq!(tokens, total as u128);
     }
+}
+
+// ---------- 10. On-chain hardening regression tests ----------
+
+#[test]
+fn create_auction_enforces_revoked_mint_and_freeze_authority_and_min_supply() {
+    let mut t = T::base(1_000_000, 10_000_000);
+    let mint = t.e.launch;
+
+    // Active mint authority rejected directly at CreateAuction (Custom(51))
+    t.e.w.mint_with_authorities(mint, 6, 1_000_000, Some(CREATOR), None);
+    reject!(t, t.create_call(300_000, 1_000_000, CD, RD), Error::MintAuthorityNotRevoked);
+
+    // Active freeze authority rejected directly at CreateAuction (Custom(53))
+    t.e.w.mint_with_authorities(mint, 6, 1_000_000, None, Some(CREATOR));
+    reject!(t, t.create_call(300_000, 1_000_000, CD, RD), Error::FreezeAuthorityNotRevoked);
+
+    // Malformed non-zero freeze_authority_option also rejected
+    t.e.w.mint_with_authorities(mint, 6, 1_000_000, None, None);
+    t.e.w.accounts.get_mut(&mint).unwrap().data[46..50].copy_from_slice(&2u32.to_le_bytes());
+    reject!(t, t.create_call(300_000, 1_000_000, CD, RD), Error::FreezeAuthorityNotRevoked);
+
+    // Both authorities revoked, but < 20% supply rejected directly at CreateAuction (Custom(49))
+    t.e.w.mint_with_authorities(mint, 6, 1_000_000, None, None);
+    reject!(t, t.create_call(199_999, 1_000_000, CD, RD), Error::FairLaunchShareTooLow);
+
+    // Exact 20.00% with both authorities revoked succeeds
+    let id = t.create(200_000, 1_000_000).unwrap();
+    assert_eq!(t.e.auction_state(id).sale_supply, 200_000);
+}
+
+#[test]
+fn create_treasury_vault_rejects_active_freeze_authority() {
+    let mut t = T::new();
+    let id = t.id;
+    let mint = t.e.launch;
+    let p = Params { locked: 500_000, ..t.params() };
+    for (flag, authority) in [(1u32, CREATOR), (1, ATTACKER), (1, ZERO_KEY), (2, CREATOR), (u32::MAX, CREATOR)] {
+        let d = &mut t.e.w.accounts.get_mut(&mint).unwrap().data;
+        d[46..50].copy_from_slice(&flag.to_le_bytes());
+        d[50..82].copy_from_slice(&authority);
+        reject!(t, t.treasury_call(id, p), Error::FreezeAuthorityNotRevoked);
+    }
+    t.e.w.accounts.get_mut(&mint).unwrap().data[46..82].fill(0);
+    t.lock(p);
+    assert_eq!(t.bal(t.tvault(id)), 500_000);
+}
+
+#[test]
+fn uniform_clearing_single_bidder_receives_full_day1_supply() {
+    // 1.50 USDC bid (2.00 USDC escrowed) on 300,000 tokens (6 decimals = 300_000_000_000 base units)
+    let sale = 300_000_000_000u64;
+    let total = 1_000_000_000_000u64;
+    let mut t = T::with(sale, 2_000_000, total, 5_000_000);
+    let id = t.id;
+    t.e.w.set_balance(&usdc_of(CREATOR), 0);
+    t.commit(id, A, 1_500_000);
+    t.e.w.now = CD;
+    t.reveal(id, A, 1_500_000);
+    t.clear(id);
+    let a = t.e.auction_state(id);
+    assert_eq!(a.sold, sale);
+    assert_eq!(a.raised, 1_500_000);
+    assert_eq!(a.clearing_price, 5_000); // 1_500_000 * 1e9 / 300_000_000_000 = 5_000
+    t.settle_all(id);
+    assert_eq!(t.bal(launch_of(A)), sale);
+    assert_eq!(t.bal(usdc_of(A)), 3_500_000); // 5_000_000 - 2_000_000 + 500_000 refund
+    assert_eq!(t.bal(usdc_of(CREATOR)), 1_500_000);
+    assert_eq!(t.bal(launch_of(CREATOR)), total - sale);
+    assert_eq!(t.bal(t.e.vault(id)), 0);
+    assert_eq!(t.bal(t.e.launch_vault(id)), 0);
+}
+
+#[test]
+fn uniform_clearing_multi_bidder_pro_rata_and_dust_drain_prevented() {
+    // 1. Alice bids 3 USDC, Bob bids 1 USDC on 300,000 tokens -> 75% / 25% exact uniform price
+    let sale = 300_000_000_000u64;
+    let total = 1_000_000_000_000u64;
+    let mut t = T::with(sale, 5_000_000, total, 10_000_000);
+    let id = t.id;
+    t.e.w.set_balance(&usdc_of(CREATOR), 0);
+    t.commit(id, A, 3_000_000);
+    t.commit(id, B, 1_000_000);
+    t.e.w.now = CD;
+    t.reveal(id, A, 3_000_000);
+    t.reveal(id, B, 1_000_000);
+    t.clear(id);
+    let a = t.e.auction_state(id);
+    assert_eq!(a.sold, sale);
+    assert_eq!(a.raised, 4_000_000);
+    assert_eq!(a.clearing_price, 13_333);
+    assert_eq!(t.bid(id, A).allocation, 225_000_000_000);
+    assert_eq!(t.bid(id, A).payment, 3_000_000);
+    assert_eq!(t.bid(id, B).allocation, 75_000_000_000);
+    assert_eq!(t.bid(id, B).payment, 1_000_000);
+    t.settle_all(id);
+    assert_eq!(t.bal(launch_of(A)), 225_000_000_000);
+    assert_eq!(t.bal(launch_of(B)), 75_000_000_000);
+    assert_eq!(t.bal(usdc_of(CREATOR)), 4_000_000);
+
+    // 2. Adversarial free-token dust-drain test: S = 1000, Alice bids 100, Bob bids 1.
+    //    floor(9 * 101 / 1000) would be 0 (free tokens!), but ceiling division charges Bob 1.
+    let mut t2 = T::with(1_000, 100, 2_000, 1_000);
+    let id2 = t2.id;
+    t2.e.w.set_balance(&usdc_of(CREATOR), 0);
+    t2.commit(id2, A, 100);
+    t2.commit(id2, B, 1);
+    t2.e.w.now = CD;
+    t2.reveal(id2, A, 100);
+    t2.reveal(id2, B, 1);
+    t2.clear(id2);
+    assert_eq!(t2.bid(id2, B).allocation, 9);
+    assert_eq!(t2.bid(id2, B).payment, 1, "ceiling division prevents 0-USDC free tokens");
+    assert_eq!(t2.bid(id2, A).allocation, 990);
+    assert_eq!(t2.bid(id2, A).payment, 100);
+    assert_eq!(t2.e.auction_state(id2).sold, 999);
+    assert_eq!(t2.e.auction_state(id2).raised, 101);
+    t2.settle_all(id2);
+    assert_eq!(t2.bal(launch_of(CREATOR)), 1_001); // 1000 unoffered + 1 unsold dust
+    assert_eq!(t2.bal(usdc_of(CREATOR)), 101);
+
+    // 3. 3 equal bidders splitting 100 base units -> 33 + 33 + 33 = 99, 1 unsold returned
+    let mut t3 = T::with(100, 1_000_000, 200, 2_000_000);
+    let id3 = t3.id;
+    t3.e.w.set_balance(&usdc_of(CREATOR), 0);
+    for u in [A, B, C] { t3.commit(id3, u, 1_000_000); }
+    t3.e.w.now = CD;
+    for u in [A, B, C] { t3.reveal(id3, u, 1_000_000); }
+    t3.clear(id3);
+    assert_eq!(t3.e.auction_state(id3).sold, 99);
+    assert_eq!(t3.e.auction_state(id3).raised, 2_970_000);
+    for u in [A, B, C] {
+        assert_eq!(t3.bid(id3, u).allocation, 33);
+        assert_eq!(t3.bid(id3, u).payment, 990_000);
+    }
+    t3.settle_all(id3);
+    assert_eq!(t3.bal(launch_of(CREATOR)), 101);
+    assert_eq!(t3.bal(usdc_of(CREATOR)), 2_970_000);
+}
+
+#[test]
+fn clearing_price_u64_overflow_rejected_atomically_and_refunds_preserved() {
+    // Extreme ratio (5 base units sold for ~3.4e18 USDC base units) overflows u64 clearing_price
+    let mut t = T::with(5, u64::MAX / 8, 10, u64::MAX / 8);
+    let id = t.id;
+    t.commit(id, A, u64::MAX / 8);
+    t.commit(id, B, u64::MAX / 16);
+    t.e.w.now = CD;
+    t.reveal(id, A, u64::MAX / 8);
+    t.reveal(id, B, u64::MAX / 16);
+    t.e.w.now = RD;
+    reject!(t, t.clear_call(id), Error::Overflow);
+    assert_eq!(t.e.auction_state(id).status, Status::Open);
+
+    // Emergency cancel after grace period still returns 100% of escrowed funds
+    t.e.w.now = t.e.auction_state(id).cancel_after;
+    accept!(t, t.cancel_call(id));
+    t.settle_all(id);
+    assert_eq!(t.bal(usdc_of(A)), u64::MAX / 8);
+    assert_eq!(t.bal(usdc_of(B)), u64::MAX / 8);
+    assert_eq!(t.bal(launch_of(CREATOR)), 10);
 }

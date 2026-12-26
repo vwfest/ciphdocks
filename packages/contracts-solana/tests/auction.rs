@@ -44,11 +44,11 @@ fn forward_launch_clears_and_pull_claims_conserve_funds() {
     let s_usdc = key(22);
     e.w.token_account(s_usdc, e.usdc, key(20), 0);
     e.claim(id, key(20), e.usdc, s_usdc).unwrap();
-    e.claim(id, key(20), e.launch, key(21)).unwrap();
-    assert_eq!(e.w.balance(&a_launch), 2);
-    assert_eq!(e.w.balance(&a_ata), 4_200_000);
-    assert_eq!(e.w.balance(&s_usdc), 800_000);
-    assert_eq!(e.w.balance(&key(21)), 998);
+    assert_eq!(e.claim(id, key(20), e.launch, key(21)), Err(Error::WrongOwner));
+    assert_eq!(e.w.balance(&a_launch), 1_000);
+    assert_eq!(e.w.balance(&a_ata), 4_600_000);
+    assert_eq!(e.w.balance(&s_usdc), 400_000);
+    assert_eq!(e.w.balance(&key(21)), 0);
     assert_eq!(e.w.balance(&e.vault(id)), 0);
     assert_eq!(e.w.balance(&e.launch_vault(id)), 0);
     // double claim fails
@@ -384,20 +384,20 @@ fn pause_blocks_only_new_auctions_never_withdraw_claim_or_refund() {
     e.clear(id).unwrap();
     e.settle_bid(id, a).unwrap();
     e.claim(id, a, e.usdc, ata).unwrap();
-    assert_eq!(e.w.balance(&ata), 4_200_000);
+    assert_eq!(e.w.balance(&ata), 4_600_000);
 
     // refund path while paused
     e.pause(e.pause_auth, false).unwrap();
     let now = e.w.now;
-    e.w.set_balance(&key(21), 10);
-    let id2 = e.create_forward(key(20), key(21), 10, 1_000_000, now + 100, now + 200).unwrap();
+    e.w.set_balance(&key(21), 200);
+    let id2 = e.create_forward(key(20), key(21), 200, 1_000_000, now + 100, now + 200).unwrap();
     e.commit(id2, a, ata, 1, 1).unwrap();
     e.pause(e.pause_auth, true).unwrap();
     e.w.now = now + 200 + CANCEL_GRACE;
     e.cancel(id2).unwrap();
     e.settle_bid(id2, a).unwrap();
     e.claim(id2, a, e.usdc, ata).unwrap();
-    assert_eq!(e.w.balance(&ata), 4_200_000);
+    assert_eq!(e.w.balance(&ata), 4_600_000);
 }
 
 #[test]
@@ -449,7 +449,9 @@ fn zero_overflow_and_dust_bid_edges() {
     e.w.now = RD;
     e.clear(id).unwrap();
     let st = e.auction_state(id);
-    assert_eq!(st.clearing_price, 1);
+    assert_eq!(st.clearing_price, (PRICE_SCALE / 1_000) as u64);
+    assert_eq!(st.sold, 1_000);
+    assert_eq!(st.raised, 1);
     e.settle_bid(id, a).unwrap();
     e.settle_creator(id, key(20)).unwrap();
     let total = e.credit_amount(id, &a, &e.usdc) + e.credit_amount(id, &key(20), &e.usdc);
@@ -476,6 +478,7 @@ fn create_rejects_zero_amounts_and_bad_deadlines() {
 #[test]
 fn pro_rata_rounding_never_oversells_supply() {
     let mut e = Env::setup();
+    e.w.mint_with_supply(e.launch, 6, 10, None);
     let seller = key(20);
     e.w.wallet(seller);
     e.w.token_account(key(21), e.launch, seller, 10);

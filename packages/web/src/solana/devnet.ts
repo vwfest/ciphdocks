@@ -36,8 +36,11 @@ export const BID_LEN = 108;
 export const CREDIT_LEN = 82;
 export const TREASURY_LEN = 171;
 export const FAIR_LAUNCH_MIN_AUCTION_BPS = 2_000n;
-export const MIN_TREASURY_CLIFF_SECS = 30n * 24n * 60n * 60n;
+export const MIN_TREASURY_CLIFF_SECS = 365n * 24n * 60n * 60n; // 31,536,000s (hard 1-year cliff)
 export const ONE_YEAR_CLIFF_SECS = 365n * 24n * 60n * 60n;
+/** Fixed-point scale for Auction.clearingPrice (USDC base units per launch-token base unit * PRICE_SCALE). */
+export const PRICE_SCALE = 1_000_000_000n;
+export const ERROR_FREEZE_AUTHORITY_NOT_REVOKED = 53;
 
 export const TAG_CONFIG = 1;
 export const TAG_AUCTION = 2;
@@ -420,6 +423,19 @@ export function formatBaseUnits(amount: bigint, decimals: number, maxFrac = deci
   return clipped ? `${addCommas(whole.toString())}.${clipped}` : addCommas(whole.toString());
 }
 
+/**
+ * Format fixed-point `Auction.clearingPrice` (scaled by `PRICE_SCALE = 1e9`) as USDC per whole launch token.
+ * Formula: USDC_per_token = clearingPrice * 10^(launchDecimals - 6) / PRICE_SCALE.
+ */
+export function formatClearingPriceUsdc(clearingPriceScaled: bigint, launchDecimals = 6): string {
+  if (clearingPriceScaled <= 0n) return "0";
+  // Represent with 9 decimal digits of precision in whole-token USDC terms:
+  // scaledUsdcPerWholeToken = clearingPriceScaled * 10^launchDecimals / 10^6
+  const num = clearingPriceScaled * 10n ** BigInt(launchDecimals);
+  const usdcScaled9 = num / 1_000_000n; // 9 fractional digits (from PRICE_SCALE = 1e9)
+  return formatBaseUnits(usdcScaled9, 9);
+}
+
 function addCommas(intStr: string): string {
   return intStr.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
@@ -469,7 +485,7 @@ export function parseCliffDays(input: string): bigint {
   }
   const days = BigInt(trimmed);
   if (days <= 0n) {
-    throw new Error("Cliff days must be greater than zero (minimum 30 days for on-chain treasury lock).");
+    throw new Error("Cliff days must be greater than zero (minimum 365 days for on-chain treasury lock).");
   }
   const secs = days * 86_400n;
   if (secs > I64_MAX) {
@@ -506,7 +522,7 @@ export function validateFairLaunchAllocation(params: {
     throw new Error("Cliff duration must be within 0..=i64::MAX.");
   }
   if (params.lockedTreasury > 0n && params.cliffSecs < MIN_TREASURY_CLIFF_SECS) {
-    throw new Error("On-chain treasury lock requires a minimum 30-day hard cliff (2,592,000 seconds).");
+    throw new Error("On-chain treasury lock requires a minimum 365-day hard cliff (31,536,000 seconds).");
   }
   const totalAllocation = params.auctionSupply + liquidity + params.lockedTreasury + teamTge;
   if (totalAllocation <= 0n || totalAllocation > U64_MAX) {
@@ -702,6 +718,8 @@ export interface SplMintInfo {
   isInitialized: boolean;
   mintAuthority: string | null;
   mintAuthorityRevoked: boolean;
+  freezeAuthority: string | null;
+  freezeAuthorityRevoked: boolean;
 }
 
 export interface SplTokenAccountInfo {
@@ -867,6 +885,11 @@ export function decodeSplMint(data: Uint8Array, owner: string, address = ""): Sp
     throw new Error("Invalid SPL Token mintAuthorityOption.");
   }
   const mintAuthority = mintAuthOption === 1 ? encodeBase58(data.subarray(4, 36)) : null;
+  const freezeAuthOption = dv.getUint32(46, true);
+  if (freezeAuthOption !== 0 && freezeAuthOption !== 1) {
+    throw new Error("Invalid SPL Token freezeAuthorityOption.");
+  }
+  const freezeAuthority = freezeAuthOption === 1 ? encodeBase58(data.subarray(50, 82)) : null;
   return {
     address,
     owner,
@@ -875,6 +898,8 @@ export function decodeSplMint(data: Uint8Array, owner: string, address = ""): Sp
     isInitialized: data[45] === 1,
     mintAuthority,
     mintAuthorityRevoked: mintAuthOption === 0,
+    freezeAuthority,
+    freezeAuthorityRevoked: freezeAuthOption === 0,
   };
 }
 

@@ -90,7 +90,7 @@ test("health and deployments and supported return 200", async () => {
   const dep = await request("GET", "/api/deployments");
   assert.equal(dep.status, 200);
   const d = JSON.parse(dep.body);
-  assert.equal(d.stellarTestnet.contracts["ciphdocks-auction"].contractId, "CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW");
+  assert.equal(d.stellarTestnet.contracts["ciphdocks-auction"].contractId, "CBCL5ABT564UTNO4U6WWORJCEY3XQ5XJ3NFGFUM5TZTN4UJYKOYLP75A");
   assert.equal(d.stellarTestnet.contracts["ciphdocks-mldsa-account"].contractId, "CCGVDDDDKBTNCN5MLBT27KISMUQSBPHYD4XBATHTK2SGMGCVEZMBNABX");
   assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
 
@@ -180,4 +180,201 @@ test("errors do not leak stack traces", async () => {
   assert.equal(res.status, 400);
   assert.equal(res.body.includes("at "), false);
   assert.equal(res.body.includes("stack"), false);
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/commit
+// ---------------------------------------------------------------------------
+import { computeCommitment } from "../packages/prover/src/index.ts";
+import { stellarAddressBinding } from "./commit.mjs";
+
+const STELLAR_ESCROW = "CBCL5ABT564UTNO4U6WWORJCEY3XQ5XJ3NFGFUM5TZTN4UJYKOYLP75A";
+const STELLAR_USDC_SAC = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+const STELLAR_BIDDER = "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7";
+const EVM_BIDDER = "0x4C29d58Ab6f62aE5F8037EF820a2557A8B130123";
+const SALT = "123456789012345678901234567890";
+
+function commit(body, headers = { "content-type": "application/json" }) {
+  return request("POST", "/api/commit", {
+    body: typeof body === "string" ? body : JSON.stringify(body),
+    headers,
+  });
+}
+
+const stellarReq = {
+  chainId: 2001,
+  auctionId: "1",
+  bidder: STELLAR_BIDDER,
+  bidAmount: "250000000",
+  maxBudget: "10000000000",
+  salt: SALT,
+};
+
+test("deployments expose the Circle USDC SAC-wired Stellar escrow", async () => {
+  const dep = await request("GET", "/api/deployments");
+  const d = JSON.parse(dep.body);
+  assert.equal(d.stellarTestnet.contracts["ciphdocks-auction"].contractId, STELLAR_ESCROW);
+  assert.equal(d.stellarTestnet.usdcSac, STELLAR_USDC_SAC);
+  assert.equal(d.stellarTestnet.contracts["ciphdocks-auction"].constructor.usdc, STELLAR_USDC_SAC);
+  assert.equal(d.stellarTestnet.contracts["ciphdocks-mldsa-account"].contractId, "CCGVDDDDKBTNCN5MLBT27KISMUQSBPHYD4XBATHTK2SGMGCVEZMBNABX");
+});
+
+test("commit returns the real Poseidon commitment bound to the live Stellar escrow", async () => {
+  const res = await commit(stellarReq);
+  assert.equal(res.status, 200, res.body);
+  const j = JSON.parse(res.body);
+  const expected = await computeCommitment(
+    {
+      chainId: 2001n,
+      contractId: stellarAddressBinding(STELLAR_ESCROW),
+      auctionId: 1n,
+      maxBudget: 10000000000n,
+      bidderHash: stellarAddressBinding(STELLAR_BIDDER),
+    },
+    { bidAmount: 250000000n, salt: BigInt(SALT) },
+  );
+  assert.equal(j.commitment, expected.toString());
+  assert.equal(j.verified, true);
+  assert.equal(j.chainId, 2001);
+  assert.equal(j.auctionContract, STELLAR_ESCROW);
+  assert.equal(j.usdcSac, STELLAR_USDC_SAC);
+  assert.equal(j.publicSignals.length, 6);
+  assert.equal(j.publicSignals[0], j.commitment);
+  assert.equal(j.publicSignals[2], stellarAddressBinding(STELLAR_ESCROW).toString());
+  assert.match(j.nullifier, /^[0-9]+$/);
+  assert.notEqual(j.nullifier, j.commitment);
+  // Never echo the salt or the secret bid amount.
+  assert.equal(res.body.includes(SALT), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(j, "salt"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(j, "bidAmount"), false);
+  assert.equal(res.headers["cache-control"], "no-store");
+});
+
+test("commit is deterministic and nullifier hides the bid amount", async () => {
+  const a = JSON.parse((await commit(stellarReq)).body);
+  const b = JSON.parse((await commit(stellarReq)).body);
+  assert.equal(a.commitment, b.commitment);
+  assert.equal(a.nullifier, b.nullifier);
+  const c = JSON.parse((await commit({ ...stellarReq, bidAmount: "260000000" })).body);
+  assert.notEqual(a.commitment, c.commitment);
+  assert.equal(a.nullifier, c.nullifier);
+});
+
+test("cross-chain replay: same bid on Base Sepolia yields a different commitment", async () => {
+  const s = JSON.parse((await commit(stellarReq)).body);
+  const evmRes = await commit({ ...stellarReq, chainId: 84532, bidder: EVM_BIDDER });
+  assert.equal(evmRes.status, 200, evmRes.body);
+  const e = JSON.parse(evmRes.body);
+  assert.notEqual(s.commitment, e.commitment);
+  assert.notEqual(s.nullifier, e.nullifier);
+  assert.equal(e.chainId, 84532);
+  assert.equal(e.publicSignals[1], "84532");
+  assert.equal(e.publicSignals[5], BigInt(EVM_BIDDER).toString());
+  // Address family must match the chain.
+  assert.equal((await commit({ ...stellarReq, bidder: EVM_BIDDER })).status, 400);
+  assert.equal((await commit({ ...stellarReq, chainId: 84532 })).status, 400);
+});
+
+test("commit rejects invalid bid ranges", async () => {
+  const cases = [
+    [{ bidAmount: "10000000001" }, "bid_exceeds_max_budget"],
+    [{ bidAmount: "0" }, "bid_amount_not_positive"],
+    [{ bidAmount: 0 }, "bid_amount_not_positive"],
+    [{ bidAmount: "-5" }, "invalid_bid_amount"],
+    [{ maxBudget: "0", bidAmount: "0" }, "bid_amount_not_positive"],
+    [{ bidAmount: "18446744073709551616" }, "invalid_bid_amount"],
+    [{ bidAmount: "1e3" }, "invalid_bid_amount"],
+    [{ bidAmount: "01" }, "invalid_bid_amount"],
+    [{ bidAmount: 1.5 }, "invalid_bid_amount"],
+    [{ bidAmount: "0x10" }, "invalid_bid_amount"],
+    [{ salt: "0" }, "weak_salt"],
+    [{ salt: (1n << 248n).toString() }, "invalid_salt"],
+    [{ auctionId: "0" }, "invalid_auction_id"],
+    [{ chainId: 1 }, "unsupported_chain"],
+    [{ chainId: "2001 " }, "invalid_chain_id"],
+  ];
+  for (const [patch, code] of cases) {
+    const res = await commit({ ...stellarReq, ...patch });
+    assert.equal(res.status, 400, JSON.stringify(patch) + " " + res.body);
+    assert.equal(JSON.parse(res.body).error, code, JSON.stringify(patch));
+  }
+});
+
+test("commit rejects malformed types, unknown fields and prototype keys", async () => {
+  const bad = [
+    [{ ...stellarReq, bidAmount: null }, "invalid_bid_amount"],
+    [{ ...stellarReq, bidAmount: ["5"] }, "invalid_bid_amount"],
+    [{ ...stellarReq, bidAmount: { valueOf: 5 } }, "invalid_bid_amount"],
+    [{ ...stellarReq, bidAmount: true }, "invalid_bid_amount"],
+    [{ ...stellarReq, bidder: 123 }, "invalid_bidder"],
+    [{ ...stellarReq, chainId: null }, "invalid_chain_id"],
+    [{ ...stellarReq, extra: 1 }, "unknown_field"],
+  ];
+  for (const [body, code] of bad) {
+    const res = await commit(body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal(JSON.parse(res.body).error, code);
+  }
+  for (const raw of ["[]", "null", "\"str\"", "5", "{", '{"__proto__": {"polluted": true}, "chainId": 2001}']) {
+    const res = await commit(raw);
+    assert.equal(res.status, 400, raw + " " + res.body);
+  }
+  const proto = await commit('{"__proto__": {"polluted": true}, "chainId": 2001}');
+  assert.equal(JSON.parse(proto.body).error, "unknown_field");
+  assert.equal({}.polluted, undefined);
+  const missing = { ...stellarReq };
+  delete missing.salt;
+  assert.equal(JSON.parse((await commit(missing)).body).error, "missing_salt");
+});
+
+test("commit rejects XSS / injection strings without reflecting them", async () => {
+  const payloads = [
+    "<script>alert(1)</script>",
+    "\"><img src=x onerror=alert(1)>",
+    "javascript:alert(1)",
+    "' OR '1'='1",
+    "${7*7}",
+    "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7\u0000",
+  ];
+  for (const p of payloads) {
+    for (const field of ["bidder", "bidAmount", "salt", "auctionId"]) {
+      const res = await commit({ ...stellarReq, [field]: p });
+      assert.equal(res.status, 400, field + " " + p);
+      assert.equal(res.body.includes("<"), false);
+      assert.equal(res.body.includes(p), false);
+      assert.match(res.headers["content-type"], /application\/json/);
+    }
+  }
+  // Bad Stellar checksum.
+  const badChecksum = STELLAR_BIDDER.slice(0, 55) + (STELLAR_BIDDER[55] === "A" ? "B" : "A");
+  assert.equal(JSON.parse((await commit({ ...stellarReq, bidder: badChecksum })).body).error, "invalid_bidder");
+});
+
+test("commit enforces body size, content type and method", async () => {
+  const big = JSON.stringify({ ...stellarReq, pad: "a".repeat(5000) });
+  const tooBig = await request("POST", "/api/commit", {
+    body: big,
+    headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(big)) },
+  });
+  assert.equal(tooBig.status, 413);
+
+  const chunked = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: PORT, method: "POST", path: "/api/commit", headers: { "content-type": "application/json" } }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", () => resolve({ status: 413, body: "" }));
+    req.write(JSON.stringify({ ...stellarReq, pad: "b".repeat(3000) }));
+    req.write(" ".repeat(3000));
+    req.end();
+  });
+  assert.equal(chunked.status, 413);
+
+  const wrongType = await commit(stellarReq, { "content-type": "text/plain" });
+  assert.equal(wrongType.status, 415);
+
+  const get = await request("GET", "/api/commit");
+  assert.equal(get.status, 405);
+  assert.equal(get.headers.allow, "POST");
 });

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { NETWORKS, X402Facilitator, decodePaymentHeader } from "../packages/x402-facilitator/src/index.ts";
+import { COMMIT_MAX_BODY_BYTES, CommitError, buildCommitResponse } from "./commit.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -136,12 +137,12 @@ function extractPaymentAndRequirements(body) {
   return { payment, requirements };
 }
 
-function readBody(req) {
+function readBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const declared = req.headers["content-length"];
     if (declared != null && declared !== "") {
       const n = Number(declared);
-      if (!Number.isFinite(n) || n < 0 || n > MAX_BODY_BYTES) {
+      if (!Number.isFinite(n) || n < 0 || n > maxBytes) {
         reject(Object.assign(new Error("payload_too_large"), { status: 413 }));
         req.resume();
         return;
@@ -153,7 +154,7 @@ function readBody(req) {
     req.on("data", (chunk) => {
       if (done) return;
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         done = true;
         reject(Object.assign(new Error("payload_too_large"), { status: 413 }));
         req.destroy();
@@ -291,6 +292,70 @@ async function handleX402Post(req, res, kind) {
   }
 }
 
+// Simple fixed-window limiter for the CPU-bound commitment endpoint.
+const COMMIT_WINDOW_MS = 60_000;
+const COMMIT_MAX_PER_WINDOW = 600;
+const COMMIT_MAX_CLIENTS = 5_000;
+const commitHits = new Map();
+
+function commitRateLimited(req) {
+  const now = Date.now();
+  const key = String(req.socket.remoteAddress || "unknown");
+  if (commitHits.size > COMMIT_MAX_CLIENTS) {
+    for (const [k, v] of commitHits) {
+      if (now - v.start >= COMMIT_WINDOW_MS) commitHits.delete(k);
+    }
+    if (commitHits.size > COMMIT_MAX_CLIENTS) commitHits.clear();
+  }
+  const entry = commitHits.get(key);
+  if (!entry || now - entry.start >= COMMIT_WINDOW_MS) {
+    commitHits.set(key, { start: now, count: 1 });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > COMMIT_MAX_PER_WINDOW;
+}
+
+async function handleCommitPost(req, res) {
+  const ctype = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  if (ctype !== "application/json") {
+    sendJson(res, 415, { error: "unsupported_media_type" });
+    req.resume();
+    return;
+  }
+  if (commitRateLimited(req)) {
+    sendJson(res, 429, { error: "rate_limited" }, { "Retry-After": "60" });
+    req.resume();
+    return;
+  }
+  let raw;
+  try {
+    raw = await readBody(req, COMMIT_MAX_BODY_BYTES);
+  } catch (err) {
+    const status = err && err.status === 413 ? 413 : 400;
+    if (!res.headersSent) {
+      sendJson(res, status, { error: status === 413 ? "payload_too_large" : "bad_request" });
+    }
+    return;
+  }
+  let body;
+  try {
+    body = JSON.parse(raw.toString("utf8") || "null");
+  } catch {
+    sendJson(res, 400, { error: "invalid_json" });
+    return;
+  }
+  try {
+    sendJson(res, 200, await buildCommitResponse(body));
+  } catch (err) {
+    if (err instanceof CommitError) {
+      sendJson(res, err.status, { error: err.code });
+      return;
+    }
+    sendJson(res, 500, { error: "commitment_failed" });
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = req.url || "/";
@@ -347,6 +412,15 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       await handleX402Post(req, res, pathname.endsWith("/settle") ? "settle" : "verify");
+      return;
+    }
+
+    if (pathname === "/api/commit") {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "POST" });
+        return;
+      }
+      await handleCommitPost(req, res);
       return;
     }
 

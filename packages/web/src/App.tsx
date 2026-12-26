@@ -5,6 +5,8 @@ import { ReverseAuctionPanel } from "./components/ReverseAuctionPanel";
 import { ScoutBudgetPanel } from "./components/ScoutBudgetPanel";
 import { DexSwapWidget } from "./components/DexSwapWidget";
 import { DeploymentBanner } from "./components/DeploymentBanner";
+import { CommitmentBuilder } from "./components/CommitmentBuilder";
+import { WalletBar, useWallets } from "./components/WalletBar";
 
 type Tab = "launches" | "agents" | "scout" | "swap";
 
@@ -38,6 +40,7 @@ export function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [chain, setChain] = useState<ChainId>("base");
   const [tab, setTab] = useState<Tab>("launches");
+  const wallets = useWallets();
 
   // Tour mode is opt-in via ?tour=1 only; normal visits never enable it.
   const [tourEnabled] = useState<boolean>(isTourRequested);
@@ -120,6 +123,8 @@ export function App() {
         </div>
       </header>
 
+      <WalletBar wallets={wallets} />
+
       <nav className="tabs">
         <button className={tab === "launches" ? "active" : ""} onClick={() => setTab("launches")}>Launches</button>
         <button className={tab === "agents" ? "active" : ""} onClick={() => setTab("agents")}>Agent Auctions</button>
@@ -133,7 +138,12 @@ export function App() {
 
       <main className="container">
         <DeploymentBanner chain={chain} />
-        {tab === "launches" && <ForwardLaunchPanel chain={chain} />}
+        {tab === "launches" && (
+          <>
+            <ForwardLaunchPanel chain={chain} />
+            <CommitmentBuilder chain={chain} wallets={wallets.state} />
+          </>
+        )}
         {tab === "agents" && <ReverseAuctionPanel chain={chain} />}
         {tab === "scout" && <ScoutBudgetPanel chain={chain} />}
         {tab === "swap" && <DexSwapWidget chain={chain} />}

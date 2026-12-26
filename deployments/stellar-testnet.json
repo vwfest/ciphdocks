@@ -5,16 +5,17 @@
   "friendbotTx": "8151b49bfafef3a4d7109ac76d7ecbf01c787a9efd1f0da295086c1fe4d3c39e",
   "contracts": {
     "ciphdocks-auction": {
-      "contractId": "CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW",
+      "contractId": "CBCL5ABT564UTNO4U6WWORJCEY3XQ5XJ3NFGFUM5TZTN4UJYKOYLP75A",
       "wasmHash": "804baf75d678f0eaac622dfa130ac154d05fd8a60adae072067f7fb798a8a004",
-      "deployTx": "6c0f551f5eb55b87e5eda9c663e916eafcf26c7815a890fff451baa20c15411c",
+      "deployTx": "b94e14084d08869eb43203d97542e6c7efa709e3b111e7a34dc2324a2a5112d3",
+      "deployLedger": 6447868,
       "constructor": {
-        "usdc": "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7",
+        "usdc": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
         "chainId": 2001,
         "pauseAuthority": "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7"
       },
       "verifier": "Groth16 verification key is compiled into the contract (vk.rs), not a separate init call",
-      "explorer": "https://stellar.expert/explorer/testnet/contract/CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW"
+      "explorer": "https://stellar.expert/explorer/testnet/contract/CBCL5ABT564UTNO4U6WWORJCEY3XQ5XJ3NFGFUM5TZTN4UJYKOYLP75A"
     },
     "ciphdocks-mldsa-account": {
       "contractId": "CCGVDDDDKBTNCN5MLBT27KISMUQSBPHYD4XBATHTK2SGMGCVEZMBNABX",
@@ -28,9 +29,28 @@
   "smokeReads": {
     "auction.chain_binding": 2001,
     "auction.is_paused_new": false,
-    "auction.contract_binding": "00be3f5f8c7059d2105792369a3ed95a10144d0439b7291b6ddfb28c888b4a27",
+    "auction.contract_binding": "00c42f2513accc238ac638927059fde263dbfdc72a5b425802289377042d8082",
+    "auction.instance_storage.Usdc": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
     "mldsa.per_call_cap": "1000000",
     "mldsa.daily_cap": "5000000",
     "mldsa.rotation_count": 0
+  },
+  "usdcAsset": "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+  "usdcSac": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+  "usdcSacVerification": {
+    "source": "stellar contract id asset + Horizon /assets contract_id + read-only SAC calls",
+    "name": "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+    "symbol": "USDC",
+    "decimals": 7
+  },
+  "previousSmokeEscrow": {
+    "contractId": "CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW",
+    "deployTx": "6c0f551f5eb55b87e5eda9c663e916eafcf26c7815a890fff451baa20c15411c",
+    "constructor": {
+      "usdc": "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7",
+      "chainId": 2001,
+      "pauseAuthority": "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7"
+    },
+    "note": "Earlier smoke-test deployment whose usdc constructor arg was the deployer account, not a USDC token. Superseded by the Circle USDC SAC-wired escrow above."
   }
 }

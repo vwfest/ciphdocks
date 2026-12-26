@@ -24,6 +24,7 @@ Projects run sealed-bid token launches, whitelist drops, and OTC blocks where bi
 | `GET /api/x402/supported` | Supported x402 v2 payment schemes (`eip155:8453`, `eip155:84532`, `stellar:pubnet`, `stellar:testnet`) |
 | `POST /api/x402/verify` | Verify Base EIP-3009 or Stellar Ed25519 x402 payment payloads |
 | `POST /api/x402/settle` | Local signature verification and nonce replay tracking (on-chain USDC broadcast not yet wired) |
+| `POST /api/commit` | Compute a domain-bound BN254 Poseidon sealed-bid commitment (4 KiB body limit, strict schema, 600 req/min per connecting IP) |
 
 ### Stellar Testnet (Live)
 
@@ -31,8 +32,11 @@ Recorded in `deployments/stellar-testnet.json`:
 
 | Contract | Contract ID | Notes |
 | --- | --- | --- |
-| **Auction Escrow** (`ciphdocks-auction`) | [`CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW`](https://stellar.expert/explorer/testnet/contract/CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW) | `chain_binding=2001`, `is_paused_new=false`; smoke deploy uses deployer account as `usdc` constructor arg |
+| **Auction Escrow** (`ciphdocks-auction`) | [`CBCL5ABT564UTNO4U6WWORJCEY3XQ5XJ3NFGFUM5TZTN4UJYKOYLP75A`](https://stellar.expert/explorer/testnet/contract/CBCL5ABT564UTNO4U6WWORJCEY3XQ5XJ3NFGFUM5TZTN4UJYKOYLP75A) | Wired to the Circle Testnet USDC SAC; `chain_binding=2001`, `is_paused_new=false`; deploy tx `b94e14084d08869eb43203d97542e6c7efa709e3b111e7a34dc2324a2a5112d3` |
+| **Circle Testnet USDC SAC** | [`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`](https://stellar.expert/explorer/testnet/contract/CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA) | Stellar Asset Contract for `USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5` (7 decimals) |
 | **ML-DSA-65 Smart Account v2** (`ciphdocks-mldsa-account`) | [`CCGVDDDDKBTNCN5MLBT27KISMUQSBPHYD4XBATHTK2SGMGCVEZMBNABX`](https://stellar.expert/explorer/testnet/contract/CCGVDDDDKBTNCN5MLBT27KISMUQSBPHYD4XBATHTK2SGMGCVEZMBNABX) | Post-quantum spend-capped account (`per_call_cap=1000000`, `daily_cap=5000000`, `rotation_count=0`) |
+
+The earlier smoke-test escrow `CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW` (deployer account passed as `usdc`) is retained as `previousSmokeEscrow` and is superseded.
 
 ### Base Sepolia (Ready to Deploy)
 
@@ -140,3 +144,11 @@ cd packages/contracts-stellar && cargo test
 
 - **Core:** `AGPL-3.0-only` — see [`LICENSE`](./LICENSE).
 - **Commercial / White-Label:** Reserved — see [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md).
+
+## Live Wallet Connect & Sealed-Bid Commitments
+
+- **Wallet Connect bar** (header): connect a Base EVM wallet through `window.ethereum` (`eth_requestAccounts`, active-chain badge, one-tap switch to Base Sepolia `0x14a34`) and a Stellar wallet through the Freighter browser bridge (`window.freighterApi`). Each shows a truncated address and network badge, with an install hint when no wallet is detected. No wallet SDK dependencies are added.
+- **Live Sealed-Bid Commitment** (Launches tab): enter a USDC bid, per-bidder cap, and auction ID, then click **Generate Groth16 Commitment**. The browser generates a random 248-bit salt locally and calls `POST /api/commit` with the connected wallet address (or a clearly labelled demo bidder when disconnected). The panel shows the BN254 commitment, the domain-separated nullifier tag, and the public signals, plus the live Stellar escrow and Circle Testnet USDC SAC IDs from `/api/deployments`. It computes the commitment only; it does not generate or submit a Groth16 proof or transaction.
+- **`POST /api/commit`** body: `{ chainId, auctionId, bidder, bidAmount, maxBudget, salt }` where amounts are integer base units (decimal strings preferred). `chainId` must be `2001` (Stellar Testnet) or `84532` (Base Sepolia), and the bidder address family must match the chain (Stellar strkey with valid checksum, or `0x` EVM address). Enforces `0 < bidAmount <= maxBudget`, `0 < salt < 2^248`, rejects unknown fields, and never returns `salt` or `bidAmount`. Response: `{ commitment, commitmentHex, nullifier, publicSignals, publicSignalOrder, chainId, network, auctionContract, contractDeployed, usdcSac, verified, proofGenerated }`. `verified` means the commitment was computed with the `packages/prover` Poseidon builder and the range/domain checks passed; `proofGenerated` is `false`.
+- Commitment: `Poseidon(chain_id, contract_id, auction_id, bidder_hash, bid_amount, salt)`, with `contract_id`/`bidder_hash` bound exactly as the on-chain verifiers do (Stellar: `SHA-256(XDR(ScVal::Address))[..31]`; Base: `uint160(address)`, contract binding `0` until Base Sepolia is deployed).
+- Nullifier tag: `Poseidon(domain, chain_id, contract_id, auction_id, bidder_hash, salt)`. It is an application-level tag (the circuit has no nullifier output) and excludes the bid amount.

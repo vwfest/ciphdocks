@@ -1,0 +1,14 @@
+{
+  "name": "@ciphdocks/builder-starter-kit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "5-minute zero-dependency Solana Devnet verification and unsigned 60/20/20 fair-launch builder starter kit for CiphDocks",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "scripts": {
+    "verify": "node --experimental-strip-types verify-and-build.ts"
+  }
+}

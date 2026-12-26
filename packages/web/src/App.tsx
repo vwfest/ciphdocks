@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { ChainId } from "./dex/quotes";
 import { ForwardLaunchPanel } from "./components/ForwardLaunchPanel";
 import { ReverseAuctionPanel } from "./components/ReverseAuctionPanel";
@@ -9,106 +9,117 @@ import { CommitmentBuilder } from "./components/CommitmentBuilder";
 import { WalletBar, useWallets } from "./components/WalletBar";
 import { Phase2Panel } from "./components/Phase2Panel";
 
-type Tab = "launches" | "agents" | "scout" | "swap" | "phase2";
+type Tab = "launches" | "agents" | "swap";
 
-interface TourStep {
-  tab: Tab;
-  chain: ChainId;
-  label: string;
-}
-
-/** Showcase sequence for the ?tour=1 live auto-tour (livestream mode). */
-const TOUR_STEPS: readonly TourStep[] = [
-  { tab: "launches", chain: "base", label: "Base · OrbitDex sealed-bid auction & Auto-LP hook" },
-  { tab: "launches", chain: "stellar", label: "Stellar · Live Testnet contracts & LPAY sealed-bid auction" },
-  { tab: "agents", chain: "base", label: "Agent Auctions · Launch Pack sealed reverse auctions" },
-  { tab: "scout", chain: "base", label: "Scout Budget · $5–$20 x402 daily spend caps" },
-  { tab: "swap", chain: "base", label: "DEX Swap · In-app swap preview" },
+const TABS: readonly { id: Tab; label: string }[] = [
+  { id: "launches", label: "Launches" },
+  { id: "agents", label: "Agents" },
+  { id: "swap", label: "Swap" },
 ];
 
-const TOUR_STEP_MS = 7000;
+const THEME_STORAGE_KEY = "ciphdocks-theme";
 
-function isTourRequested(): boolean {
-  if (typeof window === "undefined") return false;
+function readInitialTheme(): "dark" | "light" {
+  if (typeof window === "undefined") return "dark";
   try {
-    return new URLSearchParams(window.location.search).get("tour") === "1";
-  } catch {
-    return false;
-  }
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "dark" || saved === "light") return saved;
+    if (window.matchMedia?.("(prefers-color-scheme: light)").matches) return "light";
+  } catch {}
+  return "dark";
+}
+
+function readTabFromUrl(): Tab {
+  if (typeof window === "undefined") return "launches";
+  try {
+    const param = new URLSearchParams(window.location.search).get("tab")?.toLowerCase();
+    if (param === "launches" || param === "agents" || param === "swap") return param;
+  } catch {}
+  return "launches";
 }
 
 export function App() {
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
-  const [chain, setChain] = useState<ChainId>("base");
-  const [tab, setTab] = useState<Tab>("launches");
+  const [theme, setTheme] = useState<"dark" | "light">(readInitialTheme);
+  const [chain, setChain] = useState<ChainId>("solana");
+  const [tab, setTab] = useState<Tab>(readTabFromUrl);
   const wallets = useWallets();
+  const tabRefs = useRef<Record<Tab, HTMLButtonElement | null>>({
+    launches: null,
+    agents: null,
+    swap: null,
+  });
 
-  // Tour mode is opt-in via ?tour=1 only; normal visits never enable it.
-  // No visible "Live Tour" badge is rendered in either mode.
-  const [tourEnabled] = useState<boolean>(isTourRequested);
-  const [tourPaused, setTourPaused] = useState<boolean>(false);
-  const [tourStep, setTourStep] = useState<number>(0);
-  const tourRunning = tourEnabled && !tourPaused;
-
-  // Advance the tour every 7 seconds while it is running.
   useEffect(() => {
-    if (!tourRunning) return;
-    const id = window.setInterval(() => {
-      setTourStep((s) => (s + 1) % TOUR_STEPS.length);
-    }, TOUR_STEP_MS);
-    return () => window.clearInterval(id);
-  }, [tourRunning]);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {}
+  }, [theme]);
 
-  // Apply the current tour step to the tab/chain state.
+  const selectTab = useCallback((next: Tab) => {
+    setTab(next);
+    if (typeof window !== "undefined") {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set("tab", next);
+        window.history.replaceState(null, "", url.toString());
+      } catch {}
+    }
+  }, []);
+
   useEffect(() => {
-    if (!tourRunning) return;
-    const step = TOUR_STEPS[tourStep];
-    setTab(step.tab);
-    setChain(step.chain);
-    window.scrollTo({ top: 0 });
-  }, [tourRunning, tourStep]);
+    const onPop = () => setTab(readTabFromUrl());
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
 
-  // Pause the tour as soon as a real person interacts (trusted pointer/keyboard input).
-  useEffect(() => {
-    if (!tourRunning) return;
-    const pause = (e: Event) => {
-      if (e.isTrusted) setTourPaused(true);
-    };
-    window.addEventListener("pointerdown", pause, true);
-    window.addEventListener("keydown", pause, true);
-    window.addEventListener("wheel", pause, { capture: true, passive: true });
-    window.addEventListener("touchstart", pause, { capture: true, passive: true });
-    return () => {
-      window.removeEventListener("pointerdown", pause, true);
-      window.removeEventListener("keydown", pause, true);
-      window.removeEventListener("wheel", pause, true);
-      window.removeEventListener("touchstart", pause, true);
-    };
-  }, [tourRunning]);
+  function onTabKeyDown(e: KeyboardEvent<HTMLButtonElement>, index: number) {
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (index + 1) % TABS.length;
+    else if (e.key === "ArrowLeft") nextIdx = (index - 1 + TABS.length) % TABS.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = TABS.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const target = TABS[nextIdx].id;
+      selectTab(target);
+      tabRefs.current[target]?.focus();
+    }
+  }
 
-  const step = TOUR_STEPS[tourStep];
+  const isMainnetView = tab === "swap";
 
   return (
-    <div className={`app ${theme}`}>
+    <div className={"app " + theme}>
       <header className="topbar">
         <div className="brand">
           <strong>CiphDocks</strong>
+          <span
+            className={"net-pill " + (isMainnetView ? "mainnet" : "testnet")}
+            aria-label={isMainnetView ? "Mainnet execution mode" : "Testnet ZK mode"}
+          >
+            {isMainnetView ? "Mainnet · Swap" : "Testnet · ZK"}
+          </span>
         </div>
-        <div className="row gap">
-          <div className="segmented">
-            <button className={chain === "base" ? "active" : ""} onClick={() => setChain("base")}>
+
+        <div className="topbar-controls">
+          <div className="segmented" role="group" aria-label="Active chain">
+            <button type="button" className={chain === "base" ? "active" : ""} aria-pressed={chain === "base"} onClick={() => setChain("base")}>
               Base
             </button>
-            <button className={chain === "stellar" ? "active" : ""} onClick={() => setChain("stellar")}>
+            <button type="button" className={chain === "stellar" ? "active" : ""} aria-pressed={chain === "stellar"} onClick={() => setChain("stellar")}>
               Stellar
             </button>
-            <button className={chain === "solana" ? "active" : ""} onClick={() => setChain("solana")}>
+            <button type="button" className={chain === "solana" ? "active" : ""} aria-pressed={chain === "solana"} onClick={() => setChain("solana")}>
               Solana
             </button>
           </div>
+
+          <WalletBar wallets={wallets} chain={chain} />
+
           <button
+            type="button"
             className="btn subtle"
-            aria-label="Toggle theme"
+            aria-label={"Switch to " + (theme === "dark" ? "light" : "dark") + " theme"}
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           >
             {theme === "dark" ? "Light" : "Dark"}
@@ -116,36 +127,67 @@ export function App() {
         </div>
       </header>
 
-      <WalletBar wallets={wallets} />
-
-      <nav className="tabs">
-        <button className={tab === "launches" ? "active" : ""} onClick={() => setTab("launches")}>Launches</button>
-        <button className={tab === "agents" ? "active" : ""} onClick={() => setTab("agents")}>Agent Auctions</button>
-        <button className={tab === "scout" ? "active" : ""} onClick={() => setTab("scout")}>Scout Budget</button>
-        <button className={tab === "swap" ? "active" : ""} onClick={() => setTab("swap")}>DEX Swap</button>
-        <button className={tab === "phase2" ? "active" : ""} onClick={() => setTab("phase2")}>x402 &amp; Agents</button>
+      <nav className="tabs" role="tablist" aria-label="CiphDocks sections">
+        {TABS.map((t, i) => {
+          const active = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              ref={(el) => { tabRefs.current[t.id] = el; }}
+              id={"tab-" + t.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-controls={"panel-" + t.id}
+              tabIndex={active ? 0 : -1}
+              className={active ? "active" : ""}
+              onClick={() => selectTab(t.id)}
+              onKeyDown={(e) => onTabKeyDown(e, i)}
+            >
+              {t.label}
+            </button>
+          );
+        })}
       </nav>
 
-      {tourEnabled && !tourPaused && (
-        <div className="tour-caption muted small" aria-hidden="true">{step.label}</div>
-      )}
-
       <main className="container">
-        <DeploymentBanner chain={chain} />
+        <div className="hero-intro">
+          <div>
+            <h1>Private Sealed-Bid Launchpad, AI Agents &amp; Verified Swaps</h1>
+            <p>
+              Non-custodial Circle USDC auctions with browser-computed BN254 Poseidon commitments, wallet-authenticated x402 agent budgets, and client-verified multi-chain swaps.
+            </p>
+          </div>
+        </div>
+
+        {tab !== "swap" && <DeploymentBanner chain={chain} />}
+
         {tab === "launches" && (
-          <>
-            <ForwardLaunchPanel chain={chain} />
+          <div id="panel-launches" role="tabpanel" aria-labelledby="tab-launches" className="two-col">
+            <ForwardLaunchPanel chain={chain} onSelectChain={setChain} />
             <CommitmentBuilder chain={chain} wallets={wallets.state} />
-          </>
+          </div>
         )}
-        {tab === "agents" && <ReverseAuctionPanel chain={chain} />}
-        {tab === "scout" && <ScoutBudgetPanel chain={chain} />}
-        {tab === "swap" && <DexSwapWidget chain={chain} />}
-        {tab === "phase2" && <Phase2Panel />}
+
+        {tab === "agents" && (
+          <div id="panel-agents" role="tabpanel" aria-labelledby="tab-agents" className="container" style={{ padding: 0 }}>
+            <div className="two-col two-col-equal">
+              <ReverseAuctionPanel chain={chain} />
+              <ScoutBudgetPanel chain={chain} />
+            </div>
+            <Phase2Panel chain={chain} wallets={wallets.state} />
+          </div>
+        )}
+
+        {tab === "swap" && (
+          <div id="panel-swap" role="tabpanel" aria-labelledby="tab-swap">
+            <DexSwapWidget chain={chain} onChainChange={setChain} />
+          </div>
+        )}
       </main>
 
       <footer className="footer">
-        Non-custodial Circle USDC escrow · Zero admin withdrawal · Pull refunds · Permissionless timeout cancel
+        Non-custodial Circle USDC escrow · Browser-local ZK commitments · Client-verified swaps · Zero admin withdrawal
       </footer>
     </div>
   );

@@ -1,17 +1,12 @@
 /**
- * Sealed-bid commitment builder for POST /api/commit.
+ * Public sealed-bid commitment verifier & metadata endpoint for POST /api/commit.
  *
- * Computes the BN254 Poseidon commitment used by the CiphDocks bid-validity circuit:
- *   commitment = Poseidon(chain_id, contract_id, auction_id, bidder_hash, bid_amount, salt)
- * with the same domain bindings the on-chain verifiers enforce:
- *   - Base (chain id 84532): contract_id = uint160(escrow address) (0 while Base Sepolia is
- *     not deployed), bidder_hash = uint160(bidder).
- *   - Stellar Testnet (chain binding 2001): contract_id / bidder_hash = SHA-256(XDR(ScVal::Address))[..31],
- *     matching CiphDocksAuction::contract_binding / bidder_binding.
- *
- * The nullifier is an application-level, domain-separated tag (the circuit itself has no
- * nullifier output): Poseidon(NULLIFIER_DOMAIN, chain_id, contract_id, auction_id, bidder_hash, salt).
- * It never includes bid_amount, so publishing it does not reveal the sealed bid.
+ * SECURITY: Plaintext bidAmount and secret salt MUST NEVER be sent to the server.
+ * Commitments and nullifiers are computed entirely in the user's browser
+ * (packages/web/src/zk/commitment.ts). This endpoint explicitly rejects any payload
+ * containing bidAmount or salt, and enforces that ZK auctions remain strictly on
+ * testnet (84532 Base Sepolia, 2001 Stellar Testnet, 900 Solana Devnet) until
+ * packages/circuits/setup.sh dev keys are replaced with a multi-party ceremony.
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -19,10 +14,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   BN254_FR_MODULUS,
-  computeCommitment,
   publicSignalsFor,
 } from "../packages/prover/src/index.ts";
-import { buildPoseidon } from "circomlibjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STELLAR_DEPLOYMENT = path.resolve(ROOT, "deployments/stellar-testnet.json");
@@ -31,6 +24,9 @@ const SOLANA_DEPLOYMENT = path.resolve(ROOT, "deployments/solana-devnet.json");
 
 export const SOLANA_CHAIN_ID = 900n;
 export const SOLANA_DEVNET_USDC_MINT = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+export const TESTNET_ZK_CHAIN_IDS = new Set([84532n, 2001n, 900n]);
+export const KNOWN_MAINNET_CHAIN_IDS = new Set([1n, 8453n, 101n, 2000n, 10n, 42161n, 137n]);
+
 const SOLANA_PROGRAM_DOMAIN = "ciphdocks-solana-program-v1";
 const SOLANA_BIDDER_DOMAIN = "ciphdocks-solana-bidder-v1";
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -80,20 +76,13 @@ export function readSolanaDeployment() {
 
 export const COMMIT_MAX_BODY_BYTES = 4 * 1024;
 const U64_MAX = (1n << 64n) - 1n;
-const SALT_MAX = (1n << 248n) - 1n;
-const ALLOWED_KEYS = new Set(["chainId", "auctionId", "bidder", "bidAmount", "maxBudget", "salt"]);
-const REQUIRED_KEYS = ["chainId", "auctionId", "bidder", "bidAmount", "maxBudget", "salt"];
+const FORBIDDEN_SECRET_KEYS = new Set(["bidAmount", "bid_amount", "salt", "secretSalt", "secret"]);
+const ALLOWED_PUBLIC_KEYS = new Set(["chainId", "auctionId", "bidder", "maxBudget", "commitment", "nullifier"]);
+const REQUIRED_PUBLIC_KEYS = ["chainId", "auctionId", "bidder", "maxBudget", "commitment", "nullifier"];
 
 export const NULLIFIER_DOMAIN = BigInt(
   "0x" + createHash("sha256").update("CiphDocks/nullifier/v1").digest("hex"),
 ) % BN254_FR_MODULUS;
-
-let nullifierPoseidon = null;
-async function poseidon(inputs) {
-  if (!nullifierPoseidon) nullifierPoseidon = buildPoseidon();
-  const h = await nullifierPoseidon;
-  return BigInt(h.F.toString(h(inputs)));
-}
 
 export class CommitError extends Error {
   constructor(code, status = 400) {
@@ -195,8 +184,14 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
-/** Resolve the chain registry entry and its contract binding from deployment records. */
+/** Resolve the testnet-only ZK chain registry entry and its contract binding from deployment records. */
 export function resolveChain(chainId) {
+  if (KNOWN_MAINNET_CHAIN_IDS.has(chainId)) {
+    throw new CommitError("mainnet_zk_disabled", 403);
+  }
+  if (!TESTNET_ZK_CHAIN_IDS.has(chainId)) {
+    throw new CommitError("unsupported_chain", 400);
+  }
   if (chainId === 2001n) {
     const dep = readJson(STELLAR_DEPLOYMENT);
     const auction = dep.contracts["ciphdocks-auction"];
@@ -225,7 +220,6 @@ export function resolveChain(chainId) {
       network: "solana:devnet",
       family: "solana",
       contract: deployed ? dep.programId : null,
-      // Undeployed program binds to 0, mirroring Base Sepolia before deployment.
       contractId: deployed ? solanaBinding(SOLANA_PROGRAM_DOMAIN, programId) : 0n,
       contractDeployed: deployed,
       usdcSac: null,
@@ -233,36 +227,41 @@ export function resolveChain(chainId) {
       usdcDecimals: 6,
     };
   }
-  if (chainId === 84532n) {
-    let dep = null;
-    try {
-      dep = readJson(BASE_DEPLOYMENT);
-    } catch {
-      dep = null;
-    }
-    const escrow = dep && dep.deployed && typeof dep.auctionEscrow === "string" && /^0x[0-9a-fA-F]{40}$/.test(dep.auctionEscrow)
-      ? dep.auctionEscrow
-      : null;
-    return {
-      chainId,
-      network: "eip155:84532",
-      family: "evm",
-      contract: escrow,
-      contractId: escrow ? BigInt(escrow) : 0n,
-      contractDeployed: Boolean(escrow),
-      usdcSac: null,
-      usdcDecimals: 6,
-    };
+  // Base Sepolia (84532n)
+  let dep = null;
+  try {
+    dep = readJson(BASE_DEPLOYMENT);
+  } catch {
+    dep = null;
   }
-  throw new CommitError("unsupported_chain");
+  const escrow = dep && dep.deployed && typeof dep.auctionEscrow === "string" && /^0x[0-9a-fA-F]{40}$/.test(dep.auctionEscrow)
+    ? dep.auctionEscrow
+    : null;
+  return {
+    chainId,
+    network: "eip155:84532",
+    family: "evm",
+    contract: escrow,
+    contractId: escrow ? BigInt(escrow) : 0n,
+    contractDeployed: Boolean(escrow),
+    usdcSac: null,
+    usdcDecimals: 6,
+  };
 }
 
+/**
+ * Validate a public-only commitment verification request.
+ * Explicitly rejects any request carrying plaintext bidAmount or salt.
+ */
 export function validateCommitRequest(body) {
   if (!isPlainObject(body)) throw new CommitError("invalid_body");
   for (const key of Object.keys(body)) {
-    if (!ALLOWED_KEYS.has(key)) throw new CommitError("unknown_field");
+    if (FORBIDDEN_SECRET_KEYS.has(key)) {
+      throw new CommitError("plaintext_bid_not_allowed", 400);
+    }
+    if (!ALLOWED_PUBLIC_KEYS.has(key)) throw new CommitError("unknown_field");
   }
-  for (const key of REQUIRED_KEYS) {
+  for (const key of REQUIRED_PUBLIC_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(body, key)) throw new CommitError("missing_" + key);
   }
 
@@ -270,14 +269,13 @@ export function validateCommitRequest(body) {
   const chain = resolveChain(chainId);
   const auctionId = parseUint(body.auctionId, "auction_id", U64_MAX);
   if (auctionId === 0n) throw new CommitError("invalid_auction_id");
-  const bidAmount = parseUint(body.bidAmount, "bid_amount", U64_MAX);
   const maxBudget = parseUint(body.maxBudget, "max_budget", U64_MAX);
-  const salt = parseUint(body.salt, "salt", SALT_MAX);
-
-  if (bidAmount === 0n) throw new CommitError("bid_amount_not_positive");
   if (maxBudget === 0n) throw new CommitError("invalid_max_budget");
-  if (bidAmount > maxBudget) throw new CommitError("bid_exceeds_max_budget");
-  if (salt === 0n) throw new CommitError("weak_salt");
+
+  const commitment = parseUint(body.commitment, "commitment", BN254_FR_MODULUS - 1n);
+  if (commitment === 0n) throw new CommitError("invalid_commitment");
+  const nullifier = parseUint(body.nullifier, "nullifier", BN254_FR_MODULUS - 1n);
+  if (nullifier === 0n) throw new CommitError("invalid_nullifier");
 
   if (typeof body.bidder !== "string" || body.bidder.length > 64) throw new CommitError("invalid_bidder");
   let bidderHash;
@@ -294,9 +292,13 @@ export function validateCommitRequest(body) {
     bidderHash = stellarAddressBinding(body.bidder);
   }
 
-  return { chain, auctionId, bidAmount, maxBudget, salt, bidderHash };
+  return { chain, auctionId, maxBudget, commitment, nullifier, bidderHash };
 }
 
+/**
+ * Verify a client-computed public commitment and return canonical public signals & metadata.
+ * Never receives or processes plaintext bidAmount or salt.
+ */
 export async function buildCommitResponse(body) {
   const v = validateCommitRequest(body);
   const pub = {
@@ -306,26 +308,17 @@ export async function buildCommitResponse(body) {
     maxBudget: v.maxBudget,
     bidderHash: v.bidderHash,
   };
-  const commitment = await computeCommitment(pub, { bidAmount: v.bidAmount, salt: v.salt });
-  const nullifier = await poseidon([
-    NULLIFIER_DOMAIN,
-    pub.chainId,
-    pub.contractId,
-    pub.auctionId,
-    pub.bidderHash,
-    v.salt,
-  ]);
-  const publicSignals = publicSignalsFor(commitment, pub);
+  const publicSignals = publicSignalsFor(v.commitment, pub);
   const verified =
-    commitment > 0n &&
-    commitment < BN254_FR_MODULUS &&
-    publicSignals[0] === commitment.toString() &&
+    v.commitment > 0n &&
+    v.commitment < BN254_FR_MODULUS &&
+    publicSignals[0] === v.commitment.toString() &&
     publicSignals[1] === pub.chainId.toString();
 
   return {
-    commitment: commitment.toString(),
-    commitmentHex: "0x" + commitment.toString(16).padStart(64, "0"),
-    nullifier: nullifier.toString(),
+    commitment: v.commitment.toString(),
+    commitmentHex: "0x" + v.commitment.toString(16).padStart(64, "0"),
+    nullifier: v.nullifier.toString(),
     publicSignals,
     publicSignalOrder: ["commitment", "chain_id", "contract_id", "auction_id", "max_budget", "bidder_hash"],
     chainId: Number(v.chain.chainId),
@@ -336,5 +329,7 @@ export async function buildCommitResponse(body) {
     ...(v.chain.family === "solana" ? { usdcMint: v.chain.usdcMint } : {}),
     verified,
     proofGenerated: false,
+    testnetOnly: true,
+    serverReceivedSecrets: false,
   };
 }

@@ -3,104 +3,79 @@ import type { ChainId } from "../dex/quotes";
 import { PresetRow } from "./Presets";
 
 export function ScoutBudgetPanel({ chain }: { chain: ChainId }) {
-  const [totalBudget, setTotalBudget] = useState<number>(12);
-  const [perCallCap, setPerCallCap] = useState<number>(2);
-  const [dailyCap, setDailyCap] = useState<number>(6);
-  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [totalUsdc, setTotalUsdc] = useState("10");
+  const [perCallUsdc, setPerCallUsdc] = useState("1");
+  const [dailyUsdc, setDailyUsdc] = useState("5");
+  const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<string | null>(null);
 
-  const clampedDaily = Math.min(dailyCap, totalBudget);
-  const clampedPerCall = Math.min(perCallCap, clampedDaily);
-
-  function savePolicy() {
-    setSavedMsg(
-      `Scout Agent wallet policy locked on ${chain === "base" ? "Base (EIP-3009 x402)" : chain === "solana" ? "Solana Devnet (spend-capped agent account)" : "Stellar (ML-DSA-65 v2 + x402)"}: $${totalBudget} USDC total, $${clampedPerCall} per-call cap, $${clampedDaily} rolling 24h cap.`
+  function validateCaps() {
+    setError(null);
+    setPreview(null);
+    const total = Number(totalUsdc);
+    const perCall = Number(perCallUsdc);
+    const daily = Number(dailyUsdc);
+    if (!Number.isFinite(total) || total < 5 || total > 20) {
+      setError("Total scout budget must be between $5 and $20 USDC.");
+      return;
+    }
+    if (!Number.isFinite(perCall) || perCall <= 0 || perCall > daily) {
+      setError("Per-call cap must be greater than $0 and less than or equal to the daily cap.");
+      return;
+    }
+    if (!Number.isFinite(daily) || daily <= 0 || daily > total) {
+      setError("Daily cap must be greater than $0 and less than or equal to the total budget.");
+      return;
+    }
+    setPreview(
+      "Spend-cap preview valid (" + chain.toUpperCase() + "): $" + total.toFixed(2) + " total · $" +
+      perCall.toFixed(2) + "/call · $" + daily.toFixed(2) + "/24h. No on-chain policy transaction was submitted."
     );
   }
 
   return (
-    <section className="card">
+    <section className="card" aria-label="Scout spend cap estimator">
       <div className="card-head">
-        <h2>Personal Scout Agent Budget</h2>
-        <span className="pill">$5 – $20 USDC Guardrail</span>
+        <h2>Scout Spend-Cap Estimator</h2>
+        <span className="badge demo">Interactive Preview</span>
       </div>
-      <p className="muted">
-        Hard on-chain spend caps enforced via a 25-bucket rolling 24h window. Owner key rotation preserves wallet address and history.
+      <p className="muted small">
+        Validate rolling 24-hour and per-call x402 USDC spend limits before creating a wallet-signed Personal Scout below.
       </p>
 
-      <div className="slider-group">
-        <label>
-          Total Scout Budget: <strong>${totalBudget} USDC</strong>
-          <input
-            type="range"
-            min={5}
-            max={20}
-            step={1}
-            value={totalBudget}
-            onChange={(e) => setTotalBudget(Number(e.target.value))}
-          />
-        </label>
+      <PresetRow
+        label="Quick total budget presets"
+        options={[
+          { label: "$5 USDC", value: "5" },
+          { label: "$10 USDC", value: "10" },
+          { label: "$20 USDC", value: "20" },
+        ]}
+        current={totalUsdc}
+        onPick={(v: string) => { setTotalUsdc(v); setPreview(null); setError(null); }}
+      />
 
-        <label>
-          Per-Call Cap (x402 max): <strong>${clampedPerCall} USDC</strong>
-          <input
-            type="range"
-            min={1}
-            max={Math.max(1, clampedDaily)}
-            step={1}
-            value={clampedPerCall}
-            onChange={(e) => setPerCallCap(Number(e.target.value))}
-          />
+      <div className="grid-2">
+        <label className="field">
+          <span>Total budget ($5–$20 USDC)</span>
+          <input type="text" inputMode="decimal" value={totalUsdc} onChange={(e) => { setTotalUsdc(e.target.value); setPreview(null); }} />
         </label>
-
-        <label>
-          Rolling 24h Daily Cap: <strong>${clampedDaily} USDC</strong>
-          <input
-            type="range"
-            min={1}
-            max={totalBudget}
-            step={1}
-            value={clampedDaily}
-            onChange={(e) => setDailyCap(Number(e.target.value))}
-          />
+        <label className="field">
+          <span>Per-call cap (USDC)</span>
+          <input type="text" inputMode="decimal" value={perCallUsdc} onChange={(e) => { setPerCallUsdc(e.target.value); setPreview(null); }} />
         </label>
       </div>
 
-      <PresetRow
-        label="Scout budget"
-        current={String(totalBudget)}
-        onPick={(v) => setTotalBudget(Number(v))}
-        options={[
-          { label: "$5", value: "5" },
-          { label: "$12", value: "12", recommended: true },
-          { label: "$20", value: "20" },
-        ]}
-      />
-      <PresetRow
-        label="Per-call cap"
-        current={String(perCallCap)}
-        onPick={(v) => setPerCallCap(Number(v))}
-        options={[
-          { label: "$1", value: "1" },
-          { label: "$2", value: "2", recommended: true },
-          { label: "$5", value: "5" },
-        ]}
-      />
-      <PresetRow
-        label="Daily cap"
-        current={String(dailyCap)}
-        onPick={(v) => setDailyCap(Number(v))}
-        options={[
-          { label: "$3", value: "3" },
-          { label: "$6", value: "6", recommended: true },
-          { label: "$10", value: "10" },
-        ]}
-      />
+      <label className="field">
+        <span>Rolling 24h cap (USDC)</span>
+        <input type="text" inputMode="decimal" value={dailyUsdc} onChange={(e) => { setDailyUsdc(e.target.value); setPreview(null); }} />
+      </label>
 
-      <button className="btn primary" onClick={savePolicy}>
-        Apply On-Chain Spend Caps
+      <button type="button" className="btn" onClick={validateCaps}>
+        Validate Spend Caps (Preview Only)
       </button>
 
-      {savedMsg && <div className="receipt">{savedMsg}</div>}
+      {error && <p className="notice danger" role="alert">{error}</p>}
+      {preview && <p className="notice ok">{preview}</p>}
     </section>
   );
 }

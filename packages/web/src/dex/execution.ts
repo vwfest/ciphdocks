@@ -1,3 +1,4 @@
+import { verifySolanaSwapTransaction, verifyStellarSwapTransaction } from "./verify-tx.ts";
 import type { ChainId } from "./quotes";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -366,8 +367,16 @@ export async function signAndSubmit(built: BuiltSwap, provider: WalletProvider, 
   if (built.chain === "solana") {
     if (built.network !== "mainnet" || !built.swapTransaction) throw new Error("Invalid Solana swap response.");
     const unsigned = built.swapTransaction;
+    verifySolanaSwapTransaction(unsigned, {
+      userPublicKey: built.userPublicKey,
+      inputMint: built.quoteSummary.fromToken.address,
+      outputMint: built.quoteSummary.toToken.address,
+      inAmount: built.quoteSummary.amountInFormatted,
+      minOutAmount: built.quoteSummary.minOutAmount,
+      platformFeeBps: built.platformFeeBps ?? 0,
+      feeAccount: built.feeAccount ?? null,
+    });
     const tx = solanaTransaction(unsigned);
-    if (tx.message.staticAccountKeys[0]?.toBase58() !== built.userPublicKey) throw new Error("The swap transaction does not belong to your wallet.");
     update("Confirm the swap in your Solana wallet…");
 
     const standard = findStandard(provider);
@@ -413,6 +422,18 @@ export async function signAndSubmit(built: BuiltSwap, provider: WalletProvider, 
   if (built.chain === "stellar") {
     const expected = built.network === "testnet" ? "Test SDF Network ; September 2015" : "Public Global Stellar Network ; September 2015";
     if (!built.unsignedXdr || built.networkPassphrase !== expected) throw new Error("Invalid Stellar swap response.");
+    const parseStellarAssetRef = (t: { symbol: string; address: string }) => {
+      if (t.address === "native" || t.symbol === "XLM") return { code: "XLM", isNative: true };
+      const parts = t.address.split(":");
+      return parts.length === 2 ? { code: parts[0], issuer: parts[1] } : { code: t.symbol, issuer: t.address };
+    };
+    verifyStellarSwapTransaction(built.unsignedXdr, {
+      userPublicKey: built.userPublicKey,
+      sendAsset: parseStellarAssetRef(built.quoteSummary.fromToken),
+      destAsset: parseStellarAssetRef(built.quoteSummary.toToken),
+      sendAmount: built.quoteSummary.amountInFormatted,
+      minDestAmount: built.destMin ?? built.quoteSummary.minOutAmountFormatted,
+    });
     if (typeof provider.signTransaction !== "function") throw new Error("Freighter transaction signing is not available.");
     update("Confirm the swap in Freighter…");
     const out = await provider.signTransaction(built.unsignedXdr, { networkPassphrase: expected, address: built.userPublicKey });

@@ -10,10 +10,11 @@
   },
   "scripts": {
     "circuit:build": "bash packages/circuits/setup.sh",
-    "test": "pnpm -r --if-present test && node --experimental-strip-types --test server/server.test.mjs server/phase2.test.mjs server/phase2-hardening.test.mjs server/swap.test.mjs server/balances.test.mjs server/swap-execution.test.mjs server/vercel.test.mjs",
+    "test": "node scripts/ensure-build.mjs && pnpm -r --if-present test && node --test packages/contracts-evm/test/evm.test.mjs && node --experimental-strip-types --test server/server.test.mjs server/phase2.test.mjs server/phase2-hardening.test.mjs server/swap.test.mjs server/balances.test.mjs server/swap-execution.test.mjs server/vercel.test.mjs server/security-hardening.test.mjs",
     "build": "pnpm --filter @ciphdocks/web build && node scripts/bundle-server.mjs",
     "start": "node server/bundle.mjs",
-    "test:server": "node --experimental-strip-types --test server/server.test.mjs"
+    "test:server": "node --experimental-strip-types --test server/server.test.mjs",
+    "test:evm": "node packages/contracts-evm/scripts/compile.mjs && node --test packages/contracts-evm/test/evm.test.mjs"
   },
   "devDependencies": {
     "@ethereumjs/common": "^10.2.0",
@@ -24,5 +25,12 @@
     "ethers": "6.15.0",
     "snarkjs": "0.7.5",
     "solc": "0.8.28"
+  },
+  "pnpm": {
+    "overrides": {
+      "ws": ">=8.23.0",
+      "tmp": ">=0.2.6",
+      "underscore": ">=1.13.8"
+    }
   }
 }

@@ -31,6 +31,7 @@ export const TABLES = [
   "launch_pack_refunds",
   "scouts",
   "scout_runs",
+  "auth_nonces",
 ];
 
 const SNAPSHOT_MAGIC = "CIPHDOCKS-SNAPSHOT-1";
@@ -117,9 +118,68 @@ function atomicWrite(file, data) {
   fsyncDir(path.dirname(file));
 }
 
+export function isProductionEnv(env = process.env) {
+  if (env.NODE_ENV === "test") return false;
+  return env.NODE_ENV === "production" || env.RENDER === "true" || env.VERCEL === "1";
+}
+
+/**
+ * Distributed durable replay-protection client backed by Upstash HTTP Redis.
+ * Uses atomic SET key value NX EX ttl so a nonce or on-chain tx hash can never
+ * be replayed across serverless instances or container restarts.
+ */
+export class UpstashReplayGuard {
+  constructor(url, token, fetchImpl) {
+    this.url = String(url).replace(/\/+$/, "");
+    this.token = String(token);
+    this.fetchImpl = fetchImpl ?? globalThis.fetch;
+  }
+  async command(args) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const res = await this.fetchImpl(this.url, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + this.token,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(args),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw new Error("upstash_http_" + res.status);
+      const json = await res.json();
+      if (json && json.error) throw new Error("upstash_" + String(json.error));
+      return json ? json.result : null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  /** Atomically claim a key once with TTL. Returns true if claimed, false if already present. */
+  async claimOnce(key, value, ttlSeconds) {
+    const ttl = Math.max(1, Math.floor(Number(ttlSeconds) || 3600));
+    const res = await this.command(["SET", "ciphdocks:" + key, String(value), "NX", "EX", String(ttl)]);
+    return res === "OK";
+  }
+  /** Set/update a key with TTL (used to promote a reservation to settled). */
+  async set(key, value, ttlSeconds) {
+    const ttl = Math.max(1, Math.floor(Number(ttlSeconds) || 3600));
+    const res = await this.command(["SET", "ciphdocks:" + key, String(value), "EX", String(ttl)]);
+    return res === "OK";
+  }
+  async get(key) {
+    return await this.command(["GET", "ciphdocks:" + key]);
+  }
+  async del(key) {
+    await this.command(["DEL", "ciphdocks:" + key]);
+  }
+}
+
 export class FileWalStore {
-  constructor(filePath) {
+  constructor(filePath, opts = {}) {
     this.engine = "file-wal";
+    this.isPersistentDisk = Boolean(opts.persistentDisk);
+    this.upstash = null;
     this.path = filePath;
     this.walPath = filePath + ".wal";
     this.lockDir = filePath + ".lock";
@@ -248,24 +308,61 @@ export class FileWalStore {
     } catch {}
   }
 
-  describe() {
-    if (this.vercelEphemeral) {
+  isDurable() {
+    return Boolean(this.upstash || (this.durable && this.isPersistentDisk));
+  }
+  x402Allowed(env = process.env) {
+    if (this.isDurable()) return true;
+    if (!isProductionEnv(env)) return true;
+    return env.CIPHDOCKS_ALLOW_EPHEMERAL_STORAGE === "1";
+  }
+  backendName() {
+    if (this.upstash) return "upstash-redis";
+    if (this.durable && this.isPersistentDisk) return "persistent-disk";
+    return "ephemeral-file";
+  }
+  describe(env = process.env) {
+    const durable = this.isDurable();
+    const backend = this.backendName();
+    const ready = this.x402Allowed(env);
+    if (this.upstash) {
+      return {
+        engine: "upstash-redis+file-wal",
+        backend,
+        durable: true,
+        failClosed: true,
+        ready: true,
+        engineDetail: "Upstash HTTP Redis atomic replay guard (SET NX EX) with local WAL cache",
+        path: this.path,
+        persistentAcrossRestarts: true,
+        note: "x402 nonces and settled on-chain tx hashes are atomically persisted in Upstash Redis across all instances and restarts.",
+      };
+    }
+    if (durable) {
       return {
         engine: this.engine,
-        engineDetail: "atomic file-backed write-ahead log",
+        backend,
+        durable: true,
+        failClosed: true,
+        ready: true,
+        engineDetail: "atomic file-backed write-ahead log on mounted persistent disk",
         path: this.path,
-        persistentAcrossRestarts: false,
-        note: "Vercel temporary storage is ephemeral and is not shared across function instances; x402 and agent state resets when the instance is replaced.",
+        persistentAcrossRestarts: true,
+        note: "Committed x402 replay protection is fsync'd on an explicitly configured persistent disk (CIPHDOCKS_PERSISTENT_DB_PATH).",
       };
     }
     return {
       engine: this.engine,
-      engineDetail: "atomic file-backed write-ahead log (fsync per commit, checksummed records, atomic snapshot compaction)",
+      backend,
+      durable: false,
+      failClosed: true,
+      ready,
+      engineDetail: this.vercelEphemeral ? "ephemeral /tmp file-wal (non-durable)" : "ephemeral local file-wal (non-durable)",
       path: this.path,
-      persistentAcrossRestarts: this.durable,
-      note:
-        "Committed x402 and agent state (x402 challenges, nonces, on-chain tx hashes, Launch Packs, Scouts) is fsync'd and survives process restarts on the same filesystem. " +
-        "Render's free tier has an ephemeral filesystem: data is lost on redeploys, restarts onto a new container, and spin-down/spin-up unless a persistent disk (with CIPHDOCKS_DB_PATH on it) or an external database is attached.",
+      persistentAcrossRestarts: false,
+      note: ready
+        ? "Running with ephemeral local storage (dev/test mode). Production x402 settlement fails closed unless UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN or CIPHDOCKS_PERSISTENT_DB_PATH is configured."
+        : "Durable x402 storage is NOT configured. Production x402 verify/settle is failing closed (503) until UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN or CIPHDOCKS_PERSISTENT_DB_PATH is set.",
     };
   }
 }
@@ -277,6 +374,18 @@ export class MemoryStore {
     this.path = null;
     this.state = emptyState();
     this.reason = reason;
+    this.upstash = null;
+  }
+  isDurable() {
+    return Boolean(this.upstash);
+  }
+  x402Allowed(env = process.env) {
+    if (this.isDurable()) return true;
+    if (!isProductionEnv(env)) return true;
+    return env.CIPHDOCKS_ALLOW_EPHEMERAL_STORAGE === "1";
+  }
+  backendName() {
+    return this.upstash ? "upstash-redis" : "memory";
   }
   transaction(fn) {
     const ops = [];
@@ -289,13 +398,21 @@ export class MemoryStore {
     return fn(makeTxView(this.state, null));
   }
   close() {}
-  describe() {
+  describe(env = process.env) {
+    const durable = this.isDurable();
+    const ready = this.x402Allowed(env);
     return {
-      engine: "memory",
-      engineDetail: "in-memory fallback",
+      engine: this.upstash ? "upstash-redis+memory" : "memory",
+      backend: this.backendName(),
+      durable,
+      failClosed: true,
+      ready,
+      engineDetail: this.upstash ? "Upstash HTTP Redis atomic replay guard" : "in-memory fallback (non-durable)",
       path: null,
-      persistentAcrossRestarts: false,
-      note: "No writable storage location was available (" + String(this.reason ?? "unknown") + "); x402 and agent state resets on restart.",
+      persistentAcrossRestarts: durable,
+      note: durable
+        ? "x402 replay protection is backed by Upstash Redis."
+        : "In-memory storage is non-durable (" + String(this.reason ?? "unknown") + "). Production x402 settlement fails closed unless durable storage is configured.",
     };
   }
 }
@@ -366,33 +483,56 @@ function makeTxView(state, ops) {
   return view;
 }
 
-function tryOpen(p) {
-  return new FileWalStore(p);
+function tryOpen(p, opts) {
+  return new FileWalStore(p, opts);
 }
 
 /**
- * Open the Phase 2 store. CIPHDOCKS_DB_PATH wins; otherwise ./data/ciphdocks.sqlite,
- * falling back to /tmp/ciphdocks.sqlite when the app directory is read-only, and
- * finally to non-persistent memory (reported honestly in health).
+ * Open the storage engine.
+ * Durable production backends (in priority order):
+ *   1. UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (distributed atomic SET NX EX)
+ *   2. CIPHDOCKS_PERSISTENT_DB_PATH (explicitly mounted persistent disk)
+ *   3. CIPHDOCKS_DB_PATH with CIPHDOCKS_STORAGE_DURABLE=1
+ * Otherwise opens ephemeral local/tmp storage (or memory), which fails closed for x402
+ * in production unless CIPHDOCKS_ALLOW_EPHEMERAL_STORAGE=1.
  */
-export function openPhase2Store(env = process.env) {
-  if (env.CIPHDOCKS_DB_PATH === ":memory:") return new MemoryStore("CIPHDOCKS_DB_PATH=:memory:");
+export function openPhase2Store(env = process.env, opts = {}) {
+  const upstash = (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN)
+    ? new UpstashReplayGuard(env.UPSTASH_REDIS_REST_URL, env.UPSTASH_REDIS_REST_TOKEN, opts.fetchImpl)
+    : null;
+
+  if (env.CIPHDOCKS_DB_PATH === ":memory:") {
+    const m = new MemoryStore("CIPHDOCKS_DB_PATH=:memory:");
+    m.upstash = upstash;
+    return m;
+  }
+
   const candidates = [];
-  if (env.CIPHDOCKS_DB_PATH) candidates.push(path.resolve(env.CIPHDOCKS_DB_PATH));
-  else if (env.VERCEL === "1") candidates.push("/tmp/ciphdocks-state.wal.jsonl");
-  else candidates.push(path.join(ROOT, "data", "ciphdocks.sqlite"));
-  candidates.push(path.join("/tmp", "ciphdocks.sqlite"));
+  if (env.CIPHDOCKS_PERSISTENT_DB_PATH) {
+    candidates.push({ file: path.resolve(env.CIPHDOCKS_PERSISTENT_DB_PATH), persistentDisk: true });
+  } else if (env.CIPHDOCKS_DB_PATH) {
+    candidates.push({ file: path.resolve(env.CIPHDOCKS_DB_PATH), persistentDisk: env.CIPHDOCKS_STORAGE_DURABLE === "1" });
+  } else if (env.VERCEL === "1") {
+    candidates.push({ file: "/tmp/ciphdocks-state.wal.jsonl", persistentDisk: false });
+  } else {
+    candidates.push({ file: path.join(ROOT, "data", "ciphdocks.sqlite"), persistentDisk: env.CIPHDOCKS_STORAGE_DURABLE === "1" });
+  }
+  candidates.push({ file: path.join("/tmp", "ciphdocks.sqlite"), persistentDisk: false });
+
   let lastErr = null;
   for (const c of candidates) {
     try {
-      const store = tryOpen(c);
-      if (env.VERCEL === "1" && c.startsWith("/tmp/")) store.vercelEphemeral = true;
+      const store = tryOpen(c.file, { persistentDisk: c.persistentDisk });
+      if (env.VERCEL === "1" && c.file.startsWith("/tmp/")) store.vercelEphemeral = true;
+      store.upstash = upstash;
       return store;
     } catch (e) {
       lastErr = e && e.code ? e.code : String(e && e.message || e);
     }
   }
-  return new MemoryStore(lastErr);
+  const mem = new MemoryStore(lastErr);
+  mem.upstash = upstash;
+  return mem;
 }
 
 /**

@@ -224,11 +224,15 @@ test("Vercel uses /tmp storage on a read-only deployment and accepts JSON POST b
   assert.equal(challenge.status, 402, challenge.text);
   assert.ok(fs.existsSync("/tmp/ciphdocks-state.wal.jsonl.wal") || fs.existsSync("/tmp/ciphdocks-state.wal.jsonl"));
 
+  // Production Vercel /tmp storage is non-durable: x402 settlement fails closed (503)
+  assert.equal(health.json.durable, false);
+  assert.equal(health.json.failClosed, true);
+  assert.equal(health.json.ready, false);
   const demo = await request(vercel.port, "POST", rewritten("/api/x402/demo", "original"), {
     body: { network: "eip155:84532", maxAmountMicroUsdc: "250000" },
   });
-  assert.equal(demo.status, 200, demo.text);
-  assert.equal(demo.json.verify.valid, true);
+  assert.equal(demo.status, 503, demo.text);
+  assert.equal(demo.json.error, "durable_storage_unavailable");
 });
 
 test("database path selection respects explicit overrides and preserves Render defaults", () => {
@@ -346,7 +350,7 @@ test("importing the server does not listen, and Vercel does not auto-start it", 
 test("Render source and bundled servers still start directly and serve web and API routes", async () => {
   for (const entry of ["server/index.mjs", "server/bundle.mjs"]) {
     const port = await freePort();
-    const s = await start([entry], cleanEnv({ PORT: String(port), CIPHDOCKS_DB_PATH: path.join(temp, path.basename(entry) + ".wal") }));
+    const s = await start([entry], cleanEnv({ PORT: String(port), CIPHDOCKS_PERSISTENT_DB_PATH: path.join(temp, path.basename(entry) + ".wal") }));
     try {
       const health = await request(s.port, "GET", "/api/health");
       assert.equal(health.status, 200);

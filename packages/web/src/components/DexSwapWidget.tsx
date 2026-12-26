@@ -121,7 +121,7 @@ function WarningPills({ warnings }: { warnings: string[] }) {
   );
 }
 
-export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
+export function DexSwapWidget({ chain: initialChain, onChainChange }: { chain: ChainId; onChainChange?: (next: ChainId) => void }) {
   const [chain, setChain] = useState<ChainId>(initialChain);
   useEffect(() => setChain(initialChain), [initialChain]);
 
@@ -376,7 +376,7 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
 
       <div className="segmented swap-chains" role="group" aria-label="Swap chain">
         {CHAINS.map((c) => (
-          <button key={c.id} type="button" className={chain === c.id ? "active" : ""} aria-pressed={chain === c.id} onClick={() => setChain(c.id)}>
+          <button key={c.id} type="button" className={chain === c.id ? "active" : ""} aria-pressed={chain === c.id} onClick={() => { setChain(c.id); onChainChange?.(c.id); }}>
             {c.label}
           </button>
         ))}

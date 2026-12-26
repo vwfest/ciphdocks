@@ -12,7 +12,7 @@ import {
   encodeStellarSwap, parseStellarSwap, stellarTransactionHash, verifyEd25519, STELLAR_PASSPHRASES,
 } from "./swap-codecs.mjs";
 
-export const DEFAULT_SOLANA_FEE_WALLET = "DV4gtG2VpnDtFUVFnnrE5YM3A6LrV5qAcdfaaUwLFRok";
+export const DEFAULT_SOLANA_FEE_WALLET = null;
 export const BASE_ROUTER = "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5";
 const BASE_EXECUTOR = "0x8f10b468b06c6fd214b65f87778827f7d113f996";
 const BASE_NATIVE = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -181,7 +181,11 @@ export function platformFeeConfig(env = process.env) {
     if (typeof raw !== "string" || !/^-?[0-9]{1,12}$/.test(raw.trim())) fail(503, "invalid_fee_configuration");
     bps = Math.min(100, Math.max(0, Number(raw.trim())));
   }
-  const wallet = env.CIPHDOCKS_SOLANA_FEE_WALLET || DEFAULT_SOLANA_FEE_WALLET;
+  const rawWallet = env.CIPHDOCKS_SOLANA_FEE_RECIPIENT ?? env.CIPHDOCKS_SOLANA_FEE_WALLET ?? "";
+  const wallet = typeof rawWallet === "string" ? rawWallet.trim() : "";
+  if (!wallet) {
+    return { bps: 0, wallet: null };
+  }
   if (!isSolanaMint(wallet) || wallet === SYSTEM_PROGRAM) fail(503, "invalid_fee_configuration");
   return { bps, wallet };
 }
@@ -476,8 +480,8 @@ export function createSwapExecution({ fetchImpl = (...args) => globalThis.fetch(
 
   async function solanaFee(to) {
     const cfg = platformFeeConfig(env);
-    if (cfg.bps === 0) {
-      return { platformFeeBps: 0, platformFeeApplied: false, feeRecipient: null, feeAccount: null, feeNote: "Platform fee is disabled; 0% platform fee applied" };
+    if (cfg.bps === 0 || !cfg.wallet) {
+      return { platformFeeBps: 0, platformFeeApplied: false, feeRecipient: null, feeAccount: null, feeNote: cfg.wallet ? "Platform fee is disabled; 0% platform fee applied" : "0% platform fee (treasury fee recipient not configured)" };
     }
     const mint = to.address;
     let program = TOKEN_PROGRAM;

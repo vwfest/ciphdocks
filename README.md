@@ -62,8 +62,7 @@ ciphdocks/
   scripts/                Production server bundler (scripts/bundle-server.mjs)
   deployments/            Verified testnet deployment records (stellar-testnet.json)
   SECURITY_AUDIT.md       Adversarial security audit findings (F-01 through F-09) and fixes
-  LICENSE                 AGPL-3.0-only open-source core license
-  LICENSE-COMMERCIAL.md   Commercial white-label licensing notice
+  LICENSE                 Apache-2.0 open-source license
 ```
 
 ---
@@ -158,8 +157,7 @@ For private local testing or a password-protected preview, set both ENABLE_MAINN
 
 ## License
 
-- **Core:** `AGPL-3.0-only` — see [`LICENSE`](./LICENSE).
-- **Commercial / White-Label:** Reserved — see [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md).
+- **Apache-2.0** — see [`LICENSE`](./LICENSE).
 
 ## Live Wallet Connect & Sealed-Bid Commitments
 
@@ -182,7 +180,7 @@ Recorded in `deployments/solana-devnet.json`.
 | Deploy transaction | [`3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy`](https://explorer.solana.com/tx/3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy?cluster=devnet) |
 | Upgrade authority | `9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33` |
 | Circle Devnet USDC mint | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` (6 decimals, classic SPL Token) |
-| Program source | `packages/contracts-solana` (AGPL-3.0-only) |
+| Program source | `packages/contracts-solana` (Apache-2.0) |
 
 `POST /api/commit` accepts `chainId: 900` with a strict Base58 Solana pubkey (must decode to exactly 32 bytes, not the all-zero key). The commitment is `Poseidon(900, program_binding, auction_id, bidder_binding, bid_amount, salt)`, where `program_binding = SHA-256("ciphdocks-solana-program-v1" || program_id)[..31]` (bound to the deployed Devnet program ID; 0 only while undeployed) and `bidder_binding = SHA-256("ciphdocks-solana-bidder-v1" || bidder)[..31]`.
 

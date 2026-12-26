@@ -352,7 +352,10 @@ test("HTTP: quote validation errors return 400 with codes", async () => {
   assert.equal(r.status, 400);
   r = await request("GET", "/api/swap/quote?chain=base&fromToken=ETH&toToken=DAI&amount=1");
   assert.equal(r.status, 200);
-  assert.equal(JSON.parse(r.body).quoteSource, "base_curated_indicative");
+  const baseQuote = JSON.parse(r.body);
+  assert.ok(["kyberswap_live", "base_curated_indicative"].includes(baseQuote.quoteSource));
+  assert.equal(baseQuote.live, baseQuote.quoteSource === "kyberswap_live");
+  assert.equal(baseQuote.platformFeeBps, 0);
   assert.equal((await request("DELETE", "/api/swap/quote")).status, 405);
 });
 

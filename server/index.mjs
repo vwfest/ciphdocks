@@ -8,6 +8,10 @@ import { createPhase2, Phase2Error } from "./phase2.mjs";
 import { openPhase2Store, PersistentNonceStore } from "./db.mjs";
 import { listTokens, getSwapQuote, validateCustomToken, SwapError } from "./swap.mjs";
 import { getWalletBalances, balanceInputFromSearch } from "./balances.mjs";
+import { createSwapExecution } from "./swap-execution.mjs";
+
+const swapExecution = createSwapExecution();
+const quotedSwap = (input) => swapExecution.quote(input, getSwapQuote);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -481,6 +485,24 @@ function swapRateLimited(req) {
   return entry.count > SWAP_MAX_PER_WINDOW;
 }
 
+let activeSwapBuilds = 0;
+const statusHits = new Map();
+function statusRateLimited(req) {
+  const now = Date.now();
+  const key = String(req.socket.remoteAddress || "unknown");
+  if (statusHits.size > SWAP_MAX_CLIENTS) {
+    for (const [k, v] of statusHits) if (now - v.start >= 60_000) statusHits.delete(k);
+    if (statusHits.size > SWAP_MAX_CLIENTS && !statusHits.has(key)) return true;
+  }
+  let entry = statusHits.get(key);
+  if (!entry || now - entry.start >= 60_000) {
+    entry = { start: now, count: 0 };
+    statusHits.set(key, entry);
+  }
+  entry.count++;
+  return entry.count > 600;
+}
+
 async function handleSwapPost(req, res, fn) {
   const ctype = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
   if (ctype !== "application/json") {
@@ -696,6 +718,79 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (["/api/swap/build-tx", "/api/swap/broadcast", "/api/swap/status"].includes(pathname)) {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { Allow: "POST" });
+        return;
+      }
+      const origin = req.headers.origin;
+      if (origin !== undefined) {
+        let sameOrigin = false;
+        try { sameOrigin = new URL(origin).host === req.headers.host; } catch {}
+        if (!sameOrigin) {
+          sendJson(res, 403, { error: "cross_origin_rejected" });
+          req.resume();
+          return;
+        }
+      }
+      if (req.headers["sec-fetch-site"] === "cross-site") {
+        sendJson(res, 403, { error: "cross_origin_rejected" });
+        req.resume();
+        return;
+      }
+      const limited = pathname === "/api/swap/status" ? statusRateLimited(req) : swapRateLimited(req);
+      if (limited) {
+        sendJson(res, 429, { error: "rate_limited" }, { "Retry-After": "60" });
+        req.resume();
+        return;
+      }
+      const ctype = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+      if (ctype !== "application/json") {
+        sendJson(res, 415, { error: "unsupported_media_type" });
+        req.resume();
+        return;
+      }
+      let body;
+      try {
+        const raw = await readBody(req, pathname === "/api/swap/broadcast" ? 8192 : 4096);
+        body = JSON.parse(raw.toString("utf8"));
+      } catch (err) {
+        const status = err && err.status === 413 ? 413 : 400;
+        if (!res.headersSent) sendJson(res, status, { error: status === 413 ? "payload_too_large" : "invalid_json" });
+        return;
+      }
+      if (!isPlainObject(body)) {
+        sendJson(res, 400, { error: "invalid_request" });
+        return;
+      }
+      const building = pathname === "/api/swap/build-tx";
+      if (building && activeSwapBuilds >= 32) {
+        sendJson(res, 503, { error: "swap_capacity_exceeded" });
+        return;
+      }
+      if (building) activeSwapBuilds++;
+      try {
+        if (building) {
+          const out = await swapExecution.build(body);
+          if (out && out.status === 501 && out.body) sendJson(res, 501, out.body);
+          else sendJson(res, 200, out);
+        } else if (pathname === "/api/swap/broadcast") {
+          sendJson(res, 200, await swapExecution.broadcast(body));
+        } else {
+          sendJson(res, 200, await swapExecution.status(body));
+        }
+      } catch (err) {
+        if (err instanceof SwapError) {
+          sendJson(res, err.status, { ...(err.details || {}), error: err.code });
+        } else {
+          sendJson(res, 500, { error: "internal_error" });
+        }
+      } finally {
+        if (building) activeSwapBuilds--;
+      }
+      return;
+    }
+
     if (pathname === "/api/swap/quote" && (req.method === "GET" || req.method === "HEAD")) {
       if (swapRateLimited(req)) {
         sendJson(res, 429, { error: "rate_limited" }, { "Retry-After": "60" });
@@ -708,7 +803,7 @@ const server = http.createServer(async (req, res) => {
           if (sp.getAll(k).length > 1) throw new SwapError(400, "duplicate_parameter");
           if (sp.has(k)) input[k] = sp.get(k);
         }
-        sendJson(res, 200, await getSwapQuote(input));
+        sendJson(res, 200, await quotedSwap(input));
       } catch (err) {
         if (err instanceof SwapError) sendJson(res, err.status, { error: err.code });
         else sendJson(res, 500, { error: "internal_error" });
@@ -726,7 +821,7 @@ const server = http.createServer(async (req, res) => {
         req.resume();
         return;
       }
-      await handleSwapPost(req, res, pathname === "/api/swap/quote" ? getSwapQuote : validateCustomToken);
+      await handleSwapPost(req, res, pathname === "/api/swap/quote" ? quotedSwap : validateCustomToken);
       return;
     }
 

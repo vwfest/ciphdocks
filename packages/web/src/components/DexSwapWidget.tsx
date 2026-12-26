@@ -3,6 +3,8 @@ import type { ChainId } from "../dex/quotes";
 import { PresetRow } from "./Presets";
 import { SwapWalletBalances, useSwapBalances, canSelectBalance } from "./SwapWalletBalances";
 import { balanceAmount, displayBalance, shortAddress, type WalletBalance } from "../dex/balances";
+import { SwapExecution } from "./SwapExecution";
+import type { FeeInfo } from "../dex/execution";
 
 interface TokenInfo {
   id: string;
@@ -15,7 +17,9 @@ interface TokenInfo {
   verified: boolean;
 }
 
-interface QuoteResponse {
+interface QuoteResponse extends FeeInfo {
+  minOutAmount?: string;
+  executionMode?: string;
   fromToken: { id: string; symbol: string; decimals: number; verified: boolean };
   toToken: { id: string; symbol: string; decimals: number; verified: boolean };
   outAmountFormatted: string;
@@ -71,6 +75,7 @@ const SOURCE_LABELS: Record<string, string> = {
   jupiter_live: "Jupiter Live",
   stellar_horizon_live: "Stellar SDEX Live",
   base_curated_indicative: "Indicative Preview",
+  kyberswap_live: "KyberSwap Live",
   indicative_fallback: "Indicative Preview (fallback)",
 };
 
@@ -133,6 +138,7 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
   const [amountIn, setAmountIn] = useState<string>("25");
   const [slippagePct, setSlippagePct] = useState<string>("0.5");
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
+  const [quoteKey, setQuoteKey] = useState("");
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const reqSeq = useRef(0);
@@ -218,6 +224,7 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
   const fromSymbol = fromSel === CUSTOM ? "custom" : tokens.find((t) => t.id === fromSel)?.symbol ?? fromSel;
   const toSymbol = toSel === CUSTOM ? "custom" : tokens.find((t) => t.id === toSel)?.symbol ?? toSel;
 
+  const currentQuoteKey = JSON.stringify([chain, fromToken, toToken, amountIn.trim(), slippageBps]);
   useEffect(() => {
     const seq = ++reqSeq.current;
     setQuoteError(null);
@@ -245,6 +252,7 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
             setQuoteError(ERROR_LABELS[data.error] ?? "Quote unavailable (" + String(data.error ?? r.status) + ").");
           } else {
             setQuote(data);
+            setQuoteKey(currentQuoteKey);
           }
         })
         .catch(() => {
@@ -268,6 +276,13 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
   };
 
   const sourceLabel = quote ? SOURCE_LABELS[quote.quoteSource] ?? quote.quoteSource : "";
+  const executionNetwork = (() => {
+    for (const ref of [fromToken, toToken]) {
+      const t = tokens.find((item) => item.id === ref || (chain === "base" ? item.address.toLowerCase() === ref.toLowerCase() : item.address === ref));
+      if (t && !["SOL", "XLM", "ETH"].includes(t.id)) return t.network;
+    }
+    return null;
+  })();
   const impact = useMemo(() => {
     if (!quote?.priceImpactPct) return null;
     const n = Number(quote.priceImpactPct);
@@ -356,7 +371,7 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
     <section className="card swap-card">
       <div className="card-head">
         <h2>In-App DEX Swap</h2>
-        <span className="pill">Multi-chain · read-only quotes</span>
+        <span className="pill">Multi-chain · non-custodial</span>
       </div>
 
       <div className="segmented swap-chains" role="group" aria-label="Swap chain">
@@ -490,6 +505,17 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
           </div>
           <div className="row between"><span>Expected out</span><strong>{quote.outAmountFormatted} {quote.toToken.symbol === "CUSTOM" ? toSymbol : quote.toToken.symbol}</strong></div>
           <div className="row between"><span>Minimum received ({(quote.slippageBps / 100).toFixed(2)}% slippage)</span><span>{quote.minOutAmountFormatted} {quote.toToken.symbol === "CUSTOM" ? toSymbol : quote.toToken.symbol}</span></div>
+          <div className="row between">
+            <span>Platform fee: {((quote.platformFeeBps ?? 0) / 100).toFixed(2)}%</span>
+            <span>{quote.platformFeeApplied && quote.platformFeeAmountFormatted !== undefined
+              ? quote.platformFeeAmountFormatted + " " + (quote.toToken.symbol === "CUSTOM" ? toSymbol : quote.toToken.symbol)
+              : quote.platformFeeApplied ? "Included in quote" : "None"}</span>
+          </div>
+          {quote.feeNote && <p className="muted small">{quote.feeNote}</p>}
+          {quote.platformFeeApplied && quote.feeRecipient && (
+            <div className="row between"><span>Fee recipient</span><span title={quote.feeRecipient}>{shortAddress(quote.feeRecipient)}</span></div>
+          )}
+          <div className="row between"><span>Slippage tolerance</span><span>{(quote.slippageBps / 100).toFixed(2)}%</span></div>
           <div className="row between"><span>Route</span><span>{quote.routeLabels.join(" → ")}</span></div>
           {impact && <div className="row between"><span>Price impact</span><span>{impact}</span></div>}
           {quote.warnings.length > 0 && <WarningPills warnings={quote.warnings} />}
@@ -498,8 +524,21 @@ export function DexSwapWidget({ chain: initialChain }: { chain: ChainId }) {
       )}
       {loading && !quote && !quoteError && <p className="muted small">Fetching quote…</p>}
 
+      <SwapExecution
+        chain={chain}
+        wallet={wallet}
+        fromToken={fromToken}
+        toToken={toToken}
+        amount={amountIn}
+        slippageBps={slippageBps}
+        tokenNetwork={executionNetwork}
+        quote={quote && quoteKey === currentQuoteKey ? quote : null}
+        loading={loading}
+      />
+
       <p className="muted small">
-        Quotes are read-only. Solana routes use Jupiter, Stellar routes use SDEX path payments, and Base shows curated indicative estimates. Always verify custom tokens before trading.
+        Solana swaps use Jupiter, Stellar swaps use SDEX path payments, and Base swaps use KyberSwap when live routing is available.
+        Network fees and DEX fees are separate from the CiphDocks platform fee. Always verify custom tokens before trading.
       </p>
     </section>
   );

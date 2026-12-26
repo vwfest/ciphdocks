@@ -1,0 +1,36 @@
+{
+  "network": "stellar:testnet",
+  "networkPassphrase": "Test SDF Network ; September 2015",
+  "deployerPublicKey": "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7",
+  "friendbotTx": "8151b49bfafef3a4d7109ac76d7ecbf01c787a9efd1f0da295086c1fe4d3c39e",
+  "contracts": {
+    "ciphdocks-auction": {
+      "contractId": "CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW",
+      "wasmHash": "804baf75d678f0eaac622dfa130ac154d05fd8a60adae072067f7fb798a8a004",
+      "deployTx": "6c0f551f5eb55b87e5eda9c663e916eafcf26c7815a890fff451baa20c15411c",
+      "constructor": {
+        "usdc": "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7",
+        "chainId": 2001,
+        "pauseAuthority": "GAEJS2HNZSTCZO6EKZB7SW2XBHXYYCBRJRHTFIGLCUWM7OZQYUINSNL7"
+      },
+      "verifier": "Groth16 verification key is compiled into the contract (vk.rs), not a separate init call",
+      "explorer": "https://stellar.expert/explorer/testnet/contract/CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW"
+    },
+    "ciphdocks-mldsa-account": {
+      "contractId": "CCGVDDDDKBTNCN5MLBT27KISMUQSBPHYD4XBATHTK2SGMGCVEZMBNABX",
+      "constructor": {
+        "perCallCap": "1000000",
+        "dailyCap": "5000000"
+      },
+      "explorer": "https://stellar.expert/explorer/testnet/contract/CCGVDDDDKBTNCN5MLBT27KISMUQSBPHYD4XBATHTK2SGMGCVEZMBNABX"
+    }
+  },
+  "smokeReads": {
+    "auction.chain_binding": 2001,
+    "auction.is_paused_new": false,
+    "auction.contract_binding": "00be3f5f8c7059d2105792369a3ed95a10144d0439b7291b6ddfb28c888b4a27",
+    "mldsa.per_call_cap": "1000000",
+    "mldsa.daily_cap": "5000000",
+    "mldsa.rotation_count": 0
+  }
+}

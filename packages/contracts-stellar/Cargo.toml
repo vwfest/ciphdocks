@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "contracts/auction",
+    "contracts/mldsa-account",
+]
+
+[workspace.package]
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+panic = "abort"
+codegen-units = 1
+lto = true

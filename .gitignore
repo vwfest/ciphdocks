@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Build output
+build/
+dist/
+out/
+coverage/
+target/
+*.tsbuildinfo
+cache/
+artifacts-cache/
+
+# Circuit setup intermediates. Powers of Tau files are large and reproducible
+# from packages/circuits/setup.sh, so they are not committed.
+*.ptau
+packages/circuits/build/
+
+# Proving keys are committed only for the small dev/testnet circuit.
+# Ignore any large ceremony keys if they are added later.
+*.zkey.production
+
+# Logs and OS files
+*.log
+.DS_Store
+
+# Media
+*.mp4
+*.mov

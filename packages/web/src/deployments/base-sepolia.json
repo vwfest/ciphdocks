@@ -1,0 +1,6 @@
+{
+  "network": "eip155:84532",
+  "chainId": 84532,
+  "deployed": false,
+  "reason": "No funded Base Sepolia deployer key was available on the build machine."
+}

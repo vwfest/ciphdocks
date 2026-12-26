@@ -1,0 +1,44 @@
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  line-height: 1.45;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.app { min-height: 100vh; display: flex; flex-direction: column; }
+.app.dark { background: #0b0f17; color: #eef2f7; --card: #131a26; --border: #253045; --muted: #94a3b8; --accent: #3b82f6; }
+.app.light { background: #f8fafc; color: #0f172a; --card: #ffffff; --border: #e2e8f0; --muted: #475569; --accent: #2563eb; }
+.topbar { display: flex; justify-content: space-between; align-items: center; padding: 0.9rem 1rem; border-bottom: 1px solid var(--border); gap: 0.75rem; flex-wrap: wrap; }
+.brand { display: flex; flex-direction: column; }
+.tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.4rem; padding: 0.75rem 1rem 0; max-width: 780px; width: 100%; margin: 0 auto; }
+.tabs button { padding: 0.6rem 0.5rem; border: 1px solid var(--border); background: var(--card); color: inherit; border-radius: 0.6rem; cursor: pointer; font-weight: 600; font-size: 0.85rem; }
+.tabs button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.container { max-width: 780px; width: 100%; margin: 0 auto; padding: 1rem; flex: 1; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 0.9rem; padding: 1.15rem; display: flex; flex-direction: column; gap: 0.9rem; }
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.card-head h2 { margin: 0; font-size: 1.1rem; }
+.pill { font-size: 0.75rem; padding: 0.2rem 0.55rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+.badge { font-size: 0.75rem; padding: 0.15rem 0.5rem; border-radius: 0.4rem; background: rgba(59,130,246,0.16); color: var(--accent); font-weight: 600; }
+.muted { color: var(--muted); margin: 0; }
+.small { font-size: 0.8rem; }
+.row { display: flex; align-items: center; }
+.between { justify-content: space-between; }
+.gap { gap: 0.5rem; flex-wrap: wrap; }
+.segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 0.5rem; overflow: hidden; }
+.segmented button { border: none; background: transparent; color: inherit; padding: 0.35rem 0.7rem; cursor: pointer; font-weight: 600; }
+.segmented button.active { background: var(--accent); color: #fff; }
+.launch-box, .quote-box { border: 1px solid var(--border); border-radius: 0.7rem; padding: 0.9rem; display: flex; flex-direction: column; gap: 0.75rem; }
+.stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.6rem; }
+.stats-grid > div { display: flex; flex-direction: column; gap: 0.15rem; }
+.label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; align-items: end; }
+label { display: flex; flex-direction: column; gap: 0.35rem; font-size: 0.85rem; }
+input[type="number"] { padding: 0.55rem 0.65rem; border-radius: 0.5rem; border: 1px solid var(--border); background: transparent; color: inherit; font-size: 0.95rem; }
+.btn { padding: 0.6rem 0.95rem; border-radius: 0.55rem; border: 1px solid var(--border); cursor: pointer; font-weight: 600; background: transparent; color: inherit; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.subtle.active { border-color: var(--accent); color: var(--accent); }
+.role-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0.6rem; }
+.role-card { text-align: left; padding: 0.75rem; border-radius: 0.65rem; border: 1px solid var(--border); background: transparent; color: inherit; display: flex; flex-direction: column; gap: 0.25rem; cursor: pointer; }
+.role-card.selected { border-color: var(--accent); background: rgba(59,130,246,0.1); }
+.slider-group { display: flex; flex-direction: column; gap: 0.75rem; }
+.receipt { padding: 0.7rem 0.85rem; border-radius: 0.55rem; background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.4); font-size: 0.85rem; }
+.footer { text-align: center; padding: 0.9rem 1rem; font-size: 0.78rem; color: var(--muted); border-top: 1px solid var(--border); }

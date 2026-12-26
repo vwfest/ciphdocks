@@ -442,7 +442,14 @@ function explorer(chain, network) {
 
 export function createSwapExecution({ fetchImpl = (...args) => globalThis.fetch(...args), env = process.env, now = () => Date.now() } = {}) {
   const cache = new Map();
-  const receiptKey = randomBytes(32); // Ephemeral integrity key for relay receipts; not a blockchain signing key.
+  let receiptKey = randomBytes(32); // Ephemeral integrity key for relay receipts; not a blockchain signing key.
+  if (env.VERCEL === "1" && env.CIPHDOCKS_SWAP_RECEIPT_SECRET) {
+    const secret = env.CIPHDOCKS_SWAP_RECEIPT_SECRET;
+    if (!/^[a-fA-F0-9]{64}$/.test(secret)) {
+      throw new Error("CIPHDOCKS_SWAP_RECEIPT_SECRET must be 64 hexadecimal characters (32 random bytes)");
+    }
+    receiptKey = createHmac("sha256", Buffer.from(secret, "hex")).update("ciphdocks-swap-receipt-v1").digest();
+  }
   const submitted = new Map();
 
   function cacheGet(k) {

@@ -2,6 +2,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isIP } from "node:net";
 import { NETWORKS, X402Facilitator, BoundedTtlNonceStore, decodePaymentHeader } from "../packages/x402-facilitator/src/index.ts";
 import { COMMIT_MAX_BODY_BYTES, CommitError, buildCommitResponse } from "./commit.mjs";
 import { createPhase2, Phase2Error } from "./phase2.mjs";
@@ -345,6 +346,16 @@ async function handleX402Post(req, res, kind) {
   }
 }
 
+// Vercel overwrites x-vercel-forwarded-for with the public client IP.
+// Never trust forwarded headers on Render or other standalone deployments.
+function clientAddress(req) {
+  if (process.env.VERCEL === "1") {
+    const forwarded = req.headers["x-vercel-forwarded-for"];
+    if (typeof forwarded === "string" && isIP(forwarded.trim())) return forwarded.trim();
+  }
+  return String(req.socket?.remoteAddress || "unknown");
+}
+
 // Simple fixed-window limiter for the CPU-bound commitment endpoint.
 const COMMIT_WINDOW_MS = 60_000;
 const COMMIT_MAX_PER_WINDOW = 600;
@@ -353,7 +364,7 @@ const commitHits = new Map();
 
 function commitRateLimited(req) {
   const now = Date.now();
-  const key = String(req.socket.remoteAddress || "unknown");
+  const key = clientAddress(req);
   if (commitHits.size > COMMIT_MAX_CLIENTS) {
     for (const [k, v] of commitHits) {
       if (now - v.start >= COMMIT_WINDOW_MS) commitHits.delete(k);
@@ -469,7 +480,7 @@ const swapHits = new Map();
 
 function swapRateLimited(req) {
   const now = Date.now();
-  const key = String(req.socket.remoteAddress || "unknown");
+  const key = clientAddress(req);
   if (swapHits.size > SWAP_MAX_CLIENTS) {
     for (const [k, v] of swapHits) {
       if (now - v.start >= SWAP_WINDOW_MS) swapHits.delete(k);
@@ -489,7 +500,7 @@ let activeSwapBuilds = 0;
 const statusHits = new Map();
 function statusRateLimited(req) {
   const now = Date.now();
-  const key = String(req.socket.remoteAddress || "unknown");
+  const key = clientAddress(req);
   if (statusHits.size > SWAP_MAX_CLIENTS) {
     for (const [k, v] of statusHits) if (now - v.start >= 60_000) statusHits.delete(k);
     if (statusHits.size > SWAP_MAX_CLIENTS && !statusHits.has(key)) return true;
@@ -540,7 +551,7 @@ async function handleSwapPost(req, res, fn) {
   }
 }
 
-const server = http.createServer(async (req, res) => {
+export async function handleRequest(req, res) {
   try {
     const url = req.url || "/";
     if (Buffer.byteLength(url) > MAX_URL_BYTES) {
@@ -843,20 +854,36 @@ const server = http.createServer(async (req, res) => {
       res.end();
     }
   }
-});
-
-server.requestTimeout = 15_000;
-server.headersTimeout = 10_000;
-server.maxHeadersCount = 50;
-
-const port = Number(process.env.PORT || 3000);
-const host = "0.0.0.0";
-
-if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-  console.error("Invalid PORT");
-  process.exit(1);
 }
 
-server.listen(port, host, () => {
-  console.log("ciphdocks listening on " + host + ":" + port);
-});
+export function createApp() {
+  const server = http.createServer(handleRequest);
+  server.requestTimeout = 15_000;
+  server.headersTimeout = 10_000;
+  server.maxHeadersCount = 50;
+  return server;
+}
+
+function isDirectRun() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (!process.env.VERCEL && isDirectRun()) {
+  const server = createApp();
+  const port = Number(process.env.PORT || 3000);
+  const host = "0.0.0.0";
+
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    console.error("Invalid PORT");
+    process.exit(1);
+  }
+
+  server.listen(port, host, () => {
+    console.log("ciphdocks listening on " + host + ":" + port);
+  });
+}

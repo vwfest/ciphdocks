@@ -44,3 +44,17 @@ const result = spawnSync(esbuild, [
 
 if (result.status !== 0) process.exit(result.status ?? 1);
 console.log("bundled server -> server/bundle.mjs");
+
+const vercelOutfile = path.join(root, "server/vercel-bundle.mjs");
+const vercelResult = spawnSync(esbuild, [
+  path.join(root, "server/vercel-handler.mjs"),
+  "--bundle",
+  "--platform=node",
+  "--format=esm",
+  "--target=node20",
+  "--outfile=" + vercelOutfile,
+  "--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+], { stdio: "inherit", cwd: root });
+
+if (vercelResult.status !== 0) process.exit(vercelResult.status ?? 1);
+console.log("bundled Vercel handler -> server/vercel-bundle.mjs");

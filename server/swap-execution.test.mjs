@@ -583,7 +583,7 @@ test("server execution code does not read wallet secrets or sign blockchain tran
     const s = fs.readFileSync(path.join(root, "server", file), "utf8");
     assert.doesNotMatch(s, /readFile|generateKeyPair|createPrivateKey|Keypair|fromSecret|\bsign\s*\(/);
     const envs = [...s.matchAll(/env\.([A-Z0-9_]+)/g)].map((m) => m[1]);
-    for (const name of envs) assert.ok(["CIPHDOCKS_SWAP_FEE_BPS", "CIPHDOCKS_SOLANA_FEE_WALLET", "CIPHDOCKS_BASE_EXECUTION"].includes(name), name);
+    for (const name of envs) assert.ok(["CIPHDOCKS_SWAP_FEE_BPS", "CIPHDOCKS_SOLANA_FEE_WALLET", "CIPHDOCKS_BASE_EXECUTION", "VERCEL", "CIPHDOCKS_SWAP_RECEIPT_SECRET"].includes(name), name);
   }
 });
 

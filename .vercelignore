@@ -1,0 +1,18 @@
+# Never upload local secrets or persistent state.
+.env
+.env.*
+*.pem
+*.key
+secrets/
+.solana-devnet-keypair.json
+**/*-keypair.json
+**/keypair.json
+**/id.json
+test-ledger/
+data/
+*.sqlite*
+*.wal
+*.wal.*
+node_modules/
+.pnpm-store/
+.vercel/

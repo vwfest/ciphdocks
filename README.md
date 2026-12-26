@@ -131,6 +131,16 @@ cd packages/contracts-stellar && cargo test
 
 ---
 
+## Deploying to Vercel
+
+Import the private repository into Vercel with the repository root as the Root Directory. `vercel.json` builds the web app and server bundles, serves `packages/web/dist`, and routes all API requests to the single `api/index.mjs` Node function. Copy any existing server environment variables from Render that the deployment needs.
+
+Vercel storage defaults to `/tmp/ciphdocks-state.wal.jsonl`, unless `CIPHDOCKS_DB_PATH` is set. This storage is temporary and is not shared between function instances, so x402 challenges, replay records, Launch Packs, and Scouts can disappear or differ between instances. Rate limits are also per instance.
+
+Set `CIPHDOCKS_SWAP_RECEIPT_SECRET` on Vercel to 32 random bytes encoded as 64 hexadecimal characters (for example, generate it with `openssl rand -hex 32`). This allows different Vercel instances to verify swap receipts when the server relays a wallet-signed transaction. Without it, relayed swaps only work when both requests reach the same instance and otherwise fail closed. This value is an integrity secret, not a wallet private key.
+
+The existing Render deployment continues to run `node server/index.mjs` or `node server/bundle.mjs` and serves the built web app itself.
+
 ## Current Caveats
 
 1. **Testnet-only ZK setup:** Circuit keys are single-party dev/testnet artifacts; a multi-party ceremony is required before mainnet.

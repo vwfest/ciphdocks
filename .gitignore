@@ -54,3 +54,7 @@ data/
 *.sqlite.lock/
 *.sqlite-wal
 *.sqlite-shm
+server/vercel-bundle.mjs
+
+# Vercel local project files
+.vercel/

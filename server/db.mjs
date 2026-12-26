@@ -249,6 +249,15 @@ export class FileWalStore {
   }
 
   describe() {
+    if (this.vercelEphemeral) {
+      return {
+        engine: this.engine,
+        engineDetail: "atomic file-backed write-ahead log",
+        path: this.path,
+        persistentAcrossRestarts: false,
+        note: "Vercel temporary storage is ephemeral and is not shared across function instances; x402 and agent state resets when the instance is replaced.",
+      };
+    }
     return {
       engine: this.engine,
       engineDetail: "atomic file-backed write-ahead log (fsync per commit, checksummed records, atomic snapshot compaction)",
@@ -370,12 +379,15 @@ export function openPhase2Store(env = process.env) {
   if (env.CIPHDOCKS_DB_PATH === ":memory:") return new MemoryStore("CIPHDOCKS_DB_PATH=:memory:");
   const candidates = [];
   if (env.CIPHDOCKS_DB_PATH) candidates.push(path.resolve(env.CIPHDOCKS_DB_PATH));
+  else if (env.VERCEL === "1") candidates.push("/tmp/ciphdocks-state.wal.jsonl");
   else candidates.push(path.join(ROOT, "data", "ciphdocks.sqlite"));
   candidates.push(path.join("/tmp", "ciphdocks.sqlite"));
   let lastErr = null;
   for (const c of candidates) {
     try {
-      return tryOpen(c);
+      const store = tryOpen(c);
+      if (env.VERCEL === "1" && c.startsWith("/tmp/")) store.vercelEphemeral = true;
+      return store;
     } catch (e) {
       lastErr = e && e.code ? e.code : String(e && e.message || e);
     }

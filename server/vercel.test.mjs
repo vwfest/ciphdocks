@@ -132,7 +132,7 @@ server.listen(0, "127.0.0.1", () => console.log("TEST_PORT=" + server.address().
 let vercel;
 test.before(async () => {
   assert.ok(fs.existsSync(path.join(root, "server/vercel-bundle.mjs")), "run pnpm build first");
-  vercel = await start([fixture], cleanEnv({ VERCEL: "1", TEST_ENTRY: url("api/index.mjs") }));
+  vercel = await start([fixture], cleanEnv({ VERCEL: "1", ENABLE_MAINNET_SWAP: "true", TEST_ENTRY: url("api/index.mjs") }));
 });
 test.after(async () => {
   for (const child of [...children]) await stop(child);

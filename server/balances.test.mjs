@@ -349,7 +349,7 @@ test.before(async () => {
   `);
   child = spawn(process.execPath, ["--experimental-strip-types", "--import", pathToFileURL(preload).href, "server/index.mjs"], {
     cwd: root,
-    env: { ...process.env, PORT: String(PORT), CIPHDOCKS_DB_PATH: path.join(temp, "db.wal") },
+    env: { ...process.env, ENABLE_MAINNET_SWAP: "true", PORT: String(PORT), CIPHDOCKS_DB_PATH: path.join(temp, "db.wal") },
     stdio: "ignore",
   });
   for (let i = 0; i < 100; i++) {

@@ -8,13 +8,16 @@ import { DeploymentBanner } from "./components/DeploymentBanner";
 import { CommitmentBuilder } from "./components/CommitmentBuilder";
 import { WalletBar, useWallets } from "./components/WalletBar";
 import { Phase2Panel } from "./components/Phase2Panel";
+import { isMainnetSwapEnabled, resolveAppTab } from "./mainnet-swap";
 
 type Tab = "launches" | "agents" | "swap";
+
+const MAINNET_SWAP_ENABLED = isMainnetSwapEnabled(import.meta.env.VITE_ENABLE_MAINNET_SWAP);
 
 const TABS: readonly { id: Tab; label: string }[] = [
   { id: "launches", label: "Launches" },
   { id: "agents", label: "Agents" },
-  { id: "swap", label: "Swap" },
+  ...(MAINNET_SWAP_ENABLED ? [{ id: "swap" as const, label: "Swap" }] : []),
 ];
 
 const THEME_STORAGE_KEY = "ciphdocks-theme";
@@ -32,8 +35,8 @@ function readInitialTheme(): "dark" | "light" {
 function readTabFromUrl(): Tab {
   if (typeof window === "undefined") return "launches";
   try {
-    const param = new URLSearchParams(window.location.search).get("tab")?.toLowerCase();
-    if (param === "launches" || param === "agents" || param === "swap") return param;
+    const param = new URLSearchParams(window.location.search).get("tab");
+    return resolveAppTab(param, MAINNET_SWAP_ENABLED);
   } catch {}
   return "launches";
 }
@@ -41,7 +44,8 @@ function readTabFromUrl(): Tab {
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">(readInitialTheme);
   const [chain, setChain] = useState<ChainId>("solana");
-  const [tab, setTab] = useState<Tab>(readTabFromUrl);
+  const [selectedTab, setTab] = useState<Tab>(readTabFromUrl);
+  const tab: Tab = selectedTab === "swap" && !MAINNET_SWAP_ENABLED ? "launches" : selectedTab;
   const wallets = useWallets();
   const tabRefs = useRef<Record<Tab, HTMLButtonElement | null>>({
     launches: null,
@@ -55,7 +59,8 @@ export function App() {
     } catch {}
   }, [theme]);
 
-  const selectTab = useCallback((next: Tab) => {
+  const selectTab = useCallback((requested: Tab) => {
+    const next = resolveAppTab(requested, MAINNET_SWAP_ENABLED);
     setTab(next);
     if (typeof window !== "undefined") {
       try {
@@ -86,7 +91,7 @@ export function App() {
     }
   }
 
-  const isMainnetView = tab === "swap";
+  const isMainnetView = MAINNET_SWAP_ENABLED && tab === "swap";
 
   return (
     <div className={"app " + theme}>
@@ -151,12 +156,28 @@ export function App() {
       </nav>
 
       <main className="container">
+        {!MAINNET_SWAP_ENABLED && (
+          <div className="swap-warning" role="note" style={{ marginBottom: 16 }}>
+            <strong>Devnet / Testnet Only · Experimental &amp; Unaudited</strong>
+          </div>
+        )}
         <div className="hero-intro">
           <div>
-            <h1>Private Sealed-Bid Launchpad, AI Agents &amp; Verified Swaps</h1>
-            <p>
-              Non-custodial Circle USDC auctions with browser-computed BN254 Poseidon commitments, wallet-authenticated x402 agent budgets, and client-verified multi-chain swaps.
-            </p>
+            {MAINNET_SWAP_ENABLED ? (
+              <>
+                <h1>Private Sealed-Bid Launchpad, AI Agents &amp; Verified Swaps</h1>
+                <p>
+                  Non-custodial Circle USDC auctions with browser-computed BN254 Poseidon commitments, wallet-authenticated x402 agent budgets, and client-verified multi-chain swaps.
+                </p>
+              </>
+            ) : (
+              <>
+                <h1>Private Sealed-Bid Launchpad &amp; AI Agents</h1>
+                <p>
+                  Non-custodial Circle USDC auctions with browser-computed BN254 Poseidon commitments and wallet-authenticated x402 agent budgets on Devnet and Testnet.
+                </p>
+              </>
+            )}
           </div>
         </div>
 
@@ -180,7 +201,7 @@ export function App() {
           </div>
         )}
 
-        {tab === "swap" && (
+        {MAINNET_SWAP_ENABLED && tab === "swap" && (
           <div id="panel-swap" role="tabpanel" aria-labelledby="tab-swap">
             <DexSwapWidget chain={chain} onChainChange={setChain} />
           </div>
@@ -188,7 +209,9 @@ export function App() {
       </main>
 
       <footer className="footer">
-        Non-custodial Circle USDC escrow · Browser-local ZK commitments · Client-verified swaps · Zero admin withdrawal
+        {MAINNET_SWAP_ENABLED
+          ? "Non-custodial Circle USDC escrow · Browser-local ZK commitments · Client-verified swaps · Zero admin withdrawal"
+          : "Devnet / Testnet Only · Experimental & Unaudited · Non-custodial Circle USDC escrow · Browser-local ZK commitments · Zero admin withdrawal"}
       </footer>
     </div>
   );

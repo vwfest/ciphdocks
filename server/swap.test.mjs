@@ -309,7 +309,7 @@ function request(method, urlPath, body, headers = {}) {
 let child;
 test.before(async () => {
   child = spawn(process.execPath, ["--experimental-strip-types", "server/index.mjs"], {
-    cwd: root, env: { ...process.env, PORT: String(PORT), CIPHDOCKS_DB_PATH: path.join(root, "data", "test-swap-" + PORT + ".wal") }, stdio: ["ignore", "pipe", "pipe"],
+    cwd: root, env: { ...process.env, ENABLE_MAINNET_SWAP: "true", PORT: String(PORT), CIPHDOCKS_DB_PATH: path.join(root, "data", "test-swap-" + PORT + ".wal") }, stdio: ["ignore", "pipe", "pipe"],
   });
   for (let i = 0; i < 100; i++) {
     try { if ((await request("GET", "/api/health")).status === 200) return; } catch {}

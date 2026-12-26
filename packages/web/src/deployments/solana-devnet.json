@@ -1,9 +1,17 @@
 {
   "network": "solana:devnet",
   "chainId": 900,
-  "status": "local-verified-ready-for-devnet",
-  "programId": null,
+  "status": "deployed",
+  "programId": "8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm",
   "deployerPubkey": "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+  "upgradeAuthority": "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+  "programDataAddress": "EDdD74P4LawR1WBTqAZWpx45bHVnRR9znMYUtwxCCfeJ",
+  "loader": "BPFLoaderUpgradeab1e11111111111111111111111",
+  "deploySignature": "3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy",
+  "deploySlot": 537229375,
+  "deployedAt": "2026-12-25T23:21:42-08:00",
+  "explorer": "https://explorer.solana.com/address/8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm?cluster=devnet",
+  "deployTxExplorer": "https://explorer.solana.com/tx/3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy?cluster=devnet",
   "usdcMint": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
   "usdcDecimals": 6,
   "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -13,15 +21,16 @@
     "sha256": "2ad3445ca0f23f2439c78461cd6c06b33d0acaee65bc7c08e5d7c57c051a9894",
     "bytes": 258368
   },
+  "onchainVerification": {
+    "method": "solana program show + solana program dump, compared sha256 with the local SBPFv3 artifact",
+    "onchainSha256": "2ad3445ca0f23f2439c78461cd6c06b33d0acaee65bc7c08e5d7c57c051a9894",
+    "onchainBytes": 258368,
+    "matches": true
+  },
   "localVerification": {
     "nativeTests": "44 passed, 0 failed",
     "localValidator": "SBPFv3 program deployed and exercised: initialize, forward launch, commit, reveal, pause, clear, settle, claim while paused, agent init",
     "localProgramId": "69jd9qRvtjfEpS3TW7uyGb42StTunDb8Dz3H1DcQ6nma"
-  },
-  "devnetAttempt": {
-    "faucet": "free devnet airdrop failed (rate limited) on two attempts",
-    "deployerBalance": "0 SOL",
-    "reason": "No devnet SOL available to pay program deployment rent; deploy not attempted."
   },
   "commitmentBinding": {
     "program": "SHA-256(\"ciphdocks-solana-program-v1\" || program_id)[..31]",

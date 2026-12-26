@@ -4,7 +4,7 @@
 
 Projects run sealed-bid token launches, whitelist drops, and OTC blocks where bids remain hidden until clearing. Launching teams can hire built-in AI agents through sealed reverse auctions, and buyers can fund spend-capped personal scout agents via x402.
 
-- **Phase 1 chains:** Base (EVM) + Stellar (Soroban) + Solana (Devnet program, locally verified)
+- **Phase 1 chains:** Base (EVM) + Stellar (Soroban) + Solana (Devnet program, deployed)
 - **Phase 2 queue:** Solana mainnet hardening and multi-party trusted setup
 - **Live Preview (Render Free Tier):** https://ciphdocks.onrender.com
 
@@ -161,10 +161,13 @@ Recorded in `deployments/solana-devnet.json`.
 | Item | Value |
 | --- | --- |
 | Chain ID | `900` (`solana:devnet`) |
-| Program status | `local-verified-ready-for-devnet` — SBPFv3 binary built and exercised on a local validator; Devnet deploy not completed because the free Devnet faucet was rate limited (deployer balance 0 SOL) |
+| Program status | `deployed` on Solana Devnet (slot `537229375`, 2026-12-25 23:21 PT) |
+| Program ID | [`8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm`](https://explorer.solana.com/address/8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm?cluster=devnet) |
+| Deploy transaction | [`3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy`](https://explorer.solana.com/tx/3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy?cluster=devnet) |
+| Upgrade authority | `9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33` |
 | Circle Devnet USDC mint | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` (6 decimals, classic SPL Token) |
 | Program source | `packages/contracts-solana` (AGPL-3.0-only) |
 
-`POST /api/commit` accepts `chainId: 900` with a strict Base58 Solana pubkey (must decode to exactly 32 bytes, not the all-zero key). The commitment is `Poseidon(900, program_binding, auction_id, bidder_binding, bid_amount, salt)`, where `program_binding = SHA-256("ciphdocks-solana-program-v1" || program_id)[..31]` (0 until the program is deployed) and `bidder_binding = SHA-256("ciphdocks-solana-bidder-v1" || bidder)[..31]`.
+`POST /api/commit` accepts `chainId: 900` with a strict Base58 Solana pubkey (must decode to exactly 32 bytes, not the all-zero key). The commitment is `Poseidon(900, program_binding, auction_id, bidder_binding, bid_amount, salt)`, where `program_binding = SHA-256("ciphdocks-solana-program-v1" || program_id)[..31]` (bound to the deployed Devnet program ID; 0 only while undeployed) and `bidder_binding = SHA-256("ciphdocks-solana-bidder-v1" || bidder)[..31]`.
 
 The web app adds a Solana chain option, Phantom / Solflare connect (truncated Base58 address and a Devnet badge), and one-tap presets: swap slippage 0.5% / 1% / 2% (0.5% recommended and prefilled), USDC pay amounts, sealed bid amounts, per-bidder caps, reverse-auction max budget and deadline, and scout spend caps. Recommended values are prefilled on load and highlighted.

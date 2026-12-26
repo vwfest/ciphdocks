@@ -405,6 +405,22 @@ test("deployments expose the Solana Devnet record and Circle Devnet USDC mint", 
   assert.ok(["deployed", "local-verified-ready-for-devnet"].includes(d.solanaDevnet.status));
 });
 
+test("Solana Devnet record is deployed with the live program ID and explorer link", async () => {
+  const dep = await request("GET", "/api/deployments");
+  const d = JSON.parse(dep.body).solanaDevnet;
+  assert.equal(d.status, "deployed");
+  assert.equal(d.programId, "8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm");
+  assert.ok(decodeSolanaPubkey(d.programId));
+  assert.equal(d.explorer, "https://explorer.solana.com/address/8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm?cluster=devnet");
+  assert.equal(d.artifact.sha256, d.onchainVerification.onchainSha256);
+  const c = JSON.parse((await commit(solanaReq)).body);
+  assert.equal(c.contractDeployed, true);
+  assert.equal(c.auctionContract, d.programId);
+  const binding = solanaBinding("ciphdocks-solana-program-v1", decodeSolanaPubkey(d.programId));
+  assert.notEqual(binding, 0n);
+  assert.equal(c.publicSignals[2], binding.toString());
+});
+
 test("commit returns the domain-bound Poseidon commitment for Solana Devnet", async () => {
   const res = await commit(solanaReq);
   assert.equal(res.status, 200, res.body);

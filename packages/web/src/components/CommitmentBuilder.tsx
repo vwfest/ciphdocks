@@ -25,7 +25,7 @@ interface Deployments {
     contracts?: Record<string, { contractId?: string }>;
   };
   baseSepolia?: { deployed?: boolean };
-  solanaDevnet?: { status?: string; programId?: string | null; usdcMint?: string };
+  solanaDevnet?: { status?: string; programId?: string | null; usdcMint?: string; explorer?: string };
 }
 
 const DEMO_BIDDERS: Record<ChainId, string> = {
@@ -182,7 +182,9 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
               <span>Program</span>
               <span className="mono">
                 {deployments?.solanaDevnet?.status === "deployed" && deployments.solanaDevnet.programId
-                  ? deployments.solanaDevnet.programId
+                  ? (deployments.solanaDevnet.explorer
+                      ? <a href={deployments.solanaDevnet.explorer} target="_blank" rel="noreferrer">{deployments.solanaDevnet.programId}</a>
+                      : deployments.solanaDevnet.programId)
                   : "Not deployed to Devnet yet (program binding = 0)"}
               </span>
             </div>

@@ -117,7 +117,7 @@ All findings below were identified via adversarial line-by-line review, remediat
 
 ## Solana Phase 1 — `packages/contracts-solana`
 
-Native state-machine tests: 44 passed, 0 failed (`cargo test`: 28 auction, 14 agent, 2 vector). The SBPFv3 build was deployed to a local validator and exercised end to end (initialize, forward launch, commit, duplicate commit rejection, wrong-salt reveal rejection `0x19`, reveal via the Poseidon syscall at about 43k CU, pause, clear, settle, claim while paused, double-claim rejection, agent init). Devnet status: `local-verified-ready-for-devnet`.
+Native state-machine tests: 44 passed, 0 failed (`cargo test`: 28 auction, 14 agent, 2 vector). The SBPFv3 build was deployed to a local validator and exercised end to end (initialize, forward launch, commit, duplicate commit rejection, wrong-salt reveal rejection `0x19`, reveal via the Poseidon syscall at about 43k CU, pause, clear, settle, claim while paused, double-claim rejection, agent init). Devnet status: `deployed` — program `8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm` at slot `537229375`; the dumped on-chain bytecode sha256 `2ad3445ca0f23f2439c78461cd6c06b33d0acaee65bc7c08e5d7c57c051a9894` matches the local SBPFv3 artifact (258,368 bytes). The upgrade authority is the deployer `9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33`, so the program remains upgradeable by that key.
 
 | Threat | Control | Regression |
 | --- | --- | --- |

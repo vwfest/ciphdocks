@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ChainId } from "./dex/quotes";
 import { ForwardLaunchPanel } from "./components/ForwardLaunchPanel";
 import { ReverseAuctionPanel } from "./components/ReverseAuctionPanel";
@@ -8,10 +8,80 @@ import { DeploymentBanner } from "./components/DeploymentBanner";
 
 type Tab = "launches" | "agents" | "scout" | "swap";
 
+interface TourStep {
+  tab: Tab;
+  chain: ChainId;
+  label: string;
+}
+
+/** Showcase sequence for the ?tour=1 live auto-tour (livestream mode). */
+const TOUR_STEPS: readonly TourStep[] = [
+  { tab: "launches", chain: "base", label: "Base · OrbitDex sealed-bid auction & Auto-LP hook" },
+  { tab: "launches", chain: "stellar", label: "Stellar · Live Testnet contracts & LPAY sealed-bid auction" },
+  { tab: "agents", chain: "base", label: "Agent Auctions · Launch Pack sealed reverse auctions" },
+  { tab: "scout", chain: "base", label: "Scout Budget · $5–$20 x402 daily spend caps" },
+  { tab: "swap", chain: "base", label: "DEX Swap · In-app swap preview" },
+];
+
+const TOUR_STEP_MS = 7000;
+
+function isTourRequested(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return new URLSearchParams(window.location.search).get("tour") === "1";
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [chain, setChain] = useState<ChainId>("base");
   const [tab, setTab] = useState<Tab>("launches");
+
+  // Tour mode is opt-in via ?tour=1 only; normal visits never enable it.
+  const [tourEnabled] = useState<boolean>(isTourRequested);
+  const [tourPaused, setTourPaused] = useState<boolean>(false);
+  const [tourStep, setTourStep] = useState<number>(0);
+  const tourRunning = tourEnabled && !tourPaused;
+
+  // Advance the tour every 7 seconds while it is running.
+  useEffect(() => {
+    if (!tourRunning) return;
+    const id = window.setInterval(() => {
+      setTourStep((s) => (s + 1) % TOUR_STEPS.length);
+    }, TOUR_STEP_MS);
+    return () => window.clearInterval(id);
+  }, [tourRunning]);
+
+  // Apply the current tour step to the tab/chain state.
+  useEffect(() => {
+    if (!tourRunning) return;
+    const step = TOUR_STEPS[tourStep];
+    setTab(step.tab);
+    setChain(step.chain);
+    window.scrollTo({ top: 0 });
+  }, [tourRunning, tourStep]);
+
+  // Pause the tour as soon as a real person interacts (trusted pointer/keyboard input).
+  useEffect(() => {
+    if (!tourRunning) return;
+    const pause = (e: Event) => {
+      if (e.isTrusted) setTourPaused(true);
+    };
+    window.addEventListener("pointerdown", pause, true);
+    window.addEventListener("keydown", pause, true);
+    window.addEventListener("wheel", pause, { capture: true, passive: true });
+    window.addEventListener("touchstart", pause, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", pause, true);
+      window.removeEventListener("keydown", pause, true);
+      window.removeEventListener("wheel", pause, true);
+      window.removeEventListener("touchstart", pause, true);
+    };
+  }, [tourRunning]);
+
+  const step = TOUR_STEPS[tourStep];
 
   return (
     <div className={`app ${theme}`}>
@@ -21,6 +91,17 @@ export function App() {
           <span className="muted small">Phase 1 · Base + Stellar</span>
         </div>
         <div className="row gap">
+          {tourEnabled && (
+            <span
+              className={`tour-badge${tourPaused ? " paused" : ""}`}
+              role="status"
+              aria-live="polite"
+              title={tourPaused ? "Live tour paused by interaction" : step.label}
+            >
+              <span className="tour-dot" aria-hidden="true" />
+              {tourPaused ? "Live Tour · paused" : `Live Tour · ${tourStep + 1}/${TOUR_STEPS.length}`}
+            </span>
+          )}
           <div className="segmented">
             <button className={chain === "base" ? "active" : ""} onClick={() => setChain("base")}>
               Base
@@ -45,6 +126,10 @@ export function App() {
         <button className={tab === "scout" ? "active" : ""} onClick={() => setTab("scout")}>Scout Budget</button>
         <button className={tab === "swap" ? "active" : ""} onClick={() => setTab("swap")}>DEX Swap</button>
       </nav>
+
+      {tourEnabled && !tourPaused && (
+        <div className="tour-caption muted small" aria-hidden="true">{step.label}</div>
+      )}
 
       <main className="container">
         <DeploymentBanner chain={chain} />

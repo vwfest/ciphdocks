@@ -10,7 +10,7 @@
   },
   "scripts": {
     "circuit:build": "bash packages/circuits/setup.sh",
-    "test": "node scripts/ensure-build.mjs && pnpm -r --if-present test && node --test packages/contracts-evm/test/evm.test.mjs && node --experimental-strip-types --test server/server.test.mjs server/phase2.test.mjs server/phase2-hardening.test.mjs server/swap.test.mjs server/balances.test.mjs server/swap-execution.test.mjs server/vercel.test.mjs server/security-hardening.test.mjs",
+    "test": "node scripts/ensure-build.mjs && pnpm -r --if-present test && node --test packages/contracts-evm/test/evm.test.mjs && node --experimental-strip-types --test server/server.test.mjs server/phase2.test.mjs server/phase2-hardening.test.mjs server/swap.test.mjs server/balances.test.mjs server/swap-execution.test.mjs server/vercel.test.mjs server/security-hardening.test.mjs server/solana-devnet.test.mjs",
     "build": "pnpm --filter @ciphdocks/web build && node scripts/bundle-server.mjs",
     "start": "node server/bundle.mjs",
     "test:server": "node --experimental-strip-types --test server/server.test.mjs",

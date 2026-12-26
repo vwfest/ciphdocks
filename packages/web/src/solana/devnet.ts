@@ -1,0 +1,1492 @@
+/**
+ * Pure-TypeScript Solana Devnet client for the CiphDocks sealed-bid launchpad program.
+ *
+ * Byte-for-byte compatible with packages/contracts-solana/src/{codec,pda,poseidon,processor,sbf}.rs:
+ * - Deterministic Ed25519 PDA derivation (matching curve25519-dalek + solana_program)
+ * - Exact fixed little-endian account decoders and instruction encoders
+ * - Browser-local BN254 Poseidon sealed-bid commitment generation (plaintext bids & salts NEVER leave the browser)
+ * - Strict integer-only BigInt decimal math (zero float precision loss)
+ * - Explicit SPL Token-2022 rejection (only classic SPL Token Tokenkeg... is accepted)
+ * - Canonical Solana legacy transaction compiler & direct Devnet JSON-RPC submission
+ */
+
+import { BN254_FR_MODULUS, poseidonHash } from "../zk/poseidon.ts";
+
+export const SOLANA_DEVNET_RPC = "https://api.devnet.solana.com";
+export const SOLANA_DEVNET_CHAIN_ID = 900n;
+export const SOLANA_DEVNET_PROGRAM_ID = "8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm";
+export const SOLANA_DEVNET_DEPLOYER = "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33";
+export const SOLANA_DEVNET_USDC_MINT = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+export const SOLANA_DEVNET_USDC_DECIMALS = 6;
+
+export const SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+export const SPL_TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+export const ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
+
+export const MAX_BIDDERS = 64;
+export const CANCEL_GRACE_SECS = 86_400n;
+export const U64_MAX = (1n << 64n) - 1n;
+
+export const CONFIG_LEN = 83;
+export const AUCTION_LEN = 2235;
+export const BID_LEN = 108;
+export const CREDIT_LEN = 82;
+
+export const TAG_CONFIG = 1;
+export const TAG_AUCTION = 2;
+export const TAG_BID = 3;
+export const TAG_CREDIT = 4;
+
+const PROGRAM_BINDING_DOMAIN = new TextEncoder().encode("ciphdocks-solana-program-v1");
+const BIDDER_BINDING_DOMAIN = new TextEncoder().encode("ciphdocks-solana-bidder-v1");
+const PDA_MARKER = new TextEncoder().encode("ProgramDerivedAddress");
+
+const SEED_CONFIG = new TextEncoder().encode("config");
+const SEED_AUCTION = new TextEncoder().encode("auction");
+const SEED_VAULT = new TextEncoder().encode("vault");
+const SEED_LAUNCH_VAULT = new TextEncoder().encode("launch_vault");
+const SEED_BID = new TextEncoder().encode("bid");
+const SEED_CREDIT = new TextEncoder().encode("credit");
+
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const B58_MAP = new Map<string, bigint>(
+  Array.from(B58_ALPHABET).map((ch, idx) => [ch, BigInt(idx)]),
+);
+
+// ---------------- Base58 & Byte Helpers ----------------
+
+export function encodeBase58(bytes: Uint8Array): string {
+  let n = 0n;
+  for (const b of bytes) n = (n << 8n) | BigInt(b);
+  let out = "";
+  while (n > 0n) {
+    out = B58_ALPHABET[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  for (const b of bytes) {
+    if (b !== 0) break;
+    out = "1" + out;
+  }
+  return out || "1";
+}
+
+export function decodeBase58(input: string): Uint8Array {
+  if (typeof input !== "string" || input.length === 0) {
+    throw new Error("Invalid Base58 string: empty.");
+  }
+  let n = 0n;
+  for (const ch of input) {
+    const val = B58_MAP.get(ch);
+    if (val === undefined) {
+      throw new Error("Invalid Base58 character in Solana address.");
+    }
+    n = n * 58n + val;
+  }
+  const bytes: number[] = [];
+  while (n > 0n) {
+    bytes.unshift(Number(n & 0xffn));
+    n >>= 8n;
+  }
+  for (const ch of input) {
+    if (ch !== "1") break;
+    bytes.unshift(0);
+  }
+  return Uint8Array.from(bytes);
+}
+
+export function decodePubkey(address: string): Uint8Array {
+  const bytes = decodeBase58(address.trim());
+  if (bytes.length !== 32) {
+    throw new Error("Invalid Solana public key: expected 32 bytes.");
+  }
+  return bytes;
+}
+
+export function isValidSolanaAddress(address: string): boolean {
+  try {
+    decodePubkey(address);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+export function hexToBytes(hex: string, expectedLen?: number): Uint8Array {
+  const clean = hex.startsWith("0x") || hex.startsWith("0X") ? hex.slice(2) : hex;
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new Error("Invalid hex string.");
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  if (expectedLen !== undefined && out.length !== expectedLen) {
+    throw new Error(`Expected ${expectedLen} bytes, got ${out.length}.`);
+  }
+  return out;
+}
+
+export function toBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+export function fromBase64(b64: string): Uint8Array {
+  const raw = atob(b64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function u32le(v: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, v >>> 0, true);
+  return b;
+}
+
+function u64le(v: bigint): Uint8Array {
+  if (v < 0n || v > U64_MAX) throw new Error("u64 out of range.");
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, v, true);
+  return b;
+}
+
+function i64le(v: bigint): Uint8Array {
+  const min = -(1n << 63n);
+  const max = (1n << 63n) - 1n;
+  if (v < min || v > max) throw new Error("i64 out of range.");
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigInt64(0, v, true);
+  return b;
+}
+
+function u64be(v: bigint): Uint8Array {
+  if (v < 0n || v > U64_MAX) throw new Error("u64 out of range.");
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, v, false);
+  return b;
+}
+
+function bigintToBe32(v: bigint): Uint8Array {
+  if (v < 0n) throw new Error("Negative field element.");
+  const hex = v.toString(16).padStart(64, "0");
+  if (hex.length > 64) throw new Error("Field element exceeds 32 bytes.");
+  return hexToBytes(hex, 32);
+}
+
+function be32ToBigint(bytes: Uint8Array): bigint {
+  if (bytes.length !== 32) throw new Error("Expected 32-byte big-endian field element.");
+  return BigInt("0x" + bytesToHex(bytes));
+}
+
+async function sha256(data: Uint8Array): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest("SHA-256", data as BufferSource);
+  return new Uint8Array(digest);
+}
+
+// ---------------- Ed25519 Point Decompression & Deterministic PDA Derivation ----------------
+
+const ED25519_P = (1n << 255n) - 19n;
+const ED25519_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n; // -121665 / 121666 mod p
+const ED25519_SQRT_M1 = 19681161376707505956807079304988542015446066515923890162744021073123829784752n; // 2^((p-1)/4) mod p
+const ED25519_EXP = (ED25519_P - 5n) / 8n;
+
+function modP(a: bigint): bigint {
+  const r = a % ED25519_P;
+  return r < 0n ? r + ED25519_P : r;
+}
+
+function modPow(base: bigint, exp: bigint, m: bigint): bigint {
+  let result = 1n;
+  let b = ((base % m) + m) % m;
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % m;
+    b = (b * b) % m;
+    e >>= 1n;
+  }
+  return result;
+}
+
+/**
+ * Exact Ed25519 compressed Edwards Y check matching curve25519-dalek::CompressedEdwardsY::decompress().
+ * Returns true if the 32 bytes decode to a valid point on the Ed25519 curve.
+ */
+export function isOnCurve(bytes: Uint8Array): boolean {
+  if (bytes.length !== 32) return false;
+  const signBit = (bytes[31] & 0x80) !== 0;
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) {
+    const b = i === 31 ? bytes[i] & 0x7f : bytes[i];
+    y = (y << 8n) | BigInt(b);
+  }
+  // curve25519-dalek reduces y mod p in FieldElement::from_bytes (unlike strict RFC 8032),
+  // wait: let's match curve25519-dalek v4 exactly: FieldElement51::from_bytes masks bit 255 and
+  // reduces mod p, so y >= p wraps, and then checks sqrt_ratio_i(u, v).
+  const yMod = modP(y);
+  const y2 = modP(yMod * yMod);
+  const u = modP(y2 - 1n);
+  const v = modP(ED25519_D * y2 + 1n);
+  const v2 = modP(v * v);
+  const v3 = modP(v2 * v);
+  const v7 = modP(v3 * v3 * v);
+  const uv7 = modP(u * v7);
+  let x = modP(u * v3 * modPow(uv7, ED25519_EXP, ED25519_P));
+  const vx2 = modP(v * modP(x * x));
+  if (vx2 === u) {
+    // valid root
+  } else if (vx2 === modP(-u)) {
+    x = modP(x * ED25519_SQRT_M1);
+  } else {
+    return false;
+  }
+  if (x === 0n && signBit) return false;
+  return true;
+}
+
+export async function createProgramAddress(
+  seeds: Uint8Array[],
+  programId: Uint8Array,
+): Promise<Uint8Array | null> {
+  if (seeds.length > 16 || seeds.some((s) => s.length > 32)) {
+    return null;
+  }
+  const hash = await sha256(concatBytes([...seeds, programId, PDA_MARKER]));
+  if (isOnCurve(hash)) return null;
+  return hash;
+}
+
+export async function findProgramAddress(
+  seeds: Uint8Array[],
+  programId: Uint8Array,
+): Promise<[Uint8Array, number]> {
+  for (let bump = 255; bump >= 0; bump--) {
+    const candidate = await createProgramAddress([...seeds, new Uint8Array([bump])], programId);
+    if (candidate) return [candidate, bump];
+  }
+  throw new Error("Unable to find a valid program-derived address.");
+}
+
+export async function configPda(programId = SOLANA_DEVNET_PROGRAM_ID): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress([SEED_CONFIG], decodePubkey(programId));
+  return [encodeBase58(bytes), bump];
+}
+
+export async function auctionPda(auctionId: bigint, programId = SOLANA_DEVNET_PROGRAM_ID): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress([SEED_AUCTION, u64le(auctionId)], decodePubkey(programId));
+  return [encodeBase58(bytes), bump];
+}
+
+export async function vaultPda(auctionId: bigint, programId = SOLANA_DEVNET_PROGRAM_ID): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress([SEED_VAULT, u64le(auctionId)], decodePubkey(programId));
+  return [encodeBase58(bytes), bump];
+}
+
+export async function launchVaultPda(auctionId: bigint, programId = SOLANA_DEVNET_PROGRAM_ID): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress([SEED_LAUNCH_VAULT, u64le(auctionId)], decodePubkey(programId));
+  return [encodeBase58(bytes), bump];
+}
+
+export async function bidPda(
+  auctionId: bigint,
+  bidder: string,
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress(
+    [SEED_BID, u64le(auctionId), decodePubkey(bidder)],
+    decodePubkey(programId),
+  );
+  return [encodeBase58(bytes), bump];
+}
+
+export async function creditPda(
+  auctionId: bigint,
+  owner: string,
+  mint: string,
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+): Promise<[string, number]> {
+  const [bytes, bump] = await findProgramAddress(
+    [SEED_CREDIT, u64le(auctionId), decodePubkey(owner), decodePubkey(mint)],
+    decodePubkey(programId),
+  );
+  return [encodeBase58(bytes), bump];
+}
+
+export async function associatedTokenAddress(owner: string, mint: string): Promise<string> {
+  const [bytes] = await findProgramAddress(
+    [decodePubkey(owner), decodePubkey(SPL_TOKEN_PROGRAM_ID), decodePubkey(mint)],
+    decodePubkey(ASSOCIATED_TOKEN_PROGRAM_ID),
+  );
+  return encodeBase58(bytes);
+}
+
+export async function createWithSeedAddress(base: string, seed: string, owner: string): Promise<string> {
+  const seedBytes = new TextEncoder().encode(seed);
+  if (seedBytes.length === 0 || seedBytes.length > 32) {
+    throw new Error("Seed must be 1..32 UTF-8 bytes.");
+  }
+  const hash = await sha256(concatBytes([decodePubkey(base), seedBytes, decodePubkey(owner)]));
+  return encodeBase58(hash);
+}
+
+// ---------------- Integer-Only BigInt Decimal Math ----------------
+
+export function parseDecimalToBaseUnits(input: string, decimals: number): bigint {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 9) {
+    throw new Error("Token decimals must be an integer between 0 and 9.");
+  }
+  const trimmed = input.trim().replace(/,/g, "");
+  if (!/^(0|[1-9][0-9]*)(.[0-9]+)?$/.test(trimmed)) {
+    throw new Error("Enter a valid non-negative decimal number.");
+  }
+  const [wholeStr, fracStr = ""] = trimmed.split(".");
+  if (fracStr.length > decimals) {
+    throw new Error(`Too many decimal places (maximum ${decimals} for this token).`);
+  }
+  const paddedFrac = fracStr.padEnd(decimals, "0");
+  const scale = 10n ** BigInt(decimals);
+  const whole = BigInt(wholeStr);
+  const frac = paddedFrac.length > 0 ? BigInt(paddedFrac) : 0n;
+  const total = whole * scale + frac;
+  if (total > U64_MAX) {
+    throw new Error("Amount exceeds Solana u64 maximum (18,446,744,073,709,551,615 base units).");
+  }
+  return total;
+}
+
+export function formatBaseUnits(amount: bigint, decimals: number, maxFrac = decimals): string {
+  if (amount < 0n) return "-" + formatBaseUnits(-amount, decimals, maxFrac);
+  if (decimals === 0) return addCommas(amount.toString());
+  const scale = 10n ** BigInt(decimals);
+  const whole = amount / scale;
+  const rem = amount % scale;
+  if (rem === 0n || maxFrac === 0) return addCommas(whole.toString());
+  const fracFull = rem.toString().padStart(decimals, "0");
+  const clipped = fracFull.slice(0, Math.min(decimals, maxFrac)).replace(/0+$/, "");
+  return clipped ? `${addCommas(whole.toString())}.${clipped}` : addCommas(whole.toString());
+}
+
+function addCommas(intStr: string): string {
+  return intStr.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+export function validateDeadlines(
+  nowSec: bigint,
+  commitDeadlineSec: bigint,
+  revealDeadlineSec: bigint,
+): { ok: true } | { ok: false; error: string } {
+  if (commitDeadlineSec <= nowSec) {
+    return { ok: false, error: "Commit deadline must be in the future." };
+  }
+  if (revealDeadlineSec <= commitDeadlineSec) {
+    return { ok: false, error: "Reveal deadline must be strictly after the commit deadline." };
+  }
+  return { ok: true };
+}
+
+export type LaunchPhase =
+  | "commit_open"
+  | "reveal_open"
+  | "ready_to_clear"
+  | "cleared"
+  | "cancelled";
+
+export function deriveLaunchPhase(
+  status: AuctionStatus,
+  commitDeadline: bigint,
+  revealDeadline: bigint,
+  nowSec: bigint,
+): LaunchPhase {
+  if (status === "cleared") return "cleared";
+  if (status === "cancelled") return "cancelled";
+  if (nowSec < commitDeadline) return "commit_open";
+  if (nowSec < revealDeadline) return "reveal_open";
+  return "ready_to_clear";
+}
+
+// ---------------- Browser-Local BN254 Poseidon Commitment ----------------
+
+export function isCanonicalFr(bytes: Uint8Array): boolean {
+  if (bytes.length !== 32) return false;
+  return be32ToBigint(bytes) < BN254_FR_MODULUS;
+}
+
+export function generateCanonicalSalt(): Uint8Array {
+  const buf = new Uint8Array(32);
+  for (let i = 0; i < 64; i++) {
+    crypto.getRandomValues(buf);
+    // Zero top 3 bits so value < 2^253 < BN254_FR_MODULUS (~2^253.6), always canonical
+    buf[0] &= 0x1f;
+    if (buf.some((b) => b !== 0) && isCanonicalFr(buf)) {
+      return buf;
+    }
+  }
+  throw new Error("Failed to sample canonical salt.");
+}
+
+export async function hashToField248(domain: Uint8Array, key32: Uint8Array): Promise<bigint> {
+  if (key32.length !== 32) throw new Error("Expected 32-byte key for field binding.");
+  const digest = await sha256(concatBytes([domain, key32]));
+  const out = new Uint8Array(32);
+  out.set(digest.subarray(0, 31), 1);
+  return be32ToBigint(out);
+}
+
+/**
+ * Matches packages/contracts-solana/src/poseidon.rs::bid_commitment byte-for-byte:
+ * Poseidon(chain_id, program_binding(program_id), auction_id, bidder_binding(bidder), bid, salt)
+ */
+export async function computeSolanaBidCommitment(params: {
+  auctionId: bigint;
+  bidder: string;
+  amount: bigint;
+  salt: Uint8Array;
+  programId?: string;
+  chainId?: bigint;
+}): Promise<Uint8Array> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const chainId = params.chainId ?? SOLANA_DEVNET_CHAIN_ID;
+  if (params.amount <= 0n || params.amount > U64_MAX) {
+    throw new Error("Bid amount must be a positive u64 integer.");
+  }
+  if (!isCanonicalFr(params.salt)) {
+    throw new Error("Salt must be a canonical 32-byte BN254 Fr element.");
+  }
+  const progBinding = await hashToField248(PROGRAM_BINDING_DOMAIN, decodePubkey(programId));
+  const bidderBinding = await hashToField248(BIDDER_BINDING_DOMAIN, decodePubkey(params.bidder));
+  const saltFr = be32ToBigint(params.salt);
+  const commitment = poseidonHash([
+    chainId,
+    progBinding,
+    params.auctionId,
+    bidderBinding,
+    params.amount,
+    saltFr,
+  ]);
+  return bigintToBe32(commitment);
+}
+
+// ---------------- Fixed Little-Endian Account Decoders ----------------
+
+export interface ProgramConfig {
+  bump: number;
+  pauseAuthority: string;
+  usdcMint: string;
+  chainId: bigint;
+  nextId: bigint;
+  pausedNew: boolean;
+}
+
+export type AuctionKind = "forward_launch" | "reverse_agent";
+export type AuctionStatus = "open" | "cleared" | "cancelled";
+
+export interface OnChainAuction {
+  address: string;
+  id: bigint;
+  kind: AuctionKind;
+  status: AuctionStatus;
+  creator: string;
+  launchMint: string;
+  maxBudget: bigint;
+  saleSupply: bigint;
+  commitDeadline: bigint;
+  revealDeadline: bigint;
+  cancelAfter: bigint;
+  clearingPrice: bigint;
+  raised: bigint;
+  sold: bigint;
+  winner: string;
+  winningBid: bigint;
+  bump: number;
+  vaultBump: number;
+  bidderCount: number;
+  creatorSettled: boolean;
+  clearingDone: boolean;
+  bidders: string[];
+}
+
+export interface OnChainBid {
+  address: string;
+  auctionId: bigint;
+  bidder: string;
+  commitment: string; // 0x-prefixed 64 hex chars
+  escrowed: bigint;
+  revealed: boolean;
+  amount: bigint;
+  allocation: bigint;
+  payment: bigint;
+  settled: boolean;
+  bump: number;
+}
+
+export interface OnChainCredit {
+  address: string;
+  auctionId: bigint;
+  owner: string;
+  mint: string;
+  amount: bigint;
+  bump: number;
+}
+
+export interface SplMintInfo {
+  address: string;
+  owner: string;
+  decimals: number;
+  supply: bigint;
+  isInitialized: boolean;
+}
+
+export interface SplTokenAccountInfo {
+  mint: string;
+  owner: string;
+  amount: bigint;
+}
+
+export function decodeConfig(data: Uint8Array): ProgramConfig {
+  if (data.length !== CONFIG_LEN || data[0] !== TAG_CONFIG) {
+    throw new Error("Invalid Config account data.");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const paused = data[82];
+  if (paused !== 0 && paused !== 1) throw new Error("Invalid Config paused flag.");
+  return {
+    bump: data[1],
+    pauseAuthority: encodeBase58(data.subarray(2, 34)),
+    usdcMint: encodeBase58(data.subarray(34, 66)),
+    chainId: dv.getBigUint64(66, true),
+    nextId: dv.getBigUint64(74, true),
+    pausedNew: paused === 1,
+  };
+}
+
+export function decodeAuction(data: Uint8Array, address = ""): OnChainAuction {
+  if (data.length !== AUCTION_LEN || data[0] !== TAG_AUCTION) {
+    throw new Error("Invalid Auction account data.");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const kindByte = data[9];
+  const kind: AuctionKind =
+    kindByte === 0 ? "forward_launch" : kindByte === 1 ? "reverse_agent" : (() => { throw new Error("Invalid Auction kind."); })();
+  const statusByte = data[10];
+  const status: AuctionStatus =
+    statusByte === 0 ? "open" : statusByte === 1 ? "cleared" : statusByte === 2 ? "cancelled" : (() => { throw new Error("Invalid Auction status."); })();
+  const bidderCount = dv.getUint32(181, true);
+  if (bidderCount > MAX_BIDDERS) throw new Error("Invalid bidder_count.");
+  const creatorSettledByte = data[185];
+  const clearingDoneByte = data[186];
+  if ((creatorSettledByte !== 0 && creatorSettledByte !== 1) || (clearingDoneByte !== 0 && clearingDoneByte !== 1)) {
+    throw new Error("Invalid Auction boolean flags.");
+  }
+  const bidders: string[] = [];
+  for (let i = 0; i < bidderCount; i++) {
+    const start = 187 + i * 32;
+    bidders.push(encodeBase58(data.subarray(start, start + 32)));
+  }
+  return {
+    address,
+    id: dv.getBigUint64(1, true),
+    kind,
+    status,
+    creator: encodeBase58(data.subarray(11, 43)),
+    launchMint: encodeBase58(data.subarray(43, 75)),
+    maxBudget: dv.getBigUint64(75, true),
+    saleSupply: dv.getBigUint64(83, true),
+    commitDeadline: dv.getBigInt64(91, true),
+    revealDeadline: dv.getBigInt64(99, true),
+    cancelAfter: dv.getBigInt64(107, true),
+    clearingPrice: dv.getBigUint64(115, true),
+    raised: dv.getBigUint64(123, true),
+    sold: dv.getBigUint64(131, true),
+    winner: encodeBase58(data.subarray(139, 171)),
+    winningBid: dv.getBigUint64(171, true),
+    bump: data[179],
+    vaultBump: data[180],
+    bidderCount,
+    creatorSettled: creatorSettledByte === 1,
+    clearingDone: clearingDoneByte === 1,
+    bidders,
+  };
+}
+
+export function decodeBid(data: Uint8Array, address = ""): OnChainBid {
+  if (data.length !== BID_LEN || data[0] !== TAG_BID) {
+    throw new Error("Invalid Bid account data.");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const revealedByte = data[81];
+  const settledByte = data[106];
+  if ((revealedByte !== 0 && revealedByte !== 1) || (settledByte !== 0 && settledByte !== 1)) {
+    throw new Error("Invalid Bid boolean flags.");
+  }
+  return {
+    address,
+    auctionId: dv.getBigUint64(1, true),
+    bidder: encodeBase58(data.subarray(9, 41)),
+    commitment: "0x" + bytesToHex(data.subarray(41, 73)),
+    escrowed: dv.getBigUint64(73, true),
+    revealed: revealedByte === 1,
+    amount: dv.getBigUint64(82, true),
+    allocation: dv.getBigUint64(90, true),
+    payment: dv.getBigUint64(98, true),
+    settled: settledByte === 1,
+    bump: data[107],
+  };
+}
+
+export function decodeCredit(data: Uint8Array, address = ""): OnChainCredit {
+  if (data.length !== CREDIT_LEN || data[0] !== TAG_CREDIT) {
+    throw new Error("Invalid Credit account data.");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    address,
+    auctionId: dv.getBigUint64(1, true),
+    owner: encodeBase58(data.subarray(9, 41)),
+    mint: encodeBase58(data.subarray(41, 73)),
+    amount: dv.getBigUint64(73, true),
+    bump: data[81],
+  };
+}
+
+export class Token2022RejectedError extends Error {
+  constructor(mintAddress: string) {
+    super(
+      `Token-2022 mint rejected (${mintAddress}): CiphDocks Devnet escrow only accepts standard SPL Token mints (${SPL_TOKEN_PROGRAM_ID}) to prevent transfer-fee and transfer-hook drains. Please mint a standard SPL token or paste a classic SPL Token mint.`,
+    );
+    this.name = "Token2022RejectedError";
+  }
+}
+
+export function decodeSplMint(data: Uint8Array, owner: string, address = ""): SplMintInfo {
+  if (owner === SPL_TOKEN_2022_PROGRAM_ID) {
+    throw new Token2022RejectedError(address || "unknown");
+  }
+  if (owner !== SPL_TOKEN_PROGRAM_ID) {
+    throw new Error(
+      `Not a valid standard SPL Token mint: account owner is ${owner}, expected ${SPL_TOKEN_PROGRAM_ID}.`,
+    );
+  }
+  if (data.length !== 82 || data[45] !== 1) {
+    throw new Error("Account is not an initialized 82-byte SPL Token mint.");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    address,
+    owner,
+    supply: dv.getBigUint64(36, true),
+    decimals: data[44],
+    isInitialized: data[45] === 1,
+  };
+}
+
+export function decodeSplTokenAccount(data: Uint8Array, owner: string): SplTokenAccountInfo {
+  if (owner !== SPL_TOKEN_PROGRAM_ID) {
+    throw new Error(`Invalid SPL token account owner: ${owner}.`);
+  }
+  if (data.length !== 165 || data[108] !== 1) {
+    throw new Error("Account is not an initialized SPL token account.");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    mint: encodeBase58(data.subarray(0, 32)),
+    owner: encodeBase58(data.subarray(32, 64)),
+    amount: dv.getBigUint64(64, true),
+  };
+}
+
+// ---------------- Instruction Builders ----------------
+
+export interface AccountMeta {
+  pubkey: string;
+  isSigner: boolean;
+  isWritable: boolean;
+}
+
+export interface SolanaInstruction {
+  programId: string;
+  keys: AccountMeta[];
+  data: Uint8Array;
+}
+
+export async function buildInitializeIx(params: {
+  payer: string;
+  pauseAuthority?: string;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const pauseAuthority = params.pauseAuthority ?? SOLANA_DEVNET_DEPLOYER;
+  const [config] = await configPda(programId);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: true },
+      { pubkey: SOLANA_DEVNET_USDC_MINT, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([0]), decodePubkey(pauseAuthority)]),
+  };
+}
+
+export async function buildCreateForwardLaunchIx(params: {
+  seller: string;
+  auctionId: bigint;
+  launchMint: string;
+  sellerLaunchAta: string;
+  saleSupply: bigint;
+  maxBudget: bigint;
+  commitDeadline: bigint;
+  revealDeadline: bigint;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  if (params.launchMint === SOLANA_DEVNET_USDC_MINT) {
+    throw new Error("Launch token mint cannot be Devnet USDC.");
+  }
+  const [[config], [auction], [vault], [launchVault]] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    vaultPda(params.auctionId, programId),
+    launchVaultPda(params.auctionId, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.seller, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: true },
+      { pubkey: auction, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: launchVault, isSigner: false, isWritable: true },
+      { pubkey: params.sellerLaunchAta, isSigner: false, isWritable: true },
+      { pubkey: params.launchMint, isSigner: false, isWritable: false },
+      { pubkey: SOLANA_DEVNET_USDC_MINT, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([
+      new Uint8Array([2]),
+      u64le(params.saleSupply),
+      u64le(params.maxBudget),
+      i64le(params.commitDeadline),
+      i64le(params.revealDeadline),
+    ]),
+  };
+}
+
+export async function buildCommitBidIx(params: {
+  bidder: string;
+  auctionId: bigint;
+  commitment: Uint8Array;
+  bidderUsdcAta: string;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  if (params.commitment.length !== 32 || !isCanonicalFr(params.commitment)) {
+    throw new Error("Commitment must be a canonical 32-byte BN254 Fr element.");
+  }
+  const [[config], [auction], [bid], [vault]] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    bidPda(params.auctionId, params.bidder, programId),
+    vaultPda(params.auctionId, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.bidder, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: auction, isSigner: false, isWritable: true },
+      { pubkey: bid, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: params.bidderUsdcAta, isSigner: false, isWritable: true },
+      { pubkey: SOLANA_DEVNET_USDC_MINT, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([4]), u64le(params.auctionId), params.commitment]),
+  };
+}
+
+export async function buildRevealBidIx(params: {
+  bidder: string;
+  auctionId: bigint;
+  amount: bigint;
+  salt: Uint8Array;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  if (params.salt.length !== 32 || !isCanonicalFr(params.salt)) {
+    throw new Error("Salt must be a canonical 32-byte BN254 Fr element.");
+  }
+  const [[config], [auction], [bid]] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    bidPda(params.auctionId, params.bidder, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.bidder, isSigner: true, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: auction, isSigner: false, isWritable: false },
+      { pubkey: bid, isSigner: false, isWritable: true },
+    ],
+    data: concatBytes([new Uint8Array([5]), u64le(params.auctionId), u64le(params.amount), params.salt]),
+  };
+}
+
+export async function buildClearAuctionIx(params: {
+  caller: string;
+  auctionId: bigint;
+  biddersInCommitOrder: string[];
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const [[config], [auction], [vault], [launchVault], bidPdas] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    vaultPda(params.auctionId, programId),
+    launchVaultPda(params.auctionId, programId),
+    Promise.all(params.biddersInCommitOrder.map((b) => bidPda(params.auctionId, b, programId).then(([p]) => p))),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.caller, isSigner: true, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: auction, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: false },
+      { pubkey: launchVault, isSigner: false, isWritable: false },
+      ...bidPdas.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true })),
+    ],
+    data: concatBytes([new Uint8Array([6]), u64le(params.auctionId)]),
+  };
+}
+
+export async function buildEmergencyCancelIx(params: {
+  caller: string;
+  auctionId: bigint;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const [[config], [auction]] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.caller, isSigner: true, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: auction, isSigner: false, isWritable: true },
+    ],
+    data: concatBytes([new Uint8Array([7]), u64le(params.auctionId)]),
+  };
+}
+
+export async function buildSettleBidIx(params: {
+  bidder: string;
+  auctionId: bigint;
+  launchMint: string;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const [[config], [auction], [bid], [creditUsdc], [creditLaunch]] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    bidPda(params.auctionId, params.bidder, programId),
+    creditPda(params.auctionId, params.bidder, SOLANA_DEVNET_USDC_MINT, programId),
+    creditPda(params.auctionId, params.bidder, params.launchMint, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.bidder, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: auction, isSigner: false, isWritable: false },
+      { pubkey: bid, isSigner: false, isWritable: true },
+      { pubkey: creditUsdc, isSigner: false, isWritable: true },
+      { pubkey: creditLaunch, isSigner: false, isWritable: true },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([8]), u64le(params.auctionId)]),
+  };
+}
+
+export async function buildSettleCreatorIx(params: {
+  creator: string;
+  auctionId: bigint;
+  launchMint: string;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const [[config], [auction], [creditUsdc], [creditLaunch]] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    creditPda(params.auctionId, params.creator, SOLANA_DEVNET_USDC_MINT, programId),
+    creditPda(params.auctionId, params.creator, params.launchMint, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.creator, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: auction, isSigner: false, isWritable: true },
+      { pubkey: creditUsdc, isSigner: false, isWritable: true },
+      { pubkey: creditLaunch, isSigner: false, isWritable: true },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([16]), u64le(params.auctionId)]),
+  };
+}
+
+export async function buildClaimIx(params: {
+  owner: string;
+  auctionId: bigint;
+  mint: string;
+  destinationAta: string;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  const isLaunch = params.mint !== SOLANA_DEVNET_USDC_MINT;
+  const [[config], [auction], [credit], [vault], [launchVault]] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    creditPda(params.auctionId, params.owner, params.mint, programId),
+    vaultPda(params.auctionId, programId),
+    launchVaultPda(params.auctionId, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.owner, isSigner: true, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: auction, isSigner: false, isWritable: false },
+      { pubkey: credit, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: !isLaunch },
+      { pubkey: launchVault, isSigner: false, isWritable: isLaunch },
+      { pubkey: params.destinationAta, isSigner: false, isWritable: true },
+      { pubkey: params.mint, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([9]), u64le(params.auctionId)]),
+  };
+}
+
+// ---------------- System & SPL Token Instruction Builders ----------------
+
+export function buildCreateAccountWithSeedIx(params: {
+  payer: string;
+  newAccount: string;
+  base: string;
+  seed: string;
+  lamports: bigint;
+  space: bigint;
+  owner: string;
+}): SolanaInstruction {
+  const seedBytes = new TextEncoder().encode(params.seed);
+  if (seedBytes.length === 0 || seedBytes.length > 32) {
+    throw new Error("Seed must be 1..32 bytes.");
+  }
+  const keys: AccountMeta[] = [
+    { pubkey: params.payer, isSigner: true, isWritable: true },
+    { pubkey: params.newAccount, isSigner: false, isWritable: true },
+  ];
+  if (params.base !== params.payer) {
+    keys.push({ pubkey: params.base, isSigner: true, isWritable: false });
+  }
+  return {
+    programId: SYSTEM_PROGRAM_ID,
+    keys,
+    data: concatBytes([
+      u32le(3), // SystemInstruction::CreateAccountWithSeed
+      decodePubkey(params.base),
+      u64le(BigInt(seedBytes.length)),
+      seedBytes,
+      u64le(params.lamports),
+      u64le(params.space),
+      decodePubkey(params.owner),
+    ]),
+  };
+}
+
+export function buildInitializeMint2Ix(params: {
+  mint: string;
+  decimals: number;
+  mintAuthority: string;
+}): SolanaInstruction {
+  if (!Number.isInteger(params.decimals) || params.decimals < 0 || params.decimals > 9) {
+    throw new Error("SPL Mint decimals must be between 0 and 9.");
+  }
+  return {
+    programId: SPL_TOKEN_PROGRAM_ID,
+    keys: [{ pubkey: params.mint, isSigner: false, isWritable: true }],
+    data: concatBytes([
+      new Uint8Array([20, params.decimals]), // InitializeMint2
+      decodePubkey(params.mintAuthority),
+      new Uint8Array([0]), // COption::None for freezeAuthority
+    ]),
+  };
+}
+
+export function buildCreateAtaIdempotentIx(params: {
+  payer: string;
+  owner: string;
+  mint: string;
+  ata: string;
+}): SolanaInstruction {
+  return {
+    programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+    keys: [
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: params.ata, isSigner: false, isWritable: true },
+      { pubkey: params.owner, isSigner: false, isWritable: false },
+      { pubkey: params.mint, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: new Uint8Array([1]), // CreateIdempotent
+  };
+}
+
+export function buildMintToIx(params: {
+  mint: string;
+  destination: string;
+  authority: string;
+  amount: bigint;
+}): SolanaInstruction {
+  return {
+    programId: SPL_TOKEN_PROGRAM_ID,
+    keys: [
+      { pubkey: params.mint, isSigner: false, isWritable: true },
+      { pubkey: params.destination, isSigner: false, isWritable: true },
+      { pubkey: params.authority, isSigner: true, isWritable: false },
+    ],
+    data: concatBytes([new Uint8Array([7]), u64le(params.amount)]), // MintTo
+  };
+}
+
+// ---------------- Legacy Solana Transaction Compiler ----------------
+
+function encodeCompactU16(value: number): Uint8Array {
+  if (!Number.isInteger(value) || value < 0 || value > 65535) {
+    throw new Error("compact-u16 out of range.");
+  }
+  const out: number[] = [];
+  let v = value;
+  for (;;) {
+    let elem = v & 0x7f;
+    v >>= 7;
+    if (v === 0) {
+      out.push(elem);
+      break;
+    }
+    elem |= 0x80;
+    out.push(elem);
+  }
+  return Uint8Array.from(out);
+}
+
+/**
+ * Compiles one or more instructions into a canonical unsigned Solana legacy transaction (base64).
+ * Single-signer (feePayer) transactions are returned with a 64-byte zero signature slot ready for Phantom/Solflare.
+ */
+export function compileLegacyTransaction(params: {
+  feePayer: string;
+  recentBlockhash: string;
+  instructions: SolanaInstruction[];
+}): string {
+  if (params.instructions.length === 0) {
+    throw new Error("Transaction requires at least one instruction.");
+  }
+  const blockhashBytes = decodePubkey(params.recentBlockhash);
+  const metaMap = new Map<string, { pubkey: string; isSigner: boolean; isWritable: boolean }>();
+
+  const upsert = (pubkey: string, isSigner: boolean, isWritable: boolean) => {
+    const existing = metaMap.get(pubkey);
+    if (existing) {
+      existing.isSigner = existing.isSigner || isSigner;
+      existing.isWritable = existing.isWritable || isWritable;
+    } else {
+      metaMap.set(pubkey, { pubkey, isSigner, isWritable });
+    }
+  };
+
+  upsert(params.feePayer, true, true);
+  for (const ix of params.instructions) {
+    upsert(ix.programId, false, false);
+    for (const k of ix.keys) upsert(k.pubkey, k.isSigner, k.isWritable);
+  }
+
+  const all = Array.from(metaMap.values());
+  const writableSigners = all.filter((m) => m.isSigner && m.isWritable);
+  const readonlySigners = all.filter((m) => m.isSigner && !m.isWritable);
+  const writableNonSigners = all.filter((m) => !m.isSigner && m.isWritable);
+  const readonlyNonSigners = all.filter((m) => !m.isSigner && !m.isWritable);
+
+  // feePayer must be index 0
+  writableSigners.sort((a, b) => (a.pubkey === params.feePayer ? -1 : b.pubkey === params.feePayer ? 1 : a.pubkey.localeCompare(b.pubkey)));
+  readonlySigners.sort((a, b) => a.pubkey.localeCompare(b.pubkey));
+  writableNonSigners.sort((a, b) => a.pubkey.localeCompare(b.pubkey));
+  readonlyNonSigners.sort((a, b) => a.pubkey.localeCompare(b.pubkey));
+
+  const ordered = [...writableSigners, ...readonlySigners, ...writableNonSigners, ...readonlyNonSigners];
+  const numRequiredSignatures = writableSigners.length + readonlySigners.length;
+  if (numRequiredSignatures !== 1) {
+    throw new Error(`Expected single wallet signer, got ${numRequiredSignatures}.`);
+  }
+
+  const indexOf = new Map<string, number>();
+  ordered.forEach((m, i) => indexOf.set(m.pubkey, i));
+
+  const header = new Uint8Array([
+    numRequiredSignatures,
+    readonlySigners.length,
+    readonlyNonSigners.length,
+  ]);
+  const keyParts = ordered.map((m) => decodePubkey(m.pubkey));
+
+  const compiledIxs = params.instructions.map((ix) => {
+    const pidIdx = indexOf.get(ix.programId)!;
+    const accIndices = Uint8Array.from(ix.keys.map((k) => indexOf.get(k.pubkey)!));
+    return concatBytes([
+      new Uint8Array([pidIdx]),
+      encodeCompactU16(accIndices.length),
+      accIndices,
+      encodeCompactU16(ix.data.length),
+      ix.data,
+    ]);
+  });
+
+  const message = concatBytes([
+    header,
+    encodeCompactU16(ordered.length),
+    ...keyParts,
+    blockhashBytes,
+    encodeCompactU16(compiledIxs.length),
+    ...compiledIxs,
+  ]);
+
+  // Wire format: [compact-u16(1), 64 zero signature bytes, ...message]
+  const txBytes = concatBytes([new Uint8Array([1]), new Uint8Array(64), message]);
+  return toBase64(txBytes);
+}
+
+// ---------------- Devnet JSON-RPC Client ----------------
+
+export async function devnetRpc<T = any>(
+  method: string,
+  params: unknown[],
+  rpcUrl = SOLANA_DEVNET_RPC,
+): Promise<T> {
+  const res = await fetch(rpcUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`Solana Devnet RPC error (HTTP ${res.status}).`);
+  }
+  const json = await res.json();
+  if (json.error) {
+    const msg = typeof json.error.message === "string" ? json.error.message : JSON.stringify(json.error);
+    throw new Error(`Solana Devnet RPC: ${msg}`);
+  }
+  return json.result as T;
+}
+
+export interface DevnetProgramState {
+  config: ProgramConfig | null;
+  auctions: OnChainAuction[];
+  bids: OnChainBid[];
+  credits: OnChainCredit[];
+}
+
+export async function fetchDevnetProgramState(
+  programId = SOLANA_DEVNET_PROGRAM_ID,
+  rpcUrl = SOLANA_DEVNET_RPC,
+): Promise<DevnetProgramState> {
+  const rawAccounts = await devnetRpc<Array<{ pubkey: string; account: { data: [string, string] } }>>(
+    "getProgramAccounts",
+    [programId, { encoding: "base64", commitment: "confirmed" }],
+    rpcUrl,
+  );
+  let config: ProgramConfig | null = null;
+  const auctions: OnChainAuction[] = [];
+  const bids: OnChainBid[] = [];
+  const credits: OnChainCredit[] = [];
+
+  for (const item of rawAccounts ?? []) {
+    const b64 = item?.account?.data?.[0];
+    if (typeof b64 !== "string") continue;
+    const data = fromBase64(b64);
+    if (data.length === CONFIG_LEN && data[0] === TAG_CONFIG) {
+      try { config = decodeConfig(data); } catch {}
+    } else if (data.length === AUCTION_LEN && data[0] === TAG_AUCTION) {
+      try {
+        const a = decodeAuction(data, item.pubkey);
+        if (a.kind === "forward_launch") auctions.push(a);
+      } catch {}
+    } else if (data.length === BID_LEN && data[0] === TAG_BID) {
+      try { bids.push(decodeBid(data, item.pubkey)); } catch {}
+    } else if (data.length === CREDIT_LEN && data[0] === TAG_CREDIT) {
+      try { credits.push(decodeCredit(data, item.pubkey)); } catch {}
+    }
+  }
+  auctions.sort((a, b) => (a.id > b.id ? -1 : a.id < b.id ? 1 : 0));
+  return { config, auctions, bids, credits };
+}
+
+export interface MintInspection {
+  mint: SplMintInfo;
+  ownerAta: string | null;
+  ownerBalance: bigint;
+}
+
+export async function fetchSplMintAndBalance(
+  mintAddress: string,
+  ownerAddress: string | null,
+  rpcUrl = SOLANA_DEVNET_RPC,
+): Promise<MintInspection> {
+  decodePubkey(mintAddress); // validates syntax
+  const info = await devnetRpc<{ value: { owner: string; data: [string, string] } | null }>(
+    "getAccountInfo",
+    [mintAddress, { encoding: "base64", commitment: "confirmed" }],
+    rpcUrl,
+  );
+  if (!info?.value) {
+    throw new Error("Mint account was not found on Solana Devnet.");
+  }
+  const mint = decodeSplMint(fromBase64(info.value.data[0]), info.value.owner, mintAddress);
+  if (!ownerAddress) {
+    return { mint, ownerAta: null, ownerBalance: 0n };
+  }
+  const ata = await associatedTokenAddress(ownerAddress, mintAddress);
+  const ataInfo = await devnetRpc<{ value: { owner: string; data: [string, string] } | null }>(
+    "getAccountInfo",
+    [ata, { encoding: "base64", commitment: "confirmed" }],
+    rpcUrl,
+  );
+  if (!ataInfo?.value) {
+    return { mint, ownerAta: ata, ownerBalance: 0n };
+  }
+  const parsed = decodeSplTokenAccount(fromBase64(ataInfo.value.data[0]), ataInfo.value.owner);
+  return { mint, ownerAta: ata, ownerBalance: parsed.amount };
+}
+
+export async function getLatestDevnetBlockhash(rpcUrl = SOLANA_DEVNET_RPC): Promise<string> {
+  const res = await devnetRpc<{ value: { blockhash: string } }>(
+    "getLatestBlockhash",
+    [{ commitment: "confirmed" }],
+    rpcUrl,
+  );
+  if (!res?.value?.blockhash) throw new Error("Failed to fetch Devnet blockhash.");
+  return res.value.blockhash;
+}
+
+export async function getMinimumRentForMint(rpcUrl = SOLANA_DEVNET_RPC): Promise<bigint> {
+  const lamports = await devnetRpc<number>("getMinimumBalanceForRentExemption", [82], rpcUrl);
+  return BigInt(lamports);
+}
+
+export function devnetTxExplorerUrl(signature: string): string {
+  return `https://explorer.solana.com/tx/${encodeURIComponent(signature)}?cluster=devnet`;
+}
+
+export function devnetAddressExplorerUrl(address: string): string {
+  return `https://explorer.solana.com/address/${encodeURIComponent(address)}?cluster=devnet`;
+}
+
+// ---------------- Wallet Signing & Direct Devnet Broadcast ----------------
+
+function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function buildWalletTxAdapter(unsignedBase64: string) {
+  const bytes = fromBase64(unsignedBase64);
+  const signatures = [bytes.slice(1, 65)];
+  const messageBytes = bytes.slice(65);
+  const keyCount = messageBytes[3];
+  const publicKey = (b: Uint8Array) => ({
+    toBase58: () => encodeBase58(b),
+    toString: () => encodeBase58(b),
+    toBytes: () => b.slice(),
+    toBuffer: () => b.slice(),
+    equals: (other: unknown) => String(other) === encodeBase58(b),
+  });
+  const keys = Array.from({ length: keyCount }, (_, i) =>
+    publicKey(messageBytes.slice(4 + i * 32, 4 + (i + 1) * 32)),
+  );
+  return {
+    version: "legacy" as const,
+    signatures,
+    message: {
+      version: "legacy" as const,
+      header: {
+        numRequiredSignatures: messageBytes[0],
+        numReadonlySignedAccounts: messageBytes[1],
+        numReadonlyUnsignedAccounts: messageBytes[2],
+      },
+      staticAccountKeys: keys,
+      accountKeys: keys,
+      recentBlockhash: encodeBase58(messageBytes.slice(4 + keyCount * 32, 4 + keyCount * 32 + 32)),
+      serialize: () => messageBytes.slice(),
+    },
+    serialize: () => {
+      const out = bytes.slice();
+      out.set(signatures[0], 1);
+      return out;
+    },
+    serializeMessage: () => messageBytes.slice(),
+    addSignature: (_key: unknown, sig: Uint8Array) => {
+      signatures[0] = sig.slice();
+    },
+  };
+}
+
+function extractVerifiedSignedTx(result: any, unsignedBase64: string): Uint8Array {
+  const original = fromBase64(unsignedBase64);
+  let bytes: Uint8Array;
+  if (result instanceof Uint8Array) bytes = result;
+  else if (result?.signedTransaction instanceof Uint8Array) bytes = result.signedTransaction;
+  else if (result && typeof result.serialize === "function") bytes = Uint8Array.from(result.serialize());
+  else if (typeof result?.signature === "string") {
+    bytes = original.slice();
+    const sig = decodeBase58(result.signature);
+    if (sig.length !== 64) throw new Error("Wallet returned an invalid 64-byte signature.");
+    bytes.set(sig, 1);
+  } else {
+    throw new Error("Wallet did not return a signed transaction.");
+  }
+  if (bytes.length !== original.length || !equalBytes(bytes.slice(65), original.slice(65))) {
+    throw new Error("Wallet returned a modified transaction message. Broadcast aborted.");
+  }
+  if (bytes.slice(1, 65).every((b) => b === 0)) {
+    throw new Error("Wallet did not populate a transaction signature.");
+  }
+  return bytes;
+}
+
+export function getInjectedSolanaProvider(preferred: "Phantom" | "Solflare" | null): any {
+  if (typeof window === "undefined") return null;
+  const w = window as any;
+  const phantom = w.solana && typeof w.solana.connect === "function" ? w.solana : null;
+  const solflare = w.solflare && typeof w.solflare.connect === "function" ? w.solflare : null;
+  if (preferred === "Solflare") return solflare ?? phantom;
+  if (preferred === "Phantom") return phantom ?? solflare;
+  return phantom ?? solflare;
+}
+
+function findWalletStandard(provider: any): any | null {
+  if (typeof window === "undefined") return null;
+  const name = provider?.isPhantom ? "Phantom" : provider?.isSolflare ? "Solflare" : null;
+  if (!name) return null;
+  const found: any[] = [];
+  const register = (...wallets: any[]) => {
+    for (const w of wallets) if (w && !found.includes(w)) found.push(w);
+    return () => {};
+  };
+  try {
+    window.dispatchEvent(new CustomEvent("wallet-standard:app-ready", { detail: { register } }));
+  } catch {}
+  return found.find((w) => w.name === name) ?? null;
+}
+
+/**
+ * Signs a compiled Devnet legacy transaction with Phantom or Solflare and submits it
+ * directly to Solana Devnet RPC (never Mainnet, never CiphDocks backend).
+ */
+export async function signAndSendDevnetTx(params: {
+  instructions: SolanaInstruction[];
+  signerPubkey: string;
+  preferredWallet: "Phantom" | "Solflare" | null;
+  onStatus?: (msg: string) => void;
+  rpcUrl?: string;
+}): Promise<string> {
+  const rpcUrl = params.rpcUrl ?? SOLANA_DEVNET_RPC;
+  const provider = getInjectedSolanaProvider(params.preferredWallet);
+  if (!provider) {
+    throw new Error("No Solana wallet detected. Connect Phantom or Solflare first.");
+  }
+  const currentKey = provider.publicKey ? String(provider.publicKey) : null;
+  if (currentKey && currentKey !== params.signerPubkey) {
+    throw new Error("Connected Solana wallet account changed. Reconnect your wallet and try again.");
+  }
+
+  params.onStatus?.("Fetching Solana Devnet blockhash…");
+  const recentBlockhash = await getLatestDevnetBlockhash(rpcUrl);
+  const unsignedBase64 = compileLegacyTransaction({
+    feePayer: params.signerPubkey,
+    recentBlockhash,
+    instructions: params.instructions,
+  });
+
+  params.onStatus?.("Approve the Solana Devnet transaction in your wallet…");
+  const standard = findWalletStandard(provider);
+  const account = standard?.accounts?.find((a: any) => a.address === params.signerPubkey);
+  const signFeature = standard?.features?.["solana:signTransaction"];
+
+  let signedBytes: Uint8Array;
+  if (account && signFeature) {
+    const [out] = await signFeature.signTransaction({
+      account,
+      transaction: fromBase64(unsignedBase64),
+      chain: "solana:devnet",
+    });
+    signedBytes = extractVerifiedSignedTx(out, unsignedBase64);
+  } else if (typeof provider.signTransaction === "function") {
+    const txAdapter = buildWalletTxAdapter(unsignedBase64);
+    const signed = await provider.signTransaction(txAdapter);
+    signedBytes = extractVerifiedSignedTx(signed, unsignedBase64);
+  } else {
+    throw new Error("This Solana wallet does not support signTransaction.");
+  }
+
+  params.onStatus?.("Broadcasting signed transaction to Solana Devnet…");
+  const signature = await devnetRpc<string>(
+    "sendTransaction",
+    [toBase64(signedBytes), { encoding: "base64", preflightCommitment: "confirmed", maxRetries: 3 }],
+    rpcUrl,
+  );
+
+  params.onStatus?.("Confirming transaction on Solana Devnet…");
+  for (let i = 0; i < 30; i++) {
+    const st = await devnetRpc<{ value: Array<{ confirmationStatus?: string; err?: unknown } | null> }>(
+      "getSignatureStatuses",
+      [[signature], { searchTransactionHistory: true }],
+      rpcUrl,
+    );
+    const entry = st?.value?.[0];
+    if (entry?.err) {
+      throw new Error(`Solana Devnet transaction failed on-chain: ${JSON.stringify(entry.err)}`);
+    }
+    if (entry?.confirmationStatus === "confirmed" || entry?.confirmationStatus === "finalized") {
+      return signature;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return signature;
+}

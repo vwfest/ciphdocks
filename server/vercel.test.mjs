@@ -321,7 +321,7 @@ test("Vercel configuration builds the app and matches Render security headers", 
   const health = await request(vercel.port, "GET", "/api/health");
   assertSecurity(health);
   assert.equal(health.headers["referrer-policy"], "no-referrer");
-  assert.equal(health.headers["content-security-policy"], "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  assert.equal(health.headers["content-security-policy"], "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self' https://api.devnet.solana.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
 });
 
 test("importing the server does not listen, and Vercel does not auto-start it", () => {

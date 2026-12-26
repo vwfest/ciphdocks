@@ -115,3 +115,7 @@ input[type="text"] { padding: 0.55rem 0.65rem; border-radius: 0.5rem; border: 1p
   .swap-wallet-connect > button:first-child { flex: 1 1 100%; }
   .swap-wallet-connect select { flex: 1; }
 }
+
+.swap-execution { margin-top: 16px; display: grid; gap: 8px; }
+.swap-execution .swap-execute { width: 100%; }
+.swap-execution a { overflow-wrap: anywhere; }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChainId } from "../dex/quotes";
+import { detectFreighter } from "../dex/execution";
 import {
   TEST_NETWORK, NETWORK_LABELS, canonicalNetwork, validWalletAddress, shortAddress, displayBalance,
   type BalanceResponse, type WalletBalance,
@@ -167,8 +168,17 @@ export function useSwapBalances(chain: ChainId, onClearAmount: () => void) {
     if (address.trim()) void scan(address, net, false);
   };
 
-  const connect = async () => {
-    const provider = providers(chain);
+  const connect = async (choice?: "phantom" | "solflare") => {
+    let provider = providers(chain);
+    if (chain === "solana" && choice) {
+      const w = window as unknown as { phantom?: { solana?: AnyProvider }; solflare?: AnyProvider };
+      const selected = choice === "phantom" ? w.phantom?.solana : w.solflare;
+      provider = selected && typeof selected.connect === "function" ? selected : null;
+    }
+    if (chain === "stellar" && !provider) {
+      provider = await detectFreighter();
+      if (context.current.chain !== chain) return;
+    }
     if (!provider) {
       setHint("No " + WALLET_NAMES[chain] + " wallet extension detected. Paste your public address below to scan balances without an extension.");
       inputRef.current?.focus();
@@ -272,7 +282,7 @@ export function useSwapBalances(chain: ChainId, onClearAmount: () => void) {
 
   return {
     chain, network, address, data: currentData, visibleBalances, showUnverified, loading, connecting,
-    error, hint, connected: connected !== null, inputRef,
+    error, hint, connected: connected !== null, provider: connected, inputRef,
     scan: () => void scan(address, network, showUnverified),
     setAddress, setNetwork, connect, clear, toggleUnverified,
   };
@@ -301,6 +311,12 @@ export function SwapWalletBalances({ wallet, selectedKey, onPick }: {
         <button type="button" className="btn primary" onClick={() => void wallet.connect()} disabled={wallet.connecting}>
           {wallet.connecting ? "Connecting…" : "Connect " + chainName + " Wallet"}
         </button>
+        {chain === "solana" && !wallet.connected && (
+          <>
+            <button type="button" className="btn subtle" disabled={wallet.connecting} onClick={() => void wallet.connect("phantom")}>Phantom</button>
+            <button type="button" className="btn subtle" disabled={wallet.connecting} onClick={() => void wallet.connect("solflare")}>Solflare</button>
+          </>
+        )}
         <select aria-label="Balance network" value={wallet.network} onChange={(e) => wallet.setNetwork(e.target.value)} disabled={wallet.connecting}>
           <option value="mainnet">Mainnet</option>
           <option value={TEST_NETWORK[chain]}>{NETWORK_LABELS[canonicalNetwork(chain, TEST_NETWORK[chain])]}</option>

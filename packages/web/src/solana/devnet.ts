@@ -23,6 +23,9 @@ export const SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
 export const SPL_TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 export const ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
+export const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
+export const SYSVAR_CLOCK_PUBKEY = "SysvarC1ock11111111111111111111111111111111";
+export const DEFAULT_CLIFF_SUBMISSION_BUFFER_SECS = 120n;
 
 export const MAX_BIDDERS = 64;
 export const CANCEL_GRACE_SECS = 86_400n;
@@ -41,6 +44,7 @@ export const ONE_YEAR_CLIFF_SECS = 365n * 24n * 60n * 60n;
 /** Fixed-point scale for Auction.clearingPrice (USDC base units per launch-token base unit * PRICE_SCALE). */
 export const PRICE_SCALE = 1_000_000_000n;
 export const ERROR_FREEZE_AUTHORITY_NOT_REVOKED = 53;
+export const ERROR_FULL_SUPPLY_NOT_LOCKED = 54;
 
 export const TAG_CONFIG = 1;
 export const TAG_AUCTION = 2;
@@ -412,32 +416,185 @@ export function parseDecimalToBaseUnits(input: string, decimals: number): bigint
 }
 
 export function formatBaseUnits(amount: bigint, decimals: number, maxFrac = decimals): string {
-  if (amount < 0n) return "-" + formatBaseUnits(-amount, decimals, maxFrac);
+  if (!Number.isInteger(decimals) || decimals < 0) {
+    throw new RangeError("Token decimals must be a non-negative integer.");
+  }
+  const safeMaxFrac = Number.isInteger(maxFrac) ? Math.max(0, maxFrac) : decimals;
+  if (amount < 0n) return "-" + formatBaseUnits(-amount, decimals, safeMaxFrac);
   if (decimals === 0) return addCommas(amount.toString());
   const scale = 10n ** BigInt(decimals);
   const whole = amount / scale;
   const rem = amount % scale;
-  if (rem === 0n || maxFrac === 0) return addCommas(whole.toString());
+  if (rem === 0n || safeMaxFrac === 0) return addCommas(whole.toString());
   const fracFull = rem.toString().padStart(decimals, "0");
-  const clipped = fracFull.slice(0, Math.min(decimals, maxFrac)).replace(/0+$/, "");
+  const clipped = fracFull.slice(0, Math.min(decimals, safeMaxFrac)).replace(/0+$/, "");
   return clipped ? `${addCommas(whole.toString())}.${clipped}` : addCommas(whole.toString());
 }
 
 /**
  * Format fixed-point `Auction.clearingPrice` (scaled by `PRICE_SCALE = 1e9`) as USDC per whole launch token.
- * Formula: USDC_per_token = clearingPrice * 10^(launchDecimals - 6) / PRICE_SCALE.
+ * Exact BigInt formula: USDC_per_token = clearingPrice * 10^launchDecimals / 10^15.
+ * Supports 0..=18 launch token decimals and arbitrary u64/BigInt values with zero overflow and
+ * zero truncation-to-zero for non-zero prices.
  */
 export function formatClearingPriceUsdc(clearingPriceScaled: bigint, launchDecimals = 6): string {
+  if (!Number.isInteger(launchDecimals) || launchDecimals < 0 || launchDecimals > 18) {
+    throw new RangeError("Launch token decimals must be an integer between 0 and 18.");
+  }
   if (clearingPriceScaled <= 0n) return "0";
-  // Represent with 9 decimal digits of precision in whole-token USDC terms:
-  // scaledUsdcPerWholeToken = clearingPriceScaled * 10^launchDecimals / 10^6
-  const num = clearingPriceScaled * 10n ** BigInt(launchDecimals);
-  const usdcScaled9 = num / 1_000_000n; // 9 fractional digits (from PRICE_SCALE = 1e9)
-  return formatBaseUnits(usdcScaled9, 9);
+  const totalFracDigits = 9 + SOLANA_DEVNET_USDC_DECIMALS; // 15
+  if (launchDecimals < totalFracDigits) {
+    return formatBaseUnits(clearingPriceScaled, totalFracDigits - launchDecimals);
+  }
+  const scaledWhole = clearingPriceScaled * 10n ** BigInt(launchDecimals - totalFracDigits);
+  return formatBaseUnits(scaledWhole, 0);
 }
 
 function addCommas(intStr: string): string {
   return intStr.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+
+export interface SolanaProgramErrorInfo {
+  code: number;
+  name: string;
+  message: string;
+}
+
+/**
+ * Complete 1-to-1 map of on-chain program error codes (Custom(1)..Custom(54)) matching
+ * `packages/contracts-solana/src/error.rs`.
+ */
+export const SOLANA_PROGRAM_ERRORS: Readonly<Record<number, SolanaProgramErrorInfo>> = {
+  1: { code: 1, name: "InvalidInstruction", message: "Invalid or malformed instruction data." },
+  2: { code: 2, name: "NotSigner", message: "Required wallet signature is missing." },
+  3: { code: 3, name: "NotWritable", message: "A required account was not marked writable." },
+  4: { code: 4, name: "InvalidPda", message: "Derived program account (PDA) address does not match expected seeds." },
+  5: { code: 5, name: "WrongOwner", message: "Account is not owned by the expected program." },
+  6: { code: 6, name: "InvalidMint", message: "Token mint is invalid, uninitialized, has zero supply, or conflicts with USDC." },
+  7: { code: 7, name: "InvalidTokenProgram", message: "Only classic SPL Token is accepted; Token-2022 mints and accounts are rejected." },
+  8: { code: 8, name: "InvalidTokenAccount", message: "Token account is invalid, uninitialized, or belongs to the wrong owner." },
+  9: { code: 9, name: "Paused", message: "Protocol creation is currently paused by the pause authority." },
+  10: { code: 10, name: "InvalidAmount", message: "Amount must be greater than zero and within valid supply bounds." },
+  11: { code: 11, name: "InvalidDeadlines", message: "Commit deadline must be in the future and reveal deadline must be after commit." },
+  12: { code: 12, name: "AuctionNotFound", message: "Auction account was not found or does not match the requested auction ID." },
+  13: { code: 13, name: "BidNotFound", message: "Bid account was not found for this auction and bidder." },
+  14: { code: 14, name: "WrongStatus", message: "Auction is not in the required status for this action." },
+  15: { code: 15, name: "CommitClosed", message: "The sealed-bid commit window has already closed." },
+  16: { code: 16, name: "RevealNotOpen", message: "The reveal window has not opened yet; wait until the commit deadline passes." },
+  17: { code: 17, name: "RevealClosed", message: "The reveal window has already closed." },
+  18: { code: 18, name: "ClearTooEarly", message: "Auction cannot be cleared until the reveal deadline has passed." },
+  19: { code: 19, name: "CancelTooEarly", message: "Emergency cancel is only available after the 24-hour post-reveal grace period." },
+  20: { code: 20, name: "AlreadyBid", message: "This wallet has already committed a bid to this auction." },
+  21: { code: 21, name: "AlreadyRevealed", message: "This bid has already been revealed." },
+  22: { code: 22, name: "TooManyBidders", message: "Auction has reached the maximum of 64 bidders." },
+  23: { code: 23, name: "EmptyCommitment", message: "Sealed-bid commitment hash cannot be all zeros." },
+  24: { code: 24, name: "NonCanonicalField", message: "Bid salt or commitment is not a canonical BN254 scalar field element." },
+  25: { code: 25, name: "CommitmentMismatch", message: "Revealed bid amount and salt do not match your on-chain Poseidon commitment." },
+  26: { code: 26, name: "InvalidReveal", message: "Revealed bid amount is zero or exceeds the auction maximum budget." },
+  27: { code: 27, name: "NothingToClaim", message: "There is no remaining claimable balance for this account." },
+  28: { code: 28, name: "Overflow", message: "Arithmetic overflow detected during on-chain calculation." },
+  29: { code: 29, name: "AlreadyInitialized", message: "This program account has already been initialized." },
+  30: { code: 30, name: "NotInitialized", message: "Program config account is not initialized yet." },
+  31: { code: 31, name: "Unauthorized", message: "Connected wallet is not authorized to perform this action." },
+  32: { code: 32, name: "AccountAlreadyInUse", message: "Target PDA account already exists on-chain." },
+  33: { code: 33, name: "InvalidCaps", message: "Spend cap must be greater than zero and within allowed limits." },
+  34: { code: 34, name: "PerCallCapExceeded", message: "Requested spend exceeds the agent's per-call cap." },
+  35: { code: 35, name: "DailyCapExceeded", message: "Requested spend exceeds the agent's rolling 24-hour cap." },
+  36: { code: 36, name: "InvalidNonce", message: "Agent spend nonce does not match the expected sequential nonce." },
+  37: { code: 37, name: "InvalidKey", message: "Public key cannot be the all-zero address." },
+  38: { code: 38, name: "PqPolicyMismatch", message: "Post-quantum policy hash does not match the configured agent policy." },
+  39: { code: 39, name: "BalanceDeltaMismatch", message: "Token transfer balance delta did not match (fee-on-transfer tokens are rejected)." },
+  40: { code: 40, name: "InvalidAccountData", message: "Account data failed on-chain integrity or schema validation." },
+  41: { code: 41, name: "MissingAccount", message: "Required account was missing from the instruction account list." },
+  42: { code: 42, name: "InvalidSystemProgram", message: "Invalid Solana System Program account provided." },
+  43: { code: 43, name: "NotSettled", message: "Auction must be cleared or cancelled before settling and claiming." },
+  44: { code: 44, name: "InsufficientFunds", message: "Wallet or escrow token account does not hold enough tokens for this transfer." },
+  45: { code: 45, name: "CreatorSelfBidForbidden", message: "Launch creator cannot bid on their own auction. Use a separate bidder wallet." },
+  46: { code: 46, name: "CliffNotReached", message: "Treasury vault is still locked before its 365-day cliff timestamp." },
+  47: { code: 47, name: "InvalidCliff", message: "Treasury cliff timestamp is invalid." },
+  48: { code: 48, name: "EpochCapExceeded", message: "Requested agent spend exceeds the fixed-epoch spend cap for this treasury." },
+  49: { code: 49, name: "FairLaunchShareTooLow", message: "Fair-launch policy requires at least 20% (2000 bps) of total mint supply in the auction." },
+  50: { code: 50, name: "InvalidEpochDuration", message: "Treasury epoch duration must be greater than zero seconds." },
+  51: { code: 51, name: "MintAuthorityNotRevoked", message: "Launch token mint authority is still active. Revoke mint authority before launching." },
+  52: { code: 52, name: "CliffTooShort", message: "Treasury cliff must be at least 365 days (31,536,000 seconds) from now." },
+  53: { code: 53, name: "FreezeAuthorityNotRevoked", message: "Launch token freeze authority is still active. Revoke freeze authority before launching." },
+  54: { code: 54, name: "FullSupplyNotLocked", message: "Atomic fair launch requires 100% of non-auction supply to be locked in the treasury vault (sale supply + locked amount must equal total mint supply)." },
+};
+
+export function parseSolanaCustomErrorCode(input: unknown): number | null {
+  if (typeof input === "number" && Number.isInteger(input) && input > 0) return input;
+  const text =
+    typeof input === "string"
+      ? input
+      : input && typeof input === "object" && "message" in input && typeof (input as any).message === "string"
+        ? (input as any).message
+        : JSON.stringify(input ?? "");
+  if (!text) return null;
+  // Match {"Custom":53} or "Custom": 53
+  const jsonMatch = text.match(/"Custom"\s*:\s*(\d+)/);
+  if (jsonMatch) return Number.parseInt(jsonMatch[1], 10);
+  // Match Custom(53)
+  const parensMatch = text.match(/Custom\((\d+)\)/);
+  if (parensMatch) return Number.parseInt(parensMatch[1], 10);
+  // Match Solana runtime log: custom program error: 0x35
+  const hexMatch = text.match(/custom program error:\s*0x([0-9a-fA-F]+)/i);
+  if (hexMatch) return Number.parseInt(hexMatch[1], 16);
+  return null;
+}
+
+export function formatSolanaProgramError(input: unknown): string {
+  const code = parseSolanaCustomErrorCode(input);
+  if (code !== null) {
+    const info = SOLANA_PROGRAM_ERRORS[code];
+    if (info) {
+      return `${info.name} (Custom(${info.code})): ${info.message}`;
+    }
+    return `On-chain program error Custom(${code}).`;
+  }
+  const msg =
+    typeof input === "string"
+      ? input
+      : input && typeof input === "object" && "message" in input && typeof (input as any).message === "string"
+        ? (input as any).message
+        : String(input ?? "Solana transaction failed.");
+  return msg;
+}
+
+export interface TreasuryStatusCopy {
+  state: "missing" | "locked_pre_cliff" | "post_cliff_capped";
+  badgeLabel: string;
+  badgeTone: "ok" | "warn";
+  summary: string;
+}
+
+export function describeTreasuryStatus(
+  treasury: OnChainTreasuryVault | null,
+  nowSec: bigint,
+): TreasuryStatusCopy {
+  if (!treasury) {
+    return {
+      state: "missing",
+      badgeLabel: "No On-Chain Treasury Lock",
+      badgeTone: "warn",
+      summary:
+        "No on-chain TreasuryVault PDA exists for this launch yet. Legacy two-step launches without a funded treasury lock do not hold locked dev/agent tokens.",
+    };
+  }
+  if (treasury.cliffTs > nowSec) {
+    return {
+      state: "locked_pre_cliff",
+      badgeLabel: "0% Team TGE Unlock",
+      badgeTone: "ok",
+      summary: "Treasury tokens are locked in a keyless PDA until the 365-day hard cliff.",
+    };
+  }
+  return {
+    state: "post_cliff_capped",
+    badgeLabel: "Cliff Reached · Spend-Capped",
+    badgeTone: "ok",
+    summary: "Hard cliff has passed; AI-agent spending remains bounded by the on-chain fixed-epoch cap.",
+  };
 }
 
 export function validateDeadlines(
@@ -492,6 +649,38 @@ export function parseCliffDays(input: string): bigint {
     throw new Error("Cliff duration exceeds i64::MAX.");
   }
   return days;
+}
+
+
+/**
+ * Compute a safe on-chain `cliffTs` for transaction submission so a default 365-day cliff
+ * never fails with Custom(52) CliffTooShort due to review-to-signing delay or clock skew.
+ * Always keeps the on-chain 365-day floor unchanged:
+ *   baseNow = max(localNowSec, chainNowSec ?? 0n)
+ *   cliffTs = baseNow + cliffDays * 86_400n + bufferSecs
+ */
+export function computeSubmissionCliffTs(
+  cliffDays: bigint,
+  localNowSec: bigint,
+  chainNowSec?: bigint | null,
+  bufferSecs = DEFAULT_CLIFF_SUBMISSION_BUFFER_SECS,
+): bigint {
+  if (cliffDays <= 0n) {
+    throw new Error("Cliff days must be greater than zero.");
+  }
+  if (localNowSec < 0n) {
+    throw new Error("Local unix timestamp cannot be negative.");
+  }
+  if (bufferSecs < 0n) {
+    throw new Error("Cliff submission buffer cannot be negative.");
+  }
+  const chainBase = chainNowSec !== undefined && chainNowSec !== null && chainNowSec > 0n ? chainNowSec : 0n;
+  const baseNow = chainBase > localNowSec ? chainBase : localNowSec;
+  const cliffTs = baseNow + cliffDays * 86_400n + bufferSecs;
+  if (cliffTs > I64_MAX) {
+    throw new Error("Computed cliff timestamp exceeds i64::MAX.");
+  }
+  return cliffTs;
 }
 
 export function isNonZeroSolanaAddress(address: string): boolean {
@@ -1262,6 +1451,109 @@ export async function buildCreateTreasuryVaultIx(params: {
   };
 }
 
+
+/**
+ * Instruction tag 21: CreateFairLaunchAtomic.
+ * Atomically creates the ForwardLaunch Auction PDA + escrows AND the 365-day 0% TGE keyless
+ * TreasuryVault PDA + vault in a single instruction, locking 100% of non-auction supply
+ * (saleSupply + lockedAmount == totalMintSupply).
+ */
+
+/**
+ * ComputeBudgetProgram::SetComputeUnitLimit (instruction tag 2 + u32le units).
+ * Used with CreateFairLaunchAtomic to provide safe headroom above Solana's 200k default CU budget.
+ */
+export function buildSetComputeUnitLimitIx(units: number): SolanaInstruction {
+  if (!Number.isInteger(units) || units <= 0 || units > 1_400_000) {
+    throw new RangeError("Compute unit limit must be an integer between 1 and 1,400,000.");
+  }
+  return {
+    programId: COMPUTE_BUDGET_PROGRAM_ID,
+    keys: [],
+    data: concatBytes([new Uint8Array([2]), u32le(units)]),
+  };
+}
+
+export async function buildCreateFairLaunchAtomicIx(params: {
+  seller: string;
+  auctionId: bigint;
+  launchMint: string;
+  sellerLaunchAta: string;
+  saleSupply: bigint;
+  maxBudget: bigint;
+  commitDeadline: bigint;
+  revealDeadline: bigint;
+  lockedAmount: bigint;
+  cliffTs: bigint;
+  agentSpender: string;
+  epochDurationSecs: bigint;
+  epochSpendCap: bigint;
+  programId?: string;
+}): Promise<SolanaInstruction> {
+  const programId = params.programId ?? SOLANA_DEVNET_PROGRAM_ID;
+  if (params.launchMint === SOLANA_DEVNET_USDC_MINT) {
+    throw new Error("Launch token mint cannot be Devnet USDC.");
+  }
+  if (params.saleSupply <= 0n || params.saleSupply > U64_MAX) {
+    throw new Error("saleSupply must be within 1..=u64::MAX.");
+  }
+  if (params.maxBudget <= 0n || params.maxBudget > U64_MAX) {
+    throw new Error("maxBudget must be within 1..=u64::MAX.");
+  }
+  if (params.lockedAmount <= 0n || params.lockedAmount > U64_MAX) {
+    throw new Error("lockedAmount must be within 1..=u64::MAX.");
+  }
+  if (params.cliffTs < 0n || params.cliffTs > I64_MAX) {
+    throw new Error("cliffTs must be within 0..=i64::MAX.");
+  }
+  if (!isNonZeroSolanaAddress(params.agentSpender)) {
+    throw new Error("agentSpender must be a valid non-zero 32-byte Solana pubkey.");
+  }
+  if (params.epochDurationSecs <= 0n || params.epochDurationSecs > I64_MAX) {
+    throw new Error("epochDurationSecs must be within 1..=i64::MAX.");
+  }
+  if (params.epochSpendCap <= 0n || params.epochSpendCap > U64_MAX) {
+    throw new Error("epochSpendCap must be within 1..=u64::MAX.");
+  }
+  const [[config], [auction], [vault], [launchVault], [treasury], [treasuryVault]] = await Promise.all([
+    configPda(programId),
+    auctionPda(params.auctionId, programId),
+    vaultPda(params.auctionId, programId),
+    launchVaultPda(params.auctionId, programId),
+    treasuryPda(params.auctionId, params.launchMint, programId),
+    treasuryVaultPda(params.auctionId, params.launchMint, programId),
+  ]);
+  return {
+    programId,
+    keys: [
+      { pubkey: params.seller, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: true },
+      { pubkey: auction, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: launchVault, isSigner: false, isWritable: true },
+      { pubkey: treasury, isSigner: false, isWritable: true },
+      { pubkey: treasuryVault, isSigner: false, isWritable: true },
+      { pubkey: params.sellerLaunchAta, isSigner: false, isWritable: true },
+      { pubkey: params.launchMint, isSigner: false, isWritable: false },
+      { pubkey: SOLANA_DEVNET_USDC_MINT, isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes([
+      new Uint8Array([21]),
+      u64le(params.saleSupply),
+      u64le(params.maxBudget),
+      i64le(params.commitDeadline),
+      i64le(params.revealDeadline),
+      u64le(params.lockedAmount),
+      i64le(params.cliffTs),
+      decodePubkey(params.agentSpender),
+      i64le(params.epochDurationSecs),
+      u64le(params.epochSpendCap),
+    ]),
+  };
+}
+
 export async function buildTreasuryAgentSpendIx(params: {
   agentSpender: string;
   auctionId: bigint;
@@ -1669,6 +1961,31 @@ export async function fetchSplMintAndBalance(
   }
   const parsed = decodeSplTokenAccount(fromBase64(ataInfo.value.data[0]), ataInfo.value.owner);
   return { mint, ownerAta: ata, ownerBalance: parsed.amount };
+}
+
+
+/**
+ * Fetch Solana Devnet SysvarClock unix_timestamp (i64 LE at byte offset 32).
+ * Returns null safely if RPC is unreachable or account data is unavailable.
+ */
+export async function fetchDevnetClockUnixTs(
+  rpcUrl = SOLANA_DEVNET_RPC,
+): Promise<bigint | null> {
+  try {
+    const info = await devnetRpc<{ value: { data: [string, string] } | null }>(
+      "getAccountInfo",
+      [SYSVAR_CLOCK_PUBKEY, { encoding: "base64", commitment: "confirmed" }],
+      rpcUrl,
+    );
+    const b64 = info?.value?.data?.[0];
+    if (typeof b64 !== "string") return null;
+    const raw = fromBase64(b64);
+    if (raw.length < 40) return null;
+    const ts = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigInt64(32, true);
+    return ts > 0n ? ts : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function getLatestDevnetBlockhash(rpcUrl = SOLANA_DEVNET_RPC): Promise<string> {

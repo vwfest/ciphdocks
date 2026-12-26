@@ -1,3 +1,4 @@
+import * as S from "../packages/web/src/solana/devnet.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -970,4 +971,253 @@ test("decodeSplMint parses freezeAuthority and freezeAuthorityRevoked accurately
   const infoActive = decodeSplMint(active, SPL_TOKEN_PROGRAM_ID, "MintActiveFreeze");
   assert.equal(infoActive.freezeAuthorityRevoked, false);
   assert.equal(infoActive.freezeAuthority, encodeBase58(new Uint8Array(32).fill(7)));
+});
+
+test("buildCreateFairLaunchAtomicIx encodes tag 21 (97 bytes, 12 accounts) and enforces input guards", async () => {
+  const seller = "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33";
+  const agent = "8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm";
+  const launchMint = "So11111111111111111111111111111111111111112";
+  const sellerAta = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+  const ix = await S.buildCreateFairLaunchAtomicIx({
+    seller,
+    auctionId: 7n,
+    launchMint,
+    sellerLaunchAta: sellerAta,
+    saleSupply: 300_000_000_000n,
+    maxBudget: 50_000_000n,
+    commitDeadline: 1_800_000_000n,
+    revealDeadline: 1_800_003_600n,
+    lockedAmount: 700_000_000_000n,
+    cliffTs: 1_831_536_000n,
+    agentSpender: agent,
+    epochDurationSecs: 86_400n,
+    epochSpendCap: 10_000_000_000n,
+  });
+
+  assert.equal(ix.programId, S.SOLANA_DEVNET_PROGRAM_ID);
+  assert.equal(ix.keys.length, 12);
+  assert.equal(ix.keys[0].pubkey, seller);
+  assert.equal(ix.keys[0].isSigner, true);
+  assert.equal(ix.keys[0].isWritable, true);
+  assert.equal(ix.keys[8].pubkey, launchMint);
+  assert.equal(ix.keys[9].pubkey, S.SOLANA_DEVNET_USDC_MINT);
+  assert.equal(ix.keys[10].pubkey, S.SPL_TOKEN_PROGRAM_ID);
+  assert.equal(ix.keys[11].pubkey, S.SYSTEM_PROGRAM_ID);
+  assert.equal(ix.data.length, 97);
+  assert.equal(ix.data[0], 21);
+
+  const dv = new DataView(ix.data.buffer, ix.data.byteOffset, ix.data.byteLength);
+  assert.equal(dv.getBigUint64(1, true), 300_000_000_000n);
+  assert.equal(dv.getBigUint64(9, true), 50_000_000n);
+  assert.equal(dv.getBigInt64(17, true), 1_800_000_000n);
+  assert.equal(dv.getBigInt64(25, true), 1_800_003_600n);
+  assert.equal(dv.getBigUint64(33, true), 700_000_000_000n);
+  assert.equal(dv.getBigInt64(41, true), 1_831_536_000n);
+  assert.equal(S.encodeBase58(ix.data.subarray(49, 81)), agent);
+  assert.equal(dv.getBigInt64(81, true), 86_400n);
+  assert.equal(dv.getBigUint64(89, true), 10_000_000_000n);
+
+  // Rejects USDC as launch mint, zero lockedAmount, and zero agentSpender
+  await assert.rejects(
+    () =>
+      S.buildCreateFairLaunchAtomicIx({
+        seller,
+        auctionId: 7n,
+        launchMint: S.SOLANA_DEVNET_USDC_MINT,
+        sellerLaunchAta: sellerAta,
+        saleSupply: 300_000n,
+        maxBudget: 1_000_000n,
+        commitDeadline: 1_800_000_000n,
+        revealDeadline: 1_800_003_600n,
+        lockedAmount: 700_000n,
+        cliffTs: 1_831_536_000n,
+        agentSpender: agent,
+        epochDurationSecs: 86_400n,
+        epochSpendCap: 10_000n,
+      }),
+    /Devnet USDC/,
+  );
+  await assert.rejects(
+    () =>
+      S.buildCreateFairLaunchAtomicIx({
+        seller,
+        auctionId: 7n,
+        launchMint,
+        sellerLaunchAta: sellerAta,
+        saleSupply: 300_000n,
+        maxBudget: 1_000_000n,
+        commitDeadline: 1_800_000_000n,
+        revealDeadline: 1_800_003_600n,
+        lockedAmount: 0n,
+        cliffTs: 1_831_536_000n,
+        agentSpender: agent,
+        epochDurationSecs: 86_400n,
+        epochSpendCap: 10_000n,
+      }),
+    /lockedAmount/,
+  );
+  await assert.rejects(
+    () =>
+      S.buildCreateFairLaunchAtomicIx({
+        seller,
+        auctionId: 7n,
+        launchMint,
+        sellerLaunchAta: sellerAta,
+        saleSupply: 300_000n,
+        maxBudget: 1_000_000n,
+        commitDeadline: 1_800_000_000n,
+        revealDeadline: 1_800_003_600n,
+        lockedAmount: 700_000n,
+        cliffTs: 1_831_536_000n,
+        agentSpender: S.ZERO_PUBKEY_BASE58,
+        epochDurationSecs: 86_400n,
+        epochSpendCap: 10_000n,
+      }),
+    /agentSpender/,
+  );
+
+  // ComputeBudget helper
+  const cuIx = S.buildSetComputeUnitLimitIx(300_000);
+  assert.equal(cuIx.programId, S.COMPUTE_BUDGET_PROGRAM_ID);
+  assert.equal(cuIx.keys.length, 0);
+  assert.equal(cuIx.data.length, 5);
+  assert.equal(cuIx.data[0], 2);
+  assert.equal(new DataView(cuIx.data.buffer).getUint32(1, true), 300_000);
+  assert.throws(() => S.buildSetComputeUnitLimitIx(0), RangeError);
+  assert.throws(() => S.buildSetComputeUnitLimitIx(1_500_000), RangeError);
+});
+
+test("formatClearingPriceUsdc handles 0..18 decimals and extreme u64 values with zero overflow or zero-truncation", () => {
+  // Zero price
+  for (let dec = 0; dec <= 18; dec++) {
+    assert.equal(S.formatClearingPriceUsdc(0n, dec), "0");
+  }
+
+  // Non-zero tiny price (1n) must NEVER truncate to "0" across 0..18 decimals
+  assert.equal(S.formatClearingPriceUsdc(1n, 0), "0.000000000000001");
+  assert.equal(S.formatClearingPriceUsdc(1n, 5), "0.0000000001");
+  assert.equal(S.formatClearingPriceUsdc(1n, 6), "0.000000001");
+  assert.equal(S.formatClearingPriceUsdc(1n, 9), "0.000001");
+  assert.equal(S.formatClearingPriceUsdc(1n, 15), "1");
+  assert.equal(S.formatClearingPriceUsdc(1n, 18), "1,000");
+  for (let dec = 0; dec <= 18; dec++) {
+    assert.notEqual(S.formatClearingPriceUsdc(1n, dec), "0", "non-zero price truncated to 0 at decimals=" + dec);
+  }
+
+  // Standard 6-decimal and 9-decimal prices
+  assert.equal(S.formatClearingPriceUsdc(1_000_000_000n, 6), "1");
+  assert.equal(S.formatClearingPriceUsdc(1_250_000_000n, 6), "1.25");
+  assert.equal(S.formatClearingPriceUsdc(1_000_000_000n, 9), "1,000");
+
+  // Extreme u64::MAX values across 0, 6, 9, 15, 18 decimals (zero overflow)
+  assert.equal(S.formatClearingPriceUsdc(S.U64_MAX, 0), "18,446.744073709551615");
+  assert.equal(S.formatClearingPriceUsdc(S.U64_MAX, 6), "18,446,744,073.709551615");
+  assert.equal(S.formatClearingPriceUsdc(S.U64_MAX, 9), "18,446,744,073,709.551615");
+  assert.equal(S.formatClearingPriceUsdc(S.U64_MAX, 15), "18,446,744,073,709,551,615");
+  assert.equal(S.formatClearingPriceUsdc(S.U64_MAX, 18), "18,446,744,073,709,551,615,000");
+
+  // Out-of-range / invalid decimals rejected cleanly
+  assert.throws(() => S.formatClearingPriceUsdc(1n, -1), RangeError);
+  assert.throws(() => S.formatClearingPriceUsdc(1n, 19), RangeError);
+  assert.throws(() => S.formatClearingPriceUsdc(1n, 1.5), RangeError);
+  assert.throws(() => S.formatClearingPriceUsdc(1n, Number.NaN), RangeError);
+  assert.throws(() => S.formatBaseUnits(1n, -1), RangeError);
+});
+
+test("SOLANA_PROGRAM_ERRORS matches error.rs 1-to-1 for Custom(1)..Custom(54) and formats plain-English copy", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const errRs = fs.readFileSync(
+    path.resolve(process.cwd(), "packages/contracts-solana/src/error.rs"),
+    "utf8",
+  );
+  const matches = [...errRs.matchAll(/^\s+([A-Z][A-Za-z0-9]+)\s*=\s*(\d+),$/gm)];
+  assert.equal(matches.length, 54, "Expected 54 error variants in error.rs");
+  assert.equal(Object.keys(S.SOLANA_PROGRAM_ERRORS).length, 54);
+
+  for (const [, variant, codeStr] of matches) {
+    const code = Number(codeStr);
+    const entry = S.SOLANA_PROGRAM_ERRORS[code];
+    assert.ok(entry, "Missing TS error entry for Custom(" + code + ") " + variant);
+    assert.equal(entry.code, code);
+    assert.equal(entry.name, variant);
+    assert.ok(entry.message.length >= 15, "Plain-English copy too short for Custom(" + code + ")");
+  }
+
+  // Specific parsing tests for JSON, decimal, and hex Solana error formats
+  assert.equal(S.parseSolanaCustomErrorCode('{"InstructionError":[0,{"Custom":53}]}'), 53);
+  assert.equal(S.parseSolanaCustomErrorCode("Transaction failed: custom program error: 0x35"), 53);
+  assert.equal(S.parseSolanaCustomErrorCode("Custom(54) FullSupplyNotLocked"), 54);
+  assert.equal(S.parseSolanaCustomErrorCode("custom program error: 0x36"), 54);
+
+  const formatted53 = S.formatSolanaProgramError('{"InstructionError":[0,{"Custom":53}]}');
+  assert.match(formatted53, /FreezeAuthorityNotRevoked/);
+  assert.match(formatted53, /Custom\(53\)/);
+  assert.match(formatted53, /freeze authority/i);
+
+  const formatted54 = S.formatSolanaProgramError("custom program error: 0x36");
+  assert.match(formatted54, /FullSupplyNotLocked/);
+  assert.match(formatted54, /Custom\(54\)/);
+  assert.match(formatted54, /100% of non-auction supply/i);
+});
+
+test("describeTreasuryStatus returns clean plain-English copy for missing, locked, and post-cliff treasuries", () => {
+  const missing = S.describeTreasuryStatus(null, 1_800_000_000n);
+  assert.equal(missing.state, "missing");
+  assert.equal(missing.badgeTone, "warn");
+  assert.equal(missing.badgeLabel, "No On-Chain Treasury Lock");
+  assert.match(missing.summary, /No on-chain TreasuryVault PDA exists/i);
+
+  const fakeTreasury = {
+    address: "8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm",
+    auctionId: 1n,
+    mint: "So11111111111111111111111111111111111111112",
+    ownerAuthority: "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+    agentSpender: "9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33",
+    lockedAmount: 700_000n,
+    cliffTs: 1_900_000_000n,
+    createdAt: 1_800_000_000n,
+    epochDurationSecs: 86_400n,
+    epochSpendCap: 10_000n,
+    currentEpochIndex: 0n,
+    currentEpochSpent: 0n,
+    totalSpent: 0n,
+    bump: 255,
+    vaultBump: 254,
+  };
+  const locked = S.describeTreasuryStatus(fakeTreasury, 1_850_000_000n);
+  assert.equal(locked.state, "locked_pre_cliff");
+  assert.equal(locked.badgeTone, "ok");
+
+  const postCliff = S.describeTreasuryStatus(fakeTreasury, 1_900_000_000n);
+  assert.equal(postCliff.state, "post_cliff_capped");
+  assert.equal(postCliff.badgeTone, "ok");
+});
+
+test("computeSubmissionCliffTs uses max(localNow, chainNow) + buffer so 365d launches survive signing delay", () => {
+  const localNow = 1_800_000_000n;
+
+  // 1. Default 365-day launch with null chainNow falls back to localNow + 120s buffer
+  const fallback = S.computeSubmissionCliffTs(365n, localNow, null);
+  assert.equal(fallback, localNow + S.MIN_TREASURY_CLIFF_SECS + 120n);
+  // Even after a 90s wallet-signing delay, cliffTs >= executionNow + MIN_TREASURY_CLIFF_SECS
+  assert.ok(fallback >= localNow + 90n + S.MIN_TREASURY_CLIFF_SECS);
+
+  // 2. Faster Devnet chain clock (ahead by 45s) dominates localNow
+  const fasterChain = localNow + 45n;
+  const fromChain = S.computeSubmissionCliffTs(365n, localNow, fasterChain);
+  assert.equal(fromChain, fasterChain + S.MIN_TREASURY_CLIFF_SECS + 120n);
+  assert.ok(fromChain >= fasterChain + 120n + S.MIN_TREASURY_CLIFF_SECS);
+
+  // 3. Slower Devnet chain clock (behind by 30s) uses localNow
+  const slowerChain = localNow - 30n;
+  const fromLocal = S.computeSubmissionCliffTs(365n, localNow, slowerChain);
+  assert.equal(fromLocal, localNow + S.MIN_TREASURY_CLIFF_SECS + 120n);
+
+  // 4. Undefined chainNow and custom buffer work cleanly; invalid inputs throw
+  assert.equal(S.computeSubmissionCliffTs(730n, localNow, undefined, 300n), localNow + 730n * 86_400n + 300n);
+  assert.throws(() => S.computeSubmissionCliffTs(0n, localNow, null), /greater than zero/);
+  assert.throws(() => S.computeSubmissionCliffTs(365n, -1n, null), /negative/);
+  assert.throws(() => S.computeSubmissionCliffTs(365n, localNow, null, -5n), /negative/);
 });

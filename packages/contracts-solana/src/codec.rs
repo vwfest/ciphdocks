@@ -541,6 +541,19 @@ pub enum Instruction {
     WithdrawTreasury { auction_id: u64, amount: u64 },
     /// owner_authority(s), treasury(w)
     UpdateTreasuryAgent { auction_id: u64, new_agent_spender: Pubkey, new_epoch_spend_cap: u64 },
+    /// seller(s,w), config(w), auction(w), vault(w), launch_vault(w), treasury(w), treasury_vault(w),
+    /// seller_launch_ata(w), launch_mint, usdc_mint, token_program, system_program
+    CreateFairLaunchAtomic {
+        sale_supply: u64,
+        max_budget: u64,
+        commit_deadline: i64,
+        reveal_deadline: i64,
+        locked_amount: u64,
+        cliff_ts: i64,
+        agent_spender: Pubkey,
+        epoch_duration_secs: i64,
+        epoch_spend_cap: u64,
+    },
 }
 
 fn exact(r: &Reader) -> Result<(), Error> {
@@ -607,6 +620,17 @@ impl Instruction {
                 auction_id: r.u64()?,
                 new_agent_spender: r.key()?,
                 new_epoch_spend_cap: r.u64()?,
+            },
+            21 => Instruction::CreateFairLaunchAtomic {
+                sale_supply: r.u64()?,
+                max_budget: r.u64()?,
+                commit_deadline: r.i64()?,
+                reveal_deadline: r.i64()?,
+                locked_amount: r.u64()?,
+                cliff_ts: r.i64()?,
+                agent_spender: r.key()?,
+                epoch_duration_secs: r.i64()?,
+                epoch_spend_cap: r.u64()?,
             },
             _ => return Err(Error::InvalidInstruction),
         };

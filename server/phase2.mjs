@@ -532,7 +532,7 @@ export function createPhase2({ facilitator, store = null, env = process.env, fet
     const t0 = nowSec();
     const steps = [];
     const a = lpWrap(() => reg.create({
-      chainId, kind, brief: typeof b.brief === "string" ? b.brief.slice(0, 500) : "Phase 2 demo brief",
+      chainId, kind, brief: typeof b.brief === "string" ? b.brief.slice(0, 500) : "Launch pack demo brief",
       founder: "demo-founder", maxBudgetMicroUsdc: budget, commitWindowSeconds: 60, revealWindowSeconds: 60,
     }, t0));
     steps.push({ step: "posted", auctionId: a.auctionId, maxBudgetMicroUsdc: a.maxBudgetMicroUsdc.toString() });

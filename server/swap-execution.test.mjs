@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Interface } from "ethers";
 import {
   createSwapExecution, platformFeeConfig, DEFAULT_SOLANA_FEE_WALLET, BASE_ROUTER,
-  MISSING_FEE_NOTE, decodeBaseSwap,
+  MISSING_FEE_NOTE, UNSUPPORTED_FEE_NOTE, JUPITER_ERROR_MESSAGES, decodeBaseSwap,
 } from "./swap-execution.mjs";
 import {
   WSOL, TOKEN_PROGRAM, TOKEN_2022_PROGRAM, JUPITER_PROGRAM, SYSTEM_PROGRAM,
@@ -355,11 +355,12 @@ test("server fee configuration is clamped and supports disabling fees", async ()
   assert.equal(r.feeRecipient, other.solana);
 });
 
-test("reverse and Token-2022 swaps use the output mint fee account", async () => {
+test("reverse swaps use the output mint fee account and Token-2022 metadata is preserved", async () => {
   const reverse = await setup().engine.build(sol({ fromToken: "USDC", toToken: "SOL", amount: "1" }));
   assert.equal(reverse.feeAccount, deriveAssociatedTokenAccount(DEFAULT_SOLANA_FEE_WALLET, WSOL));
   const custom = await setup().engine.build(sol({ toToken: CUSTOM }));
-  assert.equal(custom.feeAccount, deriveAssociatedTokenAccount(DEFAULT_SOLANA_FEE_WALLET, CUSTOM, TOKEN_2022_PROGRAM));
+  assert.equal(custom.feeAccount, null);
+  assert.equal(custom.platformFeeBps, 0);
   assert.equal(custom.quoteSummary.toToken.decimals, 6);
 });
 
@@ -584,6 +585,240 @@ test("server execution code does not read wallet secrets or sign blockchain tran
     const envs = [...s.matchAll(/env\.([A-Z0-9_]+)/g)].map((m) => m[1]);
     for (const name of envs) assert.ok(["CIPHDOCKS_SWAP_FEE_BPS", "CIPHDOCKS_SOLANA_FEE_WALLET", "CIPHDOCKS_BASE_EXECUTION"].includes(name), name);
   }
+});
+
+
+// Token-2022, fee fallback, transient retry, and error-mapping regressions.
+function intercepted(handler, options = {}) {
+  const m = mock(options);
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const body = init.body && init.headers?.["content-type"] === "application/json" ? JSON.parse(init.body) : null;
+    const custom = await handler({ u, body, m });
+    if (custom) {
+      m.calls.push({ url: u.toString(), host: u.hostname, body });
+      return custom;
+    }
+    return m.fetchImpl(url, init);
+  };
+  return { ...m, engine: createSwapExecution({ fetchImpl, env: {} }) };
+}
+const jupCalls = (t, endpoint) => t.calls.filter((c) => c.host === "lite-api.jup.ag" && new URL(c.url).pathname === "/swap/v1/" + endpoint);
+const preview = (toToken = "USDC") => ({ chain: "solana", fromToken: "SOL", toToken, amount: "0.01", slippageBps: 50 });
+const basePreview = async () => ({
+  chain: "solana", live: true, amountIn: "10000000", slippageBps: 50,
+  outAmount: "1000000", toToken: { decimals: 6 },
+});
+function assertFree(r) {
+  assert.equal(r.platformFeeBps, 0);
+  assert.equal(r.platformFeeApplied, false);
+  assert.equal(r.feeAccount, null);
+  assert.equal(r.feeRecipient, null);
+  assert.equal(r.feeNote, UNSUPPORTED_FEE_NOTE);
+  assert.equal(r.platformFeeAmount, undefined);
+  assert.equal(r.quoteSummary?.platformFeeAmount, undefined);
+}
+function txFee(r) {
+  const tx = parseSolanaTransaction(r.swapTransaction);
+  const ix = tx.instructions.find((i) => i.program === JUPITER_PROGRAM);
+  return ix.data[ix.data.length - 1];
+}
+
+test("Token-2022 output quotes and builds without a platform fee even when the fee ATA exists", async () => {
+  const t = setup();
+  const q = await t.engine.quote(preview(CUSTOM), basePreview);
+  assert.equal(q.live, true);
+  assertFree(q);
+  const r = await t.engine.build(sol({ toToken: CUSTOM, expectedPlatformFeeBps: 0 }));
+  assertFree(r);
+  assert.equal(txFee(r), 0);
+  for (const c of jupCalls(t, "quote")) assert.equal(new URL(c.url).searchParams.has("platformFeeBps"), false);
+  for (const c of jupCalls(t, "swap")) {
+    assert.equal(Object.hasOwn(c.body, "feeAccount"), false);
+    assert.equal(c.body.quoteResponse.platformFee, null);
+  }
+  const classic = await t.engine.build(sol());
+  assert.equal(classic.platformFeeBps, 25);
+  assert.equal(classic.platformFeeApplied, true);
+  assert.equal(txFee(classic), 25);
+  assert.equal(classic.feeRecipient, DEFAULT_SOLANA_FEE_WALLET);
+  const selling = await t.engine.build(sol({ fromToken: CUSTOM, toToken: "USDC", amount: "1" }));
+  assert.equal(selling.platformFeeBps, 25);
+});
+
+test("rejected fee-bearing Jupiter swap refreshes a fee-free quote and transaction once", async () => {
+  for (const status of [400, 404, 422]) {
+    const t = intercepted(({ u, body }) => {
+      if (u.hostname === "lite-api.jup.ag" && u.pathname === "/swap/v1/swap" && body.feeAccount) {
+        return json({ error: "Invalid fee account for this route" }, status);
+      }
+    });
+    const r = await t.engine.build(sol());
+    assertFree(r);
+    assert.equal(txFee(r), 0);
+    const quotes = jupCalls(t, "quote");
+    const swaps = jupCalls(t, "swap");
+    assert.equal(quotes.length, 2);
+    assert.equal(new URL(quotes[0].url).searchParams.get("platformFeeBps"), "25");
+    assert.equal(new URL(quotes[1].url).searchParams.has("platformFeeBps"), false);
+    assert.equal(swaps.length, 2);
+    assert.equal(Object.hasOwn(swaps[1].body, "feeAccount"), false);
+    assert.equal(swaps[1].body.quoteResponse.platformFee, null);
+    assert.equal(swaps[1].body.userPublicKey, wallet.solana);
+  }
+});
+
+test("rejected fee-bearing Jupiter quote falls back for both preview and execution", async () => {
+  const t = intercepted(({ u }) => {
+    if (u.hostname === "lite-api.jup.ag" && u.pathname === "/swap/v1/quote" && u.searchParams.has("platformFeeBps")) {
+      return json({ error: "Platform fees are not supported" }, 400);
+    }
+  });
+  const q = await t.engine.quote(preview(), basePreview);
+  assert.equal(q.live, true);
+  assertFree(q);
+  assert.equal(q.outAmount, "1000000");
+  assertFree(await t.engine.build(sol()));
+});
+
+test("fee fallback remains bounded and preserves transaction, price, and balance checks", async () => {
+  const rejectFee = ({ u, body }) => {
+    if (u.hostname === "lite-api.jup.ag" && u.pathname === "/swap/v1/swap" && body.feeAccount) {
+      return json({ error: "Unsupported fee account" }, 400);
+    }
+  };
+  const tampered = intercepted(rejectFee, { mutateTx: (m) => { m.keys[0] = other.solana; } });
+  await rejects(tampered.engine.build(sol()), 502);
+
+  const hiddenFee = intercepted(rejectFee, {
+    mutateTx: (m) => { m.instructions.find((i) => i.program === JUPITER_PROGRAM).data[m.instructions.find((i) => i.program === JUPITER_PROGRAM).data.length - 1] = 25; },
+  });
+  await rejects(hiddenFee.engine.build(sol()), 502, "jupiter_instruction_mismatch");
+
+  const mismatched = intercepted(rejectFee, {
+    mutateQuote: (q) => { if (!q.platformFee) q.outputMint = WSOL; },
+  });
+  await rejects(mismatched.engine.build(sol()), 502, "jupiter_quote_mismatch");
+
+  const price = intercepted(rejectFee, {
+    mutateQuote: (q) => { if (!q.platformFee) { q.outAmount = "900000"; q.otherAmountThreshold = "895500"; } },
+  });
+  await rejects(price.engine.build(sol({ minOutAmount: "990000" })), 409, "quote_changed");
+
+  const poor = intercepted(rejectFee, { lamports: 1 });
+  await rejects(poor.engine.build(sol()), 422, "insufficient_balance");
+  assert.ok(jupCalls(poor, "swap").length <= 1);
+
+  const always = intercepted(({ u }) => {
+    if (u.hostname === "lite-api.jup.ag" && u.pathname === "/swap/v1/swap") return json({ error: "Insufficient liquidity" }, 400);
+  });
+  await rejects(always.engine.build(sol()), 422, "insufficient_liquidity");
+  assert.equal(jupCalls(always, "swap").length, 2);
+
+  const token = intercepted(({ u }) => {
+    if (u.hostname === "lite-api.jup.ag" && u.pathname === "/swap/v1/swap") return json({ error: "Token-2022 transfer hook unsupported" }, 400);
+  });
+  await rejects(token.engine.build(sol({ toToken: CUSTOM })), 422, "token_2022_restriction");
+  assert.equal(jupCalls(token, "swap").length, 1);
+
+  for (const extra of [{ platformFeeBps: 0 }, { feeAccount: other.solana }, { feeRecipient: other.solana }]) {
+    const t = setup();
+    await rejects(t.engine.build(sol({ toToken: CUSTOM, ...extra })), 400, "unsupported_parameter");
+    assert.equal(t.calls.length, 0);
+  }
+});
+
+test("Jupiter client errors map to specific safe messages", async () => {
+  const cases = [
+    [400, { errorCode: "COULD_NOT_FIND_ANY_ROUTE", error: "No routes found" }, "insufficient_liquidity"],
+    [400, { error: "Insufficient liquidity" }, "insufficient_liquidity"],
+    [400, { error: "Quote expired" }, "swap_route_expired"],
+    [400, { error: "Blockhash not found" }, "swap_route_expired"],
+    [422, { error: "Token-2022 mint is restricted" }, "token_2022_restriction"],
+    [400, { errorCode: "TOKEN_NOT_TRADABLE" }, "token_not_tradable"],
+    [400, { error: "Insufficient funds" }, "insufficient_balance"],
+    [404, { error: "not found" }, "jupiter_swap_rejected"],
+  ];
+  for (const endpoint of ["quote", "swap"]) {
+    for (const [status, data, code] of cases) {
+      const t = intercepted(({ u }) => {
+        if (u.hostname === "lite-api.jup.ag" && u.pathname === "/swap/v1/" + endpoint) {
+          return json({ ...data, message: "<script>alert(1)</script> internal-secret-detail" }, status);
+        }
+      });
+      await assert.rejects(t.engine.build(sol({ toToken: CUSTOM })), (e) => {
+        assert.equal(e.status, 422);
+        assert.equal(e.code, code);
+        assert.equal(e.details.message, JUPITER_ERROR_MESSAGES[code]);
+        assert.doesNotMatch(JSON.stringify({ message: e.message, details: e.details }), /script|internal-secret-detail/);
+        return true;
+      });
+    }
+  }
+  const html = intercepted(({ u }) => {
+    if (u.hostname === "lite-api.jup.ag") return new Response("<html>upstream proxy error</html>", { status: 400 });
+  });
+  await rejects(html.engine.build(sol({ toToken: CUSTOM })), 422, "jupiter_swap_rejected");
+
+  const huge = intercepted(({ u }) => {
+    if (u.hostname === "lite-api.jup.ag") return new Response("x".repeat(1024 * 1024 + 1), { status: 400 });
+  });
+  await rejects(huge.engine.build(sol()), 502, "upstream_too_large");
+});
+
+test("transient Solana preparation failures retry once without dropping classic token fees", async () => {
+  for (const target of ["quote", "swap", "getBalance"]) {
+    let failed = false;
+    const t = intercepted(({ u, body }) => {
+      const hit = target === "getBalance" ? body?.method === "getBalance" :
+        u.hostname === "lite-api.jup.ag" && u.pathname === "/swap/v1/" + target;
+      if (hit && !failed) { failed = true; return json({ message: "Too many requests" }, 429); }
+    });
+    const r = await t.engine.build(sol());
+    assert.equal(r.platformFeeBps, 25);
+    assert.equal(r.platformFeeApplied, true);
+  }
+
+  const limited = intercepted(({ u }) => {
+    if (u.hostname === "lite-api.jup.ag" && u.pathname === "/swap/v1/swap") return json({ message: "Too many requests" }, 429);
+  });
+  await rejects(limited.engine.build(sol()), 429, "rate_limited");
+  assert.equal(jupCalls(limited, "swap").length, 2);
+  assert.ok(jupCalls(limited, "swap").every((c) => c.body.feeAccount));
+
+  const longWait = intercepted(({ u }) => {
+    if (u.hostname === "lite-api.jup.ag") return new Response("{}", { status: 429, headers: { "retry-after": "60" } });
+  });
+  await rejects(longWait.engine.build(sol()), 429, "rate_limited");
+  assert.equal(jupCalls(longWait, "quote").length, 1);
+
+  const down = intercepted(({ u }) => {
+    if (u.hostname === "lite-api.jup.ag" && u.pathname === "/swap/v1/swap") return json({ error: "down" }, 503);
+  });
+  await rejects(down.engine.build(sol()), 502, "swap_upstream_unavailable");
+  assert.equal(jupCalls(down, "swap").length, 2);
+  assert.ok(jupCalls(down, "swap").every((c) => c.body.feeAccount));
+
+  const security = intercepted(() => null, { mutateQuote: (q) => { q.platformFee.feeBps = 0; } });
+  await rejects(security.engine.build(sol()), 502, "jupiter_fee_mismatch");
+  assert.equal(jupCalls(security, "quote").length, 1);
+});
+
+test("public UI uses product names and high-contrast theme link colors", () => {
+  const src = path.join(root, "packages", "web", "src");
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]);
+  for (const file of walk(src)) {
+    const text = fs.readFileSync(file, "utf8").split(String.fromCharCode(10)).filter((line) => !line.trim().startsWith("//")).join(String.fromCharCode(10));
+    assert.doesNotMatch(text, /Phase[ -]+[12]\b|Phase 1 \+ 2|Live Tour/i, file);
+  }
+  assert.match(fs.readFileSync(path.join(src, "App.tsx"), "utf8"), />x402 &amp; Agents<\/button>/);
+  assert.match(fs.readFileSync(path.join(src, "components", "Phase2Panel.tsx"), "utf8"), /<h2>x402 &amp; AI Agents<\/h2>/);
+  const css = fs.readFileSync(path.join(src, "styles.css"), "utf8");
+  assert.match(css, /\.app\.dark a, \.app\.dark a:link, \.app\.dark a:visited \{ color: #60a5fa; \}/);
+  assert.match(css, /\.app\.dark a:hover \{ color: #93c5fd; \}/);
+  assert.match(css, /\.app\.light a, \.app\.light a:link, \.app\.light a:visited \{ color: #1d4ed8; \}/);
+  assert.match(css, /\.app\.light a:hover \{ color: #1e40af; \}/);
 });
 
 // HTTP-level integration with a deterministic upstream mock.

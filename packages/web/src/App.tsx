@@ -123,7 +123,7 @@ export function App() {
         <button className={tab === "agents" ? "active" : ""} onClick={() => setTab("agents")}>Agent Auctions</button>
         <button className={tab === "scout" ? "active" : ""} onClick={() => setTab("scout")}>Scout Budget</button>
         <button className={tab === "swap" ? "active" : ""} onClick={() => setTab("swap")}>DEX Swap</button>
-        <button className={tab === "phase2" ? "active" : ""} onClick={() => setTab("phase2")}>Phase 2</button>
+        <button className={tab === "phase2" ? "active" : ""} onClick={() => setTab("phase2")}>x402 &amp; Agents</button>
       </nav>
 
       {tourEnabled && !tourPaused && (

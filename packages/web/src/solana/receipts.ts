@@ -21,6 +21,7 @@ import {
   isValidSolanaAddress,
   U64_MAX,
 } from "./devnet.ts";
+import { receiptWalletMismatchMessage, shortenedWalletTag } from "./launch-ux.ts";
 
 export interface SealedBidReceipt {
   version: 1;
@@ -35,6 +36,7 @@ export interface SealedBidReceipt {
   commitmentHex: string; // 0x + 64 hex chars
   commitTxSig?: string;
   savedAt: string;
+  bidderShort?: string;
 }
 
 export type ReceiptStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -195,7 +197,14 @@ export function clearPendingBidReceipt(
 }
 
 export function exportReceiptJson(receipt: SealedBidReceipt): string {
-  return JSON.stringify(receipt, null, 2);
+  return JSON.stringify(
+    {
+      ...receipt,
+      bidderShort: receipt.bidderShort ?? shortenedWalletTag(receipt.bidder),
+    },
+    null,
+    2,
+  );
 }
 
 /**
@@ -228,7 +237,7 @@ export async function parseAndVerifyReceiptJson(
     throw new Error("Receipt belongs to a different launch PDA.");
   }
   if (expected?.bidder && bidder !== expected.bidder) {
-    throw new Error("Receipt belongs to a different bidder wallet.");
+    throw new Error(receiptWalletMismatchMessage(bidder, expected.bidder));
   }
   if (!/^[0-9]+$/.test(String(raw.auctionId ?? "")) || !/^[0-9]+$/.test(String(raw.bidAmountBaseUnits ?? ""))) {
     throw new Error("Receipt contains invalid numeric fields.");
@@ -264,6 +273,7 @@ export async function parseAndVerifyReceiptJson(
     auctionId: auctionId.toString(),
     launchPda,
     bidder,
+    bidderShort: shortenedWalletTag(bidder),
     bidAmountBaseUnits: amount.toString(),
     maxBudgetBaseUnits: String(raw.maxBudgetBaseUnits ?? "0"),
     saltHex: bytesToHex(saltBytes),

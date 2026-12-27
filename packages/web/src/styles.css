@@ -314,6 +314,8 @@ textarea { min-height: 84px; resize: vertical; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
 .btn.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn.subtle { background: transparent; }
+.copy-address { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.copy-btn { min-height: 28px; padding: 2px 8px; font-size: 12px; border-radius: 8px; }
 
 .preset-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .preset-chip {

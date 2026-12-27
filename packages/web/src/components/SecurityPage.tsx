@@ -32,7 +32,7 @@ const scorecard = [
   ["PR #16", "Spoofed AMM config, fee receiver, or pool PDA", "Devnet program", "Rejected: Custom(58).", "—"],
   ["PR #16", "Spoofed Raydium program / reversed vaults", "Devnet program", "Rejected: Custom(55) / Raydium Custom(2006).", "—"],
   ["PR #14–#16", "Legacy Devnet Auctions #3 & #4", "Live Devnet", "V1 intact. 500,000 tokens locked each; totalSpent = 0.", "—"],
-  ["PR #14–#16", "Automated test suite", "Local", "119/119 Rust tests and 242/242 web tests passed at the PR #16 audit; clean production build.", "—"],
+  ["Current", "Automated test suite", "Local", "119 Solana program tests, 7 CPI crate tests, and 271 JS/TS tests. Raydium CPMM Auto-LP, min-raise graduation, and 365-day keyless TreasuryVault locks are covered.", "—"],
 ];
 
 function useRead<T>(load: (signal: AbortSignal) => Promise<T>, attempt: number, enabled = true) {
@@ -191,7 +191,7 @@ export function SecurityPage() {
         <section className="ux-card" id="sec-scorecard" aria-labelledby="sec-scorecard-title">
           <div className="lp-kicker">04 / PERFORMANCE &amp; ADVERSARIAL TESTS</div>
           <h2 id="sec-scorecard-title">PR #14–#16 Security &amp; Raydium CPMM Stress Tests</h2>
-          <p className="ux-note">Recorded results from the PR #16 audit. CU means Solana compute units. A rejected attack is a passing security test.</p>
+          <p className="ux-note">Recorded Raydium and cliff stress tests, plus the current automated suite: 119 Solana program tests, 7 CPI crate tests, and 271 JS/TS tests. CU means Solana compute units. A rejected attack is a passing security test. CiphDocks uses standard Solana accounts and adds zero custom post-quantum cryptography.</p>
           <div className="ux-table-wrap" role="region" aria-label="Security and Raydium stress-test results" tabIndex={0}>
             <table className="ux-table ux-scorecard">
               <thead><tr><th scope="col">Test</th><th scope="col" className="ux-result-col">Result</th><th scope="col">Outcome</th><th scope="col">Compute units</th></tr></thead>

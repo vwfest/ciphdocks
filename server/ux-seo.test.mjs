@@ -94,7 +94,12 @@ test("SEO metadata, canonical URL, and JSON-LD are present in source and product
     assert.equal(meta("property", "og:title"), title);
     assert.equal(meta("property", "og:site_name"), "CiphDocks");
     meta("property", "og:description");
-    assert.equal(meta("name", "twitter:card"), "summary");
+    assert.equal(meta("name", "twitter:card"), "summary_large_image");
+    assert.equal(meta("property", "og:image"), "https://ciphdocks.com/og-image.png");
+    assert.equal(meta("property", "og:image:width"), "1200");
+    assert.equal(meta("property", "og:image:height"), "630");
+    meta("property", "og:image:alt");
+    assert.equal(meta("name", "twitter:image"), "https://ciphdocks.com/og-image.png");
     assert.equal(meta("name", "twitter:title"), title);
     meta("name", "twitter:description");
 

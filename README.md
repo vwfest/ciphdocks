@@ -1,57 +1,102 @@
 # CiphDocks
 
-**CiphDocks** (`ciphdocks.com`) is a private, multi-chain sealed-bid launchpad and AI-agent marketplace settled in USDC.
+**CiphDocks** ([https://ciphdocks.com](https://ciphdocks.com)) is open-source (**Apache-2.0**) Solana-native fair-launch infrastructure built to empower Solana builders.
 
-Projects run sealed-bid token launches, whitelist drops, and OTC blocks where bids remain hidden until clearing. Launching teams can hire built-in AI agents through sealed reverse auctions, and buyers can fund spend-capped personal scout agents via x402.
+CiphDocks is a native Rust Solana program for sealed-bid, uniform-price token launches. Bids stay hidden as commitments until the reveal window, every filled bidder is settled at one uniform clearing price, and the launch rules below are checked by the program itself instead of by off-chain promises.
 
-- **Phase 1 chains:** Base (EVM) + Stellar (Soroban) + Solana (Devnet program, deployed)
-- **Phase 2 queue:** Solana mainnet hardening and multi-party trusted setup
-- **Live Preview (Render Free Tier):** https://ciphdocks.onrender.com
-
-> Note: Render free-tier web services sleep after ~15 minutes of inactivity, so the first request after idle may take a few seconds to wake.
+- **Live app:** [https://ciphdocks.com](https://ciphdocks.com) (Solana Devnet)
+- **Live program:** [`8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm`](https://explorer.solana.com/address/8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm?cluster=devnet) on Solana Devnet
+- **License:** Apache-2.0
 
 ---
 
-## Composable Solana CPI & 5-Minute Builder Starter Kit (Devnet)
+## On-Chain Fair-Launch Invariants
 
-Build directly on top of the live Solana Devnet program (`8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm`) with zero off-chain crutches:
+These rules are enforced by `packages/contracts-solana`:
 
-- **Composable Rust CPI Crate (`packages/ciphdocks-cpi`):** Apache-2.0 `solana-program` CPI client with all 14 PDA helpers, all 25 wire-exact instruction builders, typed `invoke` / `invoke_signed` wrappers, pre-flight Toly fair-launch validators, and byte-parity tests. See [`packages/ciphdocks-cpi/README.md`](./packages/ciphdocks-cpi/README.md).
-- **5-Minute Builder Starter Kit (`examples/builder-starter-kit/`):** Zero-dependency TypeScript & Rust CPI quickstart that verifies live Devnet Auctions #3 & #4 (`500,000` locked, `0` spent, hard 365-day keyless `TreasuryVault` cliff) and compiles unsigned `60/20/20` fair-launch transactions. Run `pnpm --dir examples/builder-starter-kit run verify`. See [`examples/builder-starter-kit/README.md`](./examples/builder-starter-kit/README.md).
+- **Fair sealed-bid auctions with `>= 20%` Day-1 circulating supply.** A forward launch must put at least 20% of the launch mint's real on-chain supply up for the public auction (`sale_supply / mint_supply >= 2,000 bps`, `FAIR_LAUNCH_MIN_AUCTION_BPS`). Bids are commit-reveal sealed bids, and clearing is a uniform-price pro-rata batch: each revealed bid receives `floor(sale_supply * bid / total_demand)` and pays at the same clearing price (ceiling-rounded). The launch mint must be a classic SPL Token mint with revoked mint authority and revoked freeze authority.
+- **`0%` TGE team unlock with a hard 365-day cliff in a keyless on-chain vault (PDA).** Team tokens are held by a token account whose authority is the program-derived `TreasuryVault` PDA, so no private key controls the vault. The cliff must be at least 365 days after creation (`MIN_TREASURY_CLIFF_SECS = 31,536,000`). Before the cliff, withdrawals by the creator and spends by the authorized agent are rejected with `CliffNotReached`. The atomic launch instructions also require the whole mint supply to be placed in program vaults (`sale_supply + locked_amount [+ lp_reserve_amount] == mint_supply`), so the creator holds 0 unlocked tokens on Day 1.
+- **Native on-chain Solana execution with zero off-chain crutches, plus single-transaction Raydium CPMM CPI liquidity seeding.** Auction creation, bidding, clearing, settlement, claims, and vault locks all execute inside the Solana program. After a launch graduates, anyone can call `SeedRaydiumCpmmLp` (tag 23): one transaction that moves the reserved launch tokens and the earmarked share of raised USDC into a Raydium CPMM pool through a CPI pinned to the Raydium CPMM Devnet program, and sends the LP tokens to the associated token account of the keyless `lp_authority` PDA. No instruction in the program withdraws those LP tokens.
+- **Zero custom post-quantum crypto.** CiphDocks uses standard Solana accounts and authorities and adds no custom post-quantum signature scheme, so it is designed to follow Solana's native post-quantum upgrade path.
+
+The default allocation used by the Builder Starter Kit is **60% public auction / 20% Raydium CPMM liquidity reserve / 20% team vault**. The program enforces the `>= 20%` auction floor, the full-supply lock, and the 365-day cliff; 60/20/20 is the documented default split, not a fixed on-chain ratio.
+
+> Devnet caveat: the deployed program is still upgradeable. Its upgrade authority is recorded in [`deployments/solana-devnet.json`](./deployments/solana-devnet.json). The vault rules above hold at the instruction level of the deployed program; making the program immutable is part of mainnet hardening.
 
 ---
 
-## Live Deployments & Endpoints
+## Live Solana Devnet Deployment
 
-### Web App & x402 API (`https://ciphdocks.onrender.com`)
+Recorded in [`deployments/solana-devnet.json`](./deployments/solana-devnet.json) and re-verified against live Devnet RPC.
+
+| Item | Value |
+| --- | --- |
+| Network | `solana:devnet` |
+| Program ID | [`8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm`](https://explorer.solana.com/address/8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm?cluster=devnet) (executable, `BPFLoaderUpgradeab1e11111111111111111111111`) |
+| Deploy transaction | [`3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy`](https://explorer.solana.com/tx/3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy?cluster=devnet) |
+| Config PDA | [`3kFt3EvKk3Pnnh4GtbJ5q9HYEFtGDwyp9pVvh49BTFHE`](https://explorer.solana.com/address/3kFt3EvKk3Pnnh4GtbJ5q9HYEFtGDwyp9pVvh49BTFHE?cluster=devnet) (`chain_id = 900`, `next_auction_id = 5`, `paused_new = false`) |
+| Circle Devnet USDC mint | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` (6 decimals, classic SPL Token) |
+| Raydium CPMM Devnet program | `CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy4n2BHAbHkCW` |
+| Program source | `packages/contracts-solana` (Apache-2.0) |
+
+### Live Devnet Auctions #3 & #4
+
+| | Auction #3 | Auction #4 |
+| --- | --- | --- |
+| Status | Cleared | Open (bidding and reveal windows have ended; ready to clear) |
+| Auction PDA | [`EqzjTMhmXdqJBG43yhFwJadXNdhwJJLHp749p1WSyM9s`](https://explorer.solana.com/address/EqzjTMhmXdqJBG43yhFwJadXNdhwJJLHp749p1WSyM9s?cluster=devnet) | [`9ccGiwEZgH93atBsW4BGpv7MJYB3aY39hENWYrvR1CwW`](https://explorer.solana.com/address/9ccGiwEZgH93atBsW4BGpv7MJYB3aY39hENWYrvR1CwW?cluster=devnet) |
+| Launch mint | `4VFnxjVZvoyczXABXTWw3TXEXsqRDWiutudZimAQW9hV` | `DHvDt7iQkMBKrqtgnWnMoEEaiTZ6K1X3jFyyj1XCiEvx` |
+| Keyless `TreasuryVault` PDA | `9qtdXU8YLmEiLoUyte7LeWKLUBFttCBk2QemawcdEnY9` | `DozU61aKU2xSHgxXF1bg75pjrtNzU8VmJY76Wr2G2GJk` |
+| SPL token vault PDA | `BkxNLf75wRqqc9wwrHqhbW2guad7QA1pVCqocexxCNeg` | `6i64HUzNhBXRY4sEawHJGSedyhPHRYFP95VaDmzQ43ri` |
+| Locked / spent | `500,000` tokens locked, `0` spent | `500,000` tokens locked, `0` spent |
+| Cliff | 365 days; unlock `2027-12-26 17:52:56 UTC` | 365 days; unlock `2027-12-26 18:57:52 UTC` |
+
+Both auctions use the 2,235-byte V1 auction layout. Their public auction allocation is `300,000` of the `1,000,000` token mint supply (30%, above the 20% floor), and each team vault holds `500,000` tokens. They were created before the atomic full-supply launch instructions, so they demonstrate the sealed-bid auction and the keyless 365-day vault; they do not have Raydium LP reserve accounts. Live Devnet transactions that attempted early withdrawals from Auction #4's vault, by both the creator and the authorized agent, were rejected with `CliffNotReached` (see the Security tab on ciphdocks.com).
+
+---
+
+## Build on CiphDocks
+
+### Composable Rust CPI crate (`packages/ciphdocks-cpi`)
+
+Apache-2.0 `solana-program` (`=2.2.1`) CPI client for other Solana programs:
+
+- 14 CiphDocks PDA helpers (`config`, `auction`, `vault`, `launch_vault`, `bid`, `credit`, `agent`, `agent_vault`, `treasury`, `treasury_vault`, `lp_reserve`, `lp_authority`, `lp_token_vault`, `lp_quote_vault`), plus canonical Raydium CPMM pool address helpers
+- 25 wire-exact instruction builders, one for each live instruction tag (`0..=24`)
+- 11 typed `invoke` / `invoke_signed` CPI wrappers
+- Account decoders for the V1 (2,235-byte), V2 (2,243-byte), and V3 (2,245-byte) auction layouts
+- Pre-flight fair-launch validators for the allocation, full-supply lock, and cliff rules
+- 7/7 tests passing (6 byte-parity tests against `packages/contracts-solana` and 1 downstream compile test)
+
+See [`packages/ciphdocks-cpi/README.md`](./packages/ciphdocks-cpi/README.md).
+
+### 5-minute Builder Starter Kit (`examples/builder-starter-kit/`)
+
+Zero-dependency TypeScript quickstart (Node `>= 22.6`). It makes read-only Devnet calls to verify the program, the Config PDA, and Auctions #3 & #4 with their vaults, then compiles two unsigned 60/20/20 transactions (`CreateForwardLaunch` tag 2 and `CreateFairLaunchAtomicWithLp` tag 22). It uses no private keys and broadcasts nothing.
+
+```bash
+pnpm install
+pnpm --dir examples/builder-starter-kit run verify
+```
+
+See [`examples/builder-starter-kit/README.md`](./examples/builder-starter-kit/README.md).
+
+---
+
+## Web App & API
+
+The web app at [https://ciphdocks.com](https://ciphdocks.com) is a mobile-first React 19 UI with Phantom / Solflare wallet connect. Users sign every transaction in their own wallet. The site serves a strict Content-Security-Policy (`default-src 'self'`, scripts and styles only from the site itself).
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /` | Mobile-first React 19 UI (Base / Stellar / Solana switcher, one-tap amount and slippage presets, sealed-bid auction console, AI agents, preview DEX swap widget) |
-| `GET /api/health` | Service health check and configured chain list |
-| `GET /api/deployments` | Live testnet deployment metadata (`deployments/stellar-testnet.json`, `deployments/solana-devnet.json`) |
-| `GET /api/x402/supported` | Supported x402 v2 payment schemes (`eip155:8453`, `eip155:84532`, `stellar:pubnet`, `stellar:testnet`) |
-| `POST /api/x402/verify` | Verify Base EIP-3009 or Stellar Ed25519 x402 payment payloads |
-| `POST /api/x402/settle` | Local signature verification and nonce replay tracking (on-chain USDC broadcast not yet wired) |
-| `POST /api/commit` | Compute a domain-bound BN254 Poseidon sealed-bid commitment (4 KiB body limit, strict schema, 600 req/min per connecting IP) |
+| `GET /` | Web app: overview, launches, How It Works, and Security & Audits tabs |
+| `GET /api/health` | Service health; reports `mainnetSwapEnabled` |
+| `GET /api/deployments` | Deployment metadata, including `deployments/solana-devnet.json` |
+| `POST /api/commit` | Computes a domain-bound BN254 Poseidon sealed-bid commitment; accepts `chainId: 900` with a Base58 Solana pubkey. It computes the commitment only and does not submit a transaction |
 
-### Stellar Testnet (Live)
+**Swap is intentionally disabled (`OFF`) on ciphdocks.com through Colosseum judging.** While disabled, `/api/swap` routes return HTTP 503 `mainnet_swap_disabled`, and the live health endpoint reports `mainnetSwapEnabled: false`.
 
-Recorded in `deployments/stellar-testnet.json`:
-
-| Contract | Contract ID | Notes |
-| --- | --- | --- |
-| **Auction Escrow** (`ciphdocks-auction`) | [`CBCL5ABT564UTNO4U6WWORJCEY3XQ5XJ3NFGFUM5TZTN4UJYKOYLP75A`](https://stellar.expert/explorer/testnet/contract/CBCL5ABT564UTNO4U6WWORJCEY3XQ5XJ3NFGFUM5TZTN4UJYKOYLP75A) | Wired to the Circle Testnet USDC SAC; `chain_binding=2001`, `is_paused_new=false`; deploy tx `b94e14084d08869eb43203d97542e6c7efa709e3b111e7a34dc2324a2a5112d3` |
-| **Circle Testnet USDC SAC** | [`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`](https://stellar.expert/explorer/testnet/contract/CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA) | Stellar Asset Contract for `USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5` (7 decimals) |
-| **ML-DSA-65 Smart Account v2** (`ciphdocks-mldsa-account`) | [`CCGVDDDDKBTNCN5MLBT27KISMUQSBPHYD4XBATHTK2SGMGCVEZMBNABX`](https://stellar.expert/explorer/testnet/contract/CCGVDDDDKBTNCN5MLBT27KISMUQSBPHYD4XBATHTK2SGMGCVEZMBNABX) | Post-quantum spend-capped account (`per_call_cap=1000000`, `daily_cap=5000000`, `rotation_count=0`) |
-
-The earlier smoke-test escrow `CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5DEVKOKW` (deployer account passed as `usdc`) is retained as `previousSmokeEscrow` and is superseded.
-
-### Base Sepolia (Ready to Deploy)
-
-- Deploy script: `packages/contracts-evm/scripts/deploy-base-sepolia.mjs`
-- Contracts: `CiphDocksBidVerifier.sol`, `CiphDocksAuctionEscrow.sol`, `CiphDocksAgentWallet.sol`, `CiphDocksV2LpSeeder.sol`
-- Requires env vars: `BASE_SEPOLIA_PRIVATE_KEY`, `BASE_SEPOLIA_V2_ROUTER`, `BASE_SEPOLIA_V2_FACTORY`
+The site is deployed on Vercel. The earlier Render deployment (`ciphdocks.onrender.com`) is only an optional fallback.
 
 ---
 
@@ -60,137 +105,62 @@ The earlier smoke-test escrow `CAMKZ2KCGEAS4TQAWSDDQ5RULXMT57IGV55EPVNF44U343DW5
 ```text
 ciphdocks/
   packages/
-    circuits/             Circom 2.1.x universal bid-validity circuit (1,482 constraints) + dev setup
-    prover/               BN254 Groth16 proof generation & EVM / Soroban / Solana encoding helpers
-    contracts-evm/        Base EVM contracts: Groth16 verifier, USDC auction escrow, spend-capped agent wallet, V2 LP seeder
-    contracts-stellar/    Stellar Soroban contracts: auction escrow & post-quantum ML-DSA-65 smart account v2
-    x402-facilitator/     Self-hostable x402 v2 facilitator (Base EIP-3009 + Stellar Ed25519)
-    agents/               Launch Pack reverse-auction worker agents & spend-capped Personal Scout Agent ($5–$20 budgets)
+    contracts-solana/     Native Rust Solana fair-launch program (auctions, keyless treasury vaults, Raydium CPMM Auto-LP)
+    ciphdocks-cpi/        Composable Rust CPI crate for downstream Solana programs
     web/                  Mobile-first React 19 + Vite web app
-  server/                 Hardened Node production server serving packages/web/dist + /api/* routes
-  scripts/                Production server bundler (scripts/bundle-server.mjs)
-  deployments/            Verified testnet deployment records (stellar-testnet.json)
-  SECURITY_AUDIT.md       Adversarial security audit findings (F-01 through F-09) and fixes
-  LICENSE                 Apache-2.0 open-source license
+    agents/               Launch Pack and Personal Scout agents, including Solana x402 payments
+    x402-facilitator/     Self-hostable x402 v2 facilitator
+    prover/               BN254 Poseidon sealed-bid commitment helpers
+    circuits/             Circom bid-validity circuit used by the commitment tooling
+    agent-accounts/       Planned spend-capped agent wallets (not implemented)
+  examples/
+    builder-starter-kit/  Read-only Devnet verification + unsigned 60/20/20 transaction builder
+  server/                 Node server for the web app and /api/* routes
+  deployments/            Deployment records (solana-devnet.json)
+  docs/                   Security notes and compute-unit benchmarks
+  LICENSE                 Apache-2.0
 ```
 
 ---
 
-## Universal BN254 Groth16 Bid-Validity Circuit
-
-`packages/circuits/bid_validity.circom` proves:
-
-- `0 < bid_amount <= max_budget`, with 64-bit range checks
-- `commitment = Poseidon(chain_id, contract_id, auction_id, bidder_hash, bid_amount, salt)`
-
-- **Public inputs:** `chain_id`, `contract_id`, `auction_id`, `max_budget`, `bidder_hash`
-- **Private inputs:** `bid_amount`, `salt`
-- **Public output:** `commitment`
-- **Verifier public-signal order:** `[commitment, chain_id, contract_id, auction_id, max_budget, bidder_hash]`
-
-Binding `chain_id`, `contract_id`, `auction_id`, and `bidder_hash` prevents cross-chain, cross-deployment, and cross-bidder proof replay. Soroban encoding uses big-endian BN254 coordinates (`G1 = be32(x) || be32(y)`, `G2 = be32(x.c1) || be32(x.c0) || be32(y.c1) || be32(y.c0)`, proof `A || B || C` = 256 bytes).
-
-### Trusted Setup Warning
-
-The proving and verification keys checked into this repository come from a deterministic, single-party **development / testnet** setup (`packages/circuits/setup.sh`). This is **not** a production multi-party ceremony. Do **not** use these keys on mainnet.
-
----
-
-## Security Architecture & Audit
-
-See [`SECURITY_AUDIT.md`](./SECURITY_AUDIT.md) for the full adversarial audit log (`F-01` through `F-09`). Key guarantees:
-
-- **Non-custodial withdraw-always escrow:** Zero admin withdrawal path; emergency pause only halts new auctions and never blocks bidder withdrawals or refunds.
-- **Spend-capped agent wallets:** On-chain per-call and rolling 24-hour USDC spend limits implemented with a 25-bucket hourly ring buffer (eliminating unbounded-loop griefing/DoS) plus key rotation.
-- **LP seeder hardening:** Rejects token aliasing (`launchToken == usdc`), enforces balance-delta accounting, minimum liquidity slippage bounds, zero-before-approve resets, `nonReentrant` guards, and residual sweeps.
-- **Exploit-regression coverage:** Adversarial tests for reentrancy, fee-on-transfer tokens, high-`s` ECDSA malleability, malicious routers, path-traversal attempts, oversized payloads, and x402 nonce replay.
-- **Production HTTP server:** Serves static assets with strict path-traversal rejection, request body size caps, and `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
-
----
-
-## Build, Test & Run Locally
+## Build & Test
 
 ```bash
-# Install dependencies
 pnpm install
-
-# Build web app, TypeScript packages, and production server bundle
 pnpm run build
 
-# Run JS/TS test suites (prover, x402-facilitator, agents, server)
+# Solana program: 119 tests
+cd packages/contracts-solana && cargo test --offline
+
+# CPI crate: 7 tests
+cd packages/ciphdocks-cpi && cargo test --offline
+
+# Web, server, and agent suite: 246 tests
 pnpm test
-
-# Start unified production server locally (default port 3000)
-pnpm start
-
-# Optional: rebuild Groth16 circuit artifacts (requires circom 2.1.x)
-CIRCOM_BIN=/path/to/circom pnpm circuit:build
 ```
 
-### Contract Test Suites
-
-```bash
-# Base EVM contracts (Hardhat — includes LP seeder & adversarial tests)
-cd packages/contracts-evm && npx hardhat test
-
-# Stellar Soroban contracts (Cargo — auction escrow + ML-DSA-65 account v2)
-cd packages/contracts-stellar && cargo test
-```
+| Suite | Command | Passing |
+| --- | --- | --- |
+| Solana program | `cd packages/contracts-solana && cargo test --offline` | 119 (adversarial security 41, agent 14, auction 28, min-raise graduation 9, Raydium Auto-LP 12, treasury 13, vectors 2) |
+| CPI crate | `cd packages/ciphdocks-cpi && cargo test --offline` | 7 |
+| Web, server & agents | `pnpm test` | 246 (agents 14, x402 facilitator 18, prover 15, EVM test harness 21, web & server 178) |
+| **Total** | | **372** |
 
 ---
 
-## Deploying to Vercel
+## Sealed-Bid Commitments
 
-Import the private repository into Vercel with the repository root as the Root Directory. `vercel.json` builds the web app and server bundles, serves `packages/web/dist`, and routes all API requests to the single `api/index.mjs` Node function. Copy any existing server environment variables from Render that the deployment needs.
-
-Vercel storage defaults to `/tmp/ciphdocks-state.wal.jsonl`, unless `CIPHDOCKS_DB_PATH` is set. This storage is temporary and is not shared between function instances, so x402 challenges, replay records, Launch Packs, and Scouts can disappear or differ between instances. Rate limits are also per instance.
-
-Set `CIPHDOCKS_SWAP_RECEIPT_SECRET` on Vercel to 32 random bytes encoded as 64 hexadecimal characters (for example, generate it with `openssl rand -hex 32`). This allows different Vercel instances to verify swap receipts when the server relays a wallet-signed transaction. Without it, relayed swaps only work when both requests reach the same instance and otherwise fail closed. This value is an integrity secret, not a wallet private key.
-
-The existing Render deployment continues to run `node server/index.mjs` or `node server/bundle.mjs` and serves the built web app itself.
-
-## Mainnet Swap feature flags
-
-Mainnet Swap is disabled by default. The public site is Devnet/Testnet-only and displays an experimental, unaudited disclaimer. While disabled, every /api/swap and /api/swap/* request returns HTTP 503 with the error mainnet_swap_disabled.
-
-For private local testing or a password-protected preview, set both ENABLE_MAINNET_SWAP=true (server runtime) and VITE_ENABLE_MAINNET_SWAP=true (frontend build), then rebuild. Only the exact value true enables either flag. /api/health, /api/x402/health, and /api/deployments report the server state as mainnetSwapEnabled.
-
-## Current Caveats
-
-1. **Testnet-only ZK setup:** Circuit keys are single-party dev/testnet artifacts; a multi-party ceremony is required before mainnet.
-2. **Base Sepolia pending:** Deployment script is ready, awaiting a funded Base Sepolia deployer key and V2 router/factory addresses.
-3. **x402 settlement:** `/api/x402/settle` currently runs local signature verification and in-memory nonce tracking rather than broadcasting on-chain USDC transfers.
-4. **Web swap widget:** In-app DEX swap quotes are preview estimates until connected to live Base/Stellar liquidity pools.
+`POST /api/commit` computes `Poseidon(900, program_binding, auction_id, bidder_binding, bid_amount, salt)`, where `program_binding = SHA-256("ciphdocks-solana-program-v1" || program_id)[..31]` and `bidder_binding = SHA-256("ciphdocks-solana-bidder-v1" || bidder)[..31]`. The program verifies reveals against the stored commitment on-chain. The proving keys checked into `packages/circuits` come from a single-party development setup and are not a production multi-party ceremony.
 
 ---
 
 ## License
 
-- **Apache-2.0** — see [`LICENSE`](./LICENSE).
+Apache-2.0 — see [`LICENSE`](./LICENSE).
 
-## Live Wallet Connect & Sealed-Bid Commitments
+---
 
-- **Wallet Connect bar** (header): connect a Base EVM wallet through `window.ethereum` (`eth_requestAccounts`, active-chain badge, one-tap switch to Base Sepolia `0x14a34`) and a Stellar wallet through the Freighter browser bridge (`window.freighterApi`). Each shows a truncated address and network badge, with an install hint when no wallet is detected. No wallet SDK dependencies are added.
-- **Live Sealed-Bid Commitment** (Launches tab): enter a USDC bid, per-bidder cap, and auction ID, then click **Generate Groth16 Commitment**. The browser generates a random 248-bit salt locally and calls `POST /api/commit` with the connected wallet address (or a clearly labelled demo bidder when disconnected). The panel shows the BN254 commitment, the domain-separated nullifier tag, and the public signals, plus the live Stellar escrow and Circle Testnet USDC SAC IDs from `/api/deployments`. It computes the commitment only; it does not generate or submit a Groth16 proof or transaction.
-- **`POST /api/commit`** body: `{ chainId, auctionId, bidder, bidAmount, maxBudget, salt }` where amounts are integer base units (decimal strings preferred). `chainId` must be `2001` (Stellar Testnet) or `84532` (Base Sepolia), and the bidder address family must match the chain (Stellar strkey with valid checksum, or `0x` EVM address). Enforces `0 < bidAmount <= maxBudget`, `0 < salt < 2^248`, rejects unknown fields, and never returns `salt` or `bidAmount`. Response: `{ commitment, commitmentHex, nullifier, publicSignals, publicSignalOrder, chainId, network, auctionContract, contractDeployed, usdcSac, verified, proofGenerated }`. `verified` means the commitment was computed with the `packages/prover` Poseidon builder and the range/domain checks passed; `proofGenerated` is `false`.
-- Commitment: `Poseidon(chain_id, contract_id, auction_id, bidder_hash, bid_amount, salt)`, with `contract_id`/`bidder_hash` bound exactly as the on-chain verifiers do (Stellar: `SHA-256(XDR(ScVal::Address))[..31]`; Base: `uint160(address)`, contract binding `0` until Base Sepolia is deployed).
-- Nullifier tag: `Poseidon(domain, chain_id, contract_id, auction_id, bidder_hash, salt)`. It is an application-level tag (the circuit has no nullifier output) and excludes the bid amount.
+## Legacy Prototype Archives
 
-
-### Solana Devnet (Phase 1)
-
-Recorded in `deployments/solana-devnet.json`.
-
-| Item | Value |
-| --- | --- |
-| Chain ID | `900` (`solana:devnet`) |
-| Program status | `deployed` on Solana Devnet (slot `537229375`, 2026-12-25 23:21 PT) |
-| Program ID | [`8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm`](https://explorer.solana.com/address/8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm?cluster=devnet) |
-| Deploy transaction | [`3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy`](https://explorer.solana.com/tx/3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy?cluster=devnet) |
-| Upgrade authority | `9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33` |
-| Circle Devnet USDC mint | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` (6 decimals, classic SPL Token) |
-| Program source | `packages/contracts-solana` (Apache-2.0) |
-
-`POST /api/commit` accepts `chainId: 900` with a strict Base58 Solana pubkey (must decode to exactly 32 bytes, not the all-zero key). The commitment is `Poseidon(900, program_binding, auction_id, bidder_binding, bid_amount, salt)`, where `program_binding = SHA-256("ciphdocks-solana-program-v1" || program_id)[..31]` (bound to the deployed Devnet program ID; 0 only while undeployed) and `bidder_binding = SHA-256("ciphdocks-solana-bidder-v1" || bidder)[..31]`.
-
-The web app adds a Solana chain option, Phantom / Solflare connect (truncated Base58 address and a Devnet badge), and one-tap presets: swap slippage 0.5% / 1% / 2% (0.5% recommended and prefilled), USDC pay amounts, sealed bid amounts, per-bidder caps, reverse-auction max budget and deadline, and scout spend caps. Recommended values are prefilled on load and highlighted.
+`packages/contracts-evm` and `packages/contracts-stellar` are archived pre-Solana prototypes kept for history only.
+They are **not** part of the live Solana product or the Colosseum Eternal submission.

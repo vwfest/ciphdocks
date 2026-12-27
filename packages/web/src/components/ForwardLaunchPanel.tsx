@@ -46,6 +46,9 @@ import {
   fetchDevnetProgramState,
   fetchLiveConfigPda,
   fetchSplMintAndBalance,
+  fetchSplMints,
+  clearDevnetRpcCache,
+  DevnetRpcError,
   describeTreasuryStatus,
   formatBaseUnits,
   formatClearingPriceUsdc,
@@ -223,6 +226,9 @@ interface ReviewSummary {
   };
 }
 
+// Public on-chain display data retained across tab switches if a refresh is rate-limited.
+let lastGoodDevnetState: DevnetProgramState | null = null;
+
 export function ForwardLaunchPanel({
   chain,
   onSelectChain,
@@ -238,7 +244,7 @@ export function ForwardLaunchPanel({
   const solanaWallet = wallets.state.solana.wallet;
 
   const [mode, setMode] = useState<PanelMode>(initialMode);
-  const [state, setState] = useState<DevnetProgramState>({
+  const [state, setState] = useState<DevnetProgramState>(() => lastGoodDevnetState ?? {
     config: null,
     auctions: [],
     bids: [],
@@ -248,6 +254,7 @@ export function ForwardLaunchPanel({
   });
   const [loadingState, setLoadingState] = useState(false);
   const [stateError, setStateError] = useState<string | null>(null);
+  const [showingStaleState, setShowingStaleState] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [tokenMeta, setTokenMeta] = useState<Record<string, LocalTokenMeta>>(() => loadTokenMetaMap());
   const [mintDecimalsMap, setMintDecimalsMap] = useState<Record<string, number>>({});
@@ -302,11 +309,23 @@ export function ForwardLaunchPanel({
     return () => window.clearInterval(id);
   }, []);
 
-  const refreshOnChain = useCallback(async () => {
+  const mintDecimalsRef = useRef(mintDecimalsMap);
+  const pendingMintsRef = useRef(new Set<string>());
+  const refreshSeqRef = useRef(0);
+  useEffect(() => {
+    mintDecimalsRef.current = mintDecimalsMap;
+  }, [mintDecimalsMap]);
+
+  const refreshOnChain = useCallback(async (forceRefresh = false) => {
+    const seq = ++refreshSeqRef.current;
+    if (forceRefresh) clearDevnetRpcCache();
     setLoadingState(true);
     setStateError(null);
+    setShowingStaleState(false);
     try {
       const next = await fetchDevnetProgramState(SOLANA_DEVNET_PROGRAM_ID);
+      if (seq !== refreshSeqRef.current) return;
+      lastGoodDevnetState = next;
       setState(next);
       if (next.auctions.length > 0) {
         setSelectedId((prev) =>
@@ -316,22 +335,42 @@ export function ForwardLaunchPanel({
         );
       }
       const uniqueMints = Array.from(new Set(next.auctions.map((a) => a.launchMint)));
-      for (const m of uniqueMints) {
-        if (mintDecimalsMap[m] === undefined) {
-          fetchSplMintAndBalance(m, null)
-            .then((info) => {
-              setMintDecimalsMap((prev) => ({ ...prev, [m]: info.mint.decimals }));
-              setMintInfoMap((prev) => ({ ...prev, [m]: info.mint }));
-            })
-            .catch(() => {});
-        }
+      const missingMints = uniqueMints.filter(
+        (m) => mintDecimalsRef.current[m] === undefined && !pendingMintsRef.current.has(m),
+      );
+      if (missingMints.length > 0) {
+        for (const m of missingMints) pendingMintsRef.current.add(m);
+        void fetchSplMints(missingMints)
+          .then((mints) => {
+            if (mints.length === 0) return;
+            const decimals = Object.fromEntries(mints.map((m) => [m.address, m.decimals]));
+            mintDecimalsRef.current = { ...mintDecimalsRef.current, ...decimals };
+            setMintDecimalsMap((prev) => ({ ...prev, ...decimals }));
+            setMintInfoMap((prev) => ({
+              ...prev,
+              ...Object.fromEntries(mints.map((m) => [m.address, m])),
+            }));
+          })
+          .catch(() => {})
+          .finally(() => {
+            for (const m of missingMints) pendingMintsRef.current.delete(m);
+          });
       }
     } catch (e) {
-      setStateError(walletErrMessage(e));
+      if (seq !== refreshSeqRef.current) return;
+      if (e instanceof DevnetRpcError && e.status === 429 && lastGoodDevnetState) {
+        setState(lastGoodDevnetState);
+        setShowingStaleState(true);
+        setStateError(
+          "Solana Devnet RPC is temporarily busy (HTTP 429). Showing previously loaded launches. Tap Refresh Devnet in a few seconds.",
+        );
+      } else {
+        setStateError(walletErrMessage(e));
+      }
     } finally {
-      setLoadingState(false);
+      if (seq === refreshSeqRef.current) setLoadingState(false);
     }
-  }, [mintDecimalsMap]);
+  }, []);
 
   useEffect(() => {
     void refreshOnChain();
@@ -791,7 +830,7 @@ export function ForwardLaunchPanel({
       if (liveAuctionId !== reviewSummary.auctionId) {
         setReviewSummary(null);
         setStatusMsg(null);
-        await refreshOnChain();
+        await refreshOnChain(true);
         setActionError(
           "Another Devnet launch was created while you were reviewing (next launch ID is now #" +
             liveAuctionId.toString() +
@@ -935,7 +974,7 @@ export function ForwardLaunchPanel({
       setStatusMsg("Checking on-chain bid status on Solana Devnet…");
       const alreadyOnChain = await fetchBidAccountExists(selectedAuction.id, solanaAddress);
       if (alreadyOnChain) {
-        await refreshOnChain();
+        await refreshOnChain(true);
         throw new Error(
           "An on-chain Bid account already exists for your wallet on this launch. Refusing to generate a new salt.",
         );
@@ -1384,7 +1423,7 @@ export function ForwardLaunchPanel({
               type="button"
               className="btn subtle"
               disabled={loadingState}
-              onClick={() => void refreshOnChain()}
+              onClick={() => void refreshOnChain(true)}
             >
               {loadingState ? "Refreshing…" : "Refresh Devnet"}
             </button>
@@ -1460,7 +1499,7 @@ export function ForwardLaunchPanel({
 
       {statusMsg && <p className="notice">{statusMsg}</p>}
       {stateError && (
-        <p className="notice danger" role="alert">
+        <p className={showingStaleState ? "notice" : "notice danger"} role={showingStaleState ? "status" : "alert"}>
           {stateError}
         </p>
       )}

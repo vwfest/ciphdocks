@@ -11,6 +11,9 @@
  */
 
 import { BN254_FR_MODULUS, poseidonHash } from "../zk/poseidon.ts";
+import { clearDevnetRpcCache, resilientDevnetRpc } from "./devnet-rpc.ts";
+
+export { clearDevnetRpcCache, DevnetRpcError } from "./devnet-rpc.ts";
 
 export const SOLANA_DEVNET_RPC = "https://api.devnet.solana.com";
 export const SOLANA_DEVNET_CHAIN_ID = 900n;
@@ -2240,22 +2243,9 @@ export async function devnetRpc<T = any>(
   method: string,
   params: unknown[],
   rpcUrl = SOLANA_DEVNET_RPC,
+  options: { cache?: boolean } = {},
 ): Promise<T> {
-  const res = await fetch(rpcUrl, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    cache: "no-store",
-  });
-  if (!res.ok) {
-    throw new Error(`Solana Devnet RPC error (HTTP ${res.status}).`);
-  }
-  const json = await res.json();
-  if (json.error) {
-    const msg = typeof json.error.message === "string" ? json.error.message : JSON.stringify(json.error);
-    throw new Error(`Solana Devnet RPC: ${msg}`);
-  }
-  return json.result as T;
+  return resilientDevnetRpc<T>(method, params, rpcUrl, options);
 }
 
 export interface DevnetProgramState {
@@ -2275,6 +2265,7 @@ export async function fetchDevnetProgramState(
     "getProgramAccounts",
     [programId, { encoding: "base64", commitment: "confirmed" }],
     rpcUrl,
+    { cache: true },
   );
   let config: ProgramConfig | null = null;
   const auctions: OnChainAuction[] = [];
@@ -2314,34 +2305,73 @@ export interface MintInspection {
   ownerBalance: bigint;
 }
 
+type SplAccount = { owner: string; data: [string, string] } | null;
+
+/** Fetch display metadata for multiple launch mints, up to 100 accounts per RPC call. */
+export async function fetchSplMints(
+  mintAddresses: string[],
+  rpcUrl = SOLANA_DEVNET_RPC,
+): Promise<SplMintInfo[]> {
+  const unique = Array.from(new Set(mintAddresses));
+  const mints: SplMintInfo[] = [];
+  for (let start = 0; start < unique.length; start += 100) {
+    const chunk = unique.slice(start, start + 100);
+    const res = await devnetRpc<{ value: SplAccount[] }>(
+      "getMultipleAccounts",
+      [chunk, { encoding: "base64", commitment: "confirmed" }],
+      rpcUrl,
+      { cache: true },
+    );
+    chunk.forEach((address, index) => {
+      const account = res?.value?.[index];
+      if (!account) return;
+      try {
+        mints.push(decodeSplMint(fromBase64(account.data[0]), account.owner, address));
+      } catch {
+        // Ignore unavailable or unsupported mints, as with individual display lookups.
+      }
+    });
+  }
+  return mints;
+}
+
 export async function fetchSplMintAndBalance(
   mintAddress: string,
   ownerAddress: string | null,
   rpcUrl = SOLANA_DEVNET_RPC,
 ): Promise<MintInspection> {
   decodePubkey(mintAddress); // validates syntax
-  const info = await devnetRpc<{ value: { owner: string; data: [string, string] } | null }>(
-    "getAccountInfo",
-    [mintAddress, { encoding: "base64", commitment: "confirmed" }],
-    rpcUrl,
-  );
-  if (!info?.value) {
-    throw new Error("Mint account was not found on Solana Devnet.");
-  }
-  const mint = decodeSplMint(fromBase64(info.value.data[0]), info.value.owner, mintAddress);
   if (!ownerAddress) {
+    const info = await devnetRpc<{ value: SplAccount }>(
+      "getAccountInfo",
+      [mintAddress, { encoding: "base64", commitment: "confirmed" }],
+      rpcUrl,
+      { cache: true },
+    );
+    if (!info?.value) {
+      throw new Error("Mint account was not found on Solana Devnet.");
+    }
+    const mint = decodeSplMint(fromBase64(info.value.data[0]), info.value.owner, mintAddress);
     return { mint, ownerAta: null, ownerBalance: 0n };
   }
+
+  // Wallet-specific inspection is used to prepare launches, so keep it fresh.
   const ata = await associatedTokenAddress(ownerAddress, mintAddress);
-  const ataInfo = await devnetRpc<{ value: { owner: string; data: [string, string] } | null }>(
-    "getAccountInfo",
-    [ata, { encoding: "base64", commitment: "confirmed" }],
+  const batch = await devnetRpc<{ value: SplAccount[] }>(
+    "getMultipleAccounts",
+    [[mintAddress, ata], { encoding: "base64", commitment: "confirmed" }],
     rpcUrl,
   );
-  if (!ataInfo?.value) {
+  const info = batch?.value?.[0];
+  if (!info) {
+    throw new Error("Mint account was not found on Solana Devnet.");
+  }
+  const mint = decodeSplMint(fromBase64(info.data[0]), info.owner, mintAddress);
+  const ataInfo = batch.value[1];
+  if (!ataInfo) {
     return { mint, ownerAta: ata, ownerBalance: 0n };
   }
-  const parsed = decodeSplTokenAccount(fromBase64(ataInfo.value.data[0]), ataInfo.value.owner);
+  const parsed = decodeSplTokenAccount(fromBase64(ataInfo.data[0]), ataInfo.owner);
   return { mint, ownerAta: ata, ownerBalance: parsed.amount };
 }
 
@@ -2381,7 +2411,7 @@ export async function getLatestDevnetBlockhash(rpcUrl = SOLANA_DEVNET_RPC): Prom
 }
 
 export async function getMinimumRentForMint(rpcUrl = SOLANA_DEVNET_RPC): Promise<bigint> {
-  const lamports = await devnetRpc<number>("getMinimumBalanceForRentExemption", [82], rpcUrl);
+  const lamports = await devnetRpc<number>("getMinimumBalanceForRentExemption", [82], rpcUrl, { cache: true });
   return BigInt(lamports);
 }
 
@@ -2598,13 +2628,16 @@ export async function signAndSendDevnetTx(params: {
     );
     const entry = st?.value?.[0];
     if (entry?.err) {
+      clearDevnetRpcCache();
       throw new Error(`Solana Devnet transaction failed on-chain: ${JSON.stringify(entry.err)}`);
     }
     if (entry?.confirmationStatus === "confirmed" || entry?.confirmationStatus === "finalized") {
+      clearDevnetRpcCache();
       return { signature, confirmed: true };
     }
     await new Promise((r) => setTimeout(r, 1500));
   }
+  clearDevnetRpcCache();
   return { signature, confirmed: false };
 }
 

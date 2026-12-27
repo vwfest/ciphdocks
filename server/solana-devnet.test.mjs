@@ -1,4 +1,5 @@
 import * as S from "../packages/web/src/solana/devnet.ts";
+import "./devnet-rpc.test.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

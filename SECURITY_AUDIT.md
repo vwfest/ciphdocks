@@ -1,7 +1,61 @@
-# CiphDocks Security Audit Report (Step 2 Contracts & Circuits)
+# CiphDocks Security Audit Report
 
-Date: December 25, 2026 (America/Los_Angeles)
-Scope:
+Date: December 27, 2026
+Live product: native Solana program `packages/contracts-solana` on Devnet `8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm`.
+
+This report covers the current Solana fair-launch program, the composable CPI crate, and the JS/TS web/server suite. Older EVM and Soroban sections later in this file are **archived legacy prototypes**. They are not part of the live Solana product.
+
+CiphDocks uses standard Solana accounts and authorities and adds **zero custom post-quantum cryptography**. Signature verification remains the responsibility of the Solana runtime.
+
+---
+
+## Current Solana verification
+
+| Suite | Command | Passing |
+| --- | --- | --- |
+| Solana program | `cd packages/contracts-solana && cargo test --offline` | 119 (adversarial security 41, agent 14, auction 28, min-raise graduation 9, Raydium Auto-LP 12, treasury 13, vectors 2) |
+| CPI crate | `cd packages/ciphdocks-cpi && cargo test --offline` | 7 |
+| Web, server & agents | `pnpm test` | 271 (agents 14, x402 facilitator 18, prover 15, EVM test harness 21, web & server 203) |
+| **Total** | | 397 |
+
+The Solana program enforces:
+
+- Sealed-bid commit/reveal auctions with uniform-price clearing.
+- `>= 20%` Day-1 public auction supply.
+- Full-supply lock: auction escrow + Raydium LP reserve + locked treasury = mint supply.
+- Keyless `TreasuryVault` PDAs with a hard 365-day cliff (`MIN_TREASURY_CLIFF_SECS = 31,536,000`).
+- Min-raise graduation: if cleared USDC finishes below the on-chain floor, creator settlement is blocked and bidders receive permissionless refunds.
+- Single-transaction Raydium CPMM Auto-LP (`SeedRaydiumCpmmLp`, tag 23) after graduation, with LP tokens locked in the keyless `lp_authority` PDA.
+
+Devnet program `8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm` remains upgradeable. Instruction-level vault rules hold for the deployed program; immutability is mainnet hardening.
+
+### Solana threat controls
+
+| Threat | Control | Regression examples |
+| --- | --- | --- |
+| PDA spoofing / wrong bump / wrong owner | Canonical seeds; stored bump; program-owner checks | `exploit_pda_spoofing_wrong_auction_account_rejected`, `exploit_wrong_bump_or_non_canonical_pda_rejected` |
+| Wrong SPL mint / Token-2022 | Circle USDC mint pinned; classic Token program only | `exploit_wrong_spl_mint_rejected`, `token_2022_rejected_by_create_auction` |
+| Commitment replay | Domain-bound Poseidon inputs including chain 900 and bidder | `exploit_cross_chain_program_auction_bidder_replay_rejected` |
+| Creator self-bid | `CreatorSelfBidForbidden` | `creator_self_bid_rejected_without_touching_escrow`, `exploit_creator_self_bid_forbidden` |
+| Admin withdrawal | No withdraw/sweep instruction | `exploit_admin_withdrawal_instruction_does_not_exist` |
+| Pause blocking exits | Pause gates only new auction creation | `pause_blocks_only_new_auctions_never_withdraw_claim_or_refund` |
+| Min-raise miss | Graduation floor; 100% bidder refunds | `below_floor_atomic_launch_fails_graduation_blocks_creator_usdc_and_refunds_all_bidders_100_percent` |
+| Raydium Auto-LP spoofing | Pinned CPMM program, AMM config, vaults, and pool PDAs | `exploit_spoofed_raydium_program_id_rejected`, `exploit_spoofed_amm_config_create_pool_fee_and_pool_state_rejected` |
+| Early treasury drain | 365-day cliff; `CliffNotReached` | `pre_cliff_withdrawal_and_agent_spend_rejected_then_post_cliff_fixed_epoch_cap_and_rollover_work` |
+| Agent spend-cap bypass | Per-call cap, rolling window, monotonic nonce, owner-only caps | `exploit_per_call_cap_overflow_rejected`, `daily_cap_is_rolling_24h_with_conservative_25h_window` |
+
+The optional agent `pq_policy` bytes are a stored comparison only. The program does not verify a post-quantum signature and does not add a custom post-quantum scheme.
+
+Server: `POST /api/commit` for chain 900 rejects invalid Base58, wrong decoded length, the all-zero key, address-family confusion, and bids above max budget. Covered in `server/server.test.mjs`.
+
+---
+
+## Archived legacy prototypes (EVM and Soroban)
+
+The findings below were recorded against archived pre-Solana prototypes in `packages/contracts-evm` and `packages/contracts-stellar`. They are retained for history only and are **not** part of the live Solana product.
+
+Date of the original prototype review: December 25, 2026 (America/Los_Angeles)
+Archived scope:
 - `packages/contracts-evm/contracts/CiphDocksAuctionEscrow.sol`
 - `packages/contracts-evm/contracts/CiphDocksAgentWallet.sol`
 - `packages/contracts-evm/contracts/CiphDocksBidVerifier.sol`
@@ -9,26 +63,20 @@ Scope:
 - `packages/contracts-stellar/contracts/mldsa-account/src/lib.rs`
 - `packages/circuits/bid_validity.circom` & `packages/prover/src/index.ts`
 
-All findings below were identified via adversarial line-by-line review, remediated directly in the contracts, and locked down with exploit-regression tests.
-
----
-
-## Summary of Findings
+## Summary of Archived Findings
 
 | ID | Severity | Component | Summary | Status |
 |---|---|---|---|---|
-| F-01 | Critical | EVM Escrow, Soroban Auction | Untrusted `bidderHash` / `bidder_hash` parameter allowed mempool proof front-running & identity spoofing | Fixed + Tested |
-| F-02 | Critical | EVM Escrow (`seedLp`) | LP seeder could return `usdc`/`launchToken` as `lpToken` (burning escrowed USDC), spoof pre-existing LP balance, omit slippage floor, or trap unspent residuals | Fixed + Tested |
-| F-03 | High | EVM AgentWallet, Soroban ML-DSA Account v2 | Unbounded per-spend arrays (`Spend[]` / `Vec<Spend>`) allowed tiny-spend spam to DoS gas / Soroban instance storage | Fixed + Tested |
-| F-04 | High | EVM Escrow | `maxBudget > uint64.max` could create unbiddable auctions (circuit uses 64-bit range checks); `revealBid` did not enforce canonical `salt < BN254_FR` | Fixed + Tested |
-| F-05 | High | Soroban Auction | `create_forward_launch` did not reject `launch_token == usdc`, allowing settlement/sale credit key collision | Fixed + Tested |
-| F-06 | Medium | EVM Escrow | Zero-raised forward launches with LP enabled trapped `lpTokenReserve` for 7 days (`LP_SEED_WINDOW`) | Fixed + Tested |
-| F-07 | Medium | EVM Escrow, EVM AgentWallet | Non-zero-to-non-zero approve compatibility, zero-address/duplicate owner rotation bricking, self-spend griefing, fee-on-transfer & reentrancy verification | Fixed + Tested |
-| F-08 | Medium | Soroban Auction, Soroban ML-DSA Account v2 | Missing `extend_ttl` calls on instance and persistent storage writes | Fixed + Tested |
+| F-01 | Critical | EVM Escrow, Soroban Auction | Untrusted `bidderHash` / `bidder_hash` parameter allowed mempool proof front-running & identity spoofing | Fixed + Tested (archived) |
+| F-02 | Critical | EVM Escrow (`seedLp`) | LP seeder could return `usdc`/`launchToken` as `lpToken` (burning escrowed USDC), spoof pre-existing LP balance, omit slippage floor, or trap unspent residuals | Fixed + Tested (archived) |
+| F-03 | High | EVM AgentWallet, Soroban ML-DSA Account v2 | Unbounded per-spend arrays (`Spend[]` / `Vec<Spend>`) allowed tiny-spend spam to DoS gas / Soroban instance storage | Fixed + Tested (archived) |
+| F-04 | High | EVM Escrow | `maxBudget > uint64.max` could create unbiddable auctions (circuit uses 64-bit range checks); `revealBid` did not enforce canonical `salt < BN254_FR` | Fixed + Tested (archived) |
+| F-05 | High | Soroban Auction | `create_forward_launch` did not reject `launch_token == usdc`, allowing settlement/sale credit key collision | Fixed + Tested (archived) |
+| F-06 | Medium | EVM Escrow | Zero-raised forward launches with LP enabled trapped `lpTokenReserve` for 7 days (`LP_SEED_WINDOW`) | Fixed + Tested (archived) |
+| F-07 | Medium | EVM Escrow, EVM AgentWallet | Non-zero-to-non-zero approve compatibility, zero-address/duplicate owner rotation bricking, self-spend griefing, fee-on-transfer & reentrancy verification | Fixed + Tested (archived) |
+| F-08 | Medium | Soroban Auction, Soroban ML-DSA Account v2 | Missing `extend_ttl` calls on instance and persistent storage writes | Fixed + Tested (archived) |
 
----
-
-## Detailed Findings & Remediations
+## Detailed Archived Findings & Remediations
 
 ### F-01 (Critical) — On-Chain Bidder Binding Missing in `commitBid` / `commit_bid`
 - **Root Cause**: Both `CiphDocksAuctionEscrow.commitBid` and `ciphdocks-auction::commit_bid` accepted `bidderHash` / `bidder_hash` as an untrusted caller argument and passed it directly into Groth16 verification. An attacker monitoring the mempool could front-run a bidder's valid proof under a different address (especially dangerous in reverse auctions where bidding escrows 0 USDC, enabling free bidder-slot griefing).
@@ -89,19 +137,17 @@ All findings below were identified via adversarial line-by-line review, remediat
 - **Root Cause**: Persistent and instance storage entries in `ciphdocks-auction` and `ciphdocks-mldsa-account` did not call `extend_ttl`, risking archival before pull claims or key rotations on mainnet.
 - **Fix**: Added `bump_instance` and `bump_persistent` (`extend_ttl(17_280, 518_400)`) across all state writes in both Soroban contracts.
 
----
-
-## Verified Invariants
+## Archived prototype invariants
 - **Exact Escrow Conservation**: For forward launches, `sum(allocations) + unsold == saleSupply` and `sum(bidder refunds) + sellerUsdc + lpUsdcReserved == sum(bidder escrowed)` to the exact wei/stroop.
 - **Zero Admin Withdrawal**: Neither EVM nor Soroban escrow exposes any `withdraw`, `sweep`, `rescue`, `drain`, or `skim` path.
 - **Pause-New-Only & Permissionless Exit**: Pausing blocks only new auction creation; `clear`, `emergencyCancel`, and pull `claim` remain open.
 - **Trusted Setup Caveat**: `packages/circuits/artifacts/` uses a single-party dev/testnet Groth16 setup and MUST be replaced with a multi-party ceremony before mainnet deployment.
 
-## Step 4 — CiphDocksV2LpSeeder
+## Archived Step 4 — CiphDocksV2LpSeeder
 
 | ID | Severity | Component | Summary | Status |
 |---|---|---|---|---|
-| F-09 | High | CiphDocksV2LpSeeder | Seeder must only accept the escrow, reject fake/aliased LP pairs, enforce slippage and deadline, reset router allowances, and return residuals | Fixed + Tested |
+| F-09 | High | CiphDocksV2LpSeeder | Seeder must only accept the escrow, reject fake/aliased LP pairs, enforce slippage and deadline, reset router allowances, and return residuals | Fixed + Tested (archived) |
 
 ### F-09 (High) — Production V2 LP seeder adapter
 - **Design**: `CiphDocksV2LpSeeder` implements the escrow `seed` interface and an explicit `seedLp` entry with `minToken`, `minUsdc`, `minLpOut`, and `deadline`.
@@ -113,22 +159,3 @@ All findings below were identified via adversarial line-by-line review, remediat
 - **Approvals**: router allowance is zeroed before setting a new allowance and reset to zero after `addLiquidity`.
 - **Reentrancy**: `nonReentrant` on both entry points.
 - **Regression tests** (`packages/contracts-evm/test/seeder.test.mjs`): residual return, unauthorized caller, zero-LP router, USDC alias pair, slippage breach, expired deadline, reentrant callback.
-
-
-## Solana Phase 1 — `packages/contracts-solana`
-
-Native state-machine tests: 44 passed, 0 failed (`cargo test`: 28 auction, 14 agent, 2 vector). The SBPFv3 build was deployed to a local validator and exercised end to end (initialize, forward launch, commit, duplicate commit rejection, wrong-salt reveal rejection `0x19`, reveal via the Poseidon syscall at about 43k CU, pause, clear, settle, claim while paused, double-claim rejection, agent init). Devnet status: `deployed` — program `8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm` at slot `537229375`; the dumped on-chain bytecode sha256 `2ad3445ca0f23f2439c78461cd6c06b33d0acaee65bc7c08e5d7c57c051a9894` matches the local SBPFv3 artifact (258,368 bytes). The upgrade authority is the deployer `9GCMaBsQDQSMoYwDAnVH3ccAspuEkT8DPHfVS7iUGb33`, so the program remains upgradeable by that key.
-
-| Threat | Control | Regression |
-| --- | --- | --- |
-| PDA spoofing / wrong bump / wrong owner | Canonical seeds `auction`, `vault`, `bid`, `credit`, `agent`; stored bump; program-owner checks | `exploit_pda_spoofing_wrong_auction_account_rejected`, `exploit_wrong_bump_or_non_canonical_pda_rejected`, `exploit_wrong_owner_program_account_rejected`, `exploit_substituted_vault_pda_rejected`, `exploit_bid_pda_for_other_bidder_rejected` |
-| Wrong SPL mint / fake token program / Token-2022 | Circle USDC mint pinned; classic Token program only | `exploit_wrong_spl_mint_rejected`, `exploit_fake_token_program_or_token2022_substitution_rejected`, `exploit_initialize_with_non_circle_mint_rejected` |
-| Commitment replay across chain, program, auction, bidder | Domain-bound Poseidon inputs including chain 900 and bidder | `exploit_cross_chain_program_auction_bidder_replay_rejected`, `exploit_duplicate_commit_rejected`, `exploit_reveal_with_wrong_amount_or_salt_rejected_and_double_reveal_rejected` |
-| Admin withdrawal | No withdraw/sweep instruction; unknown tags rejected | `exploit_admin_withdrawal_instruction_does_not_exist` |
-| Pause blocking exits | Pause gates only new auction creation | `pause_blocks_only_new_auctions_never_withdraw_claim_or_refund` |
-| Missing signer / stolen claim | Signer checks; claim destination must be owned by the claimant | `exploit_missing_signer_cannot_commit_reveal_or_claim_for_others`, `exploit_claim_requires_owner_signature_and_owner_destination` |
-| Fee-on-transfer / balance spoofing | Vault balance delta must equal the requested amount | `exploit_fee_on_transfer_delta_mismatch_detected` |
-| Rounding / dust / overflow | Checked arithmetic; pro-rata floor; zero and dust bids rejected | `pro_rata_rounding_never_oversells_supply`, `zero_overflow_and_dust_bid_edges`, `forward_launch_clears_and_pull_claims_conserve_funds` |
-| Agent spend-cap bypass | Per-call cap, conservative 25-bucket rolling window, monotonic nonce, owner-only caps and rotation, PQ policy hook | `exploit_per_call_cap_overflow_rejected`, `daily_cap_is_rolling_24h_with_conservative_25h_window`, `exploit_replay_nonce_reuse_rejected`, `exploit_unauthorized_key_rotation_rejected`, `exploit_agent_cannot_raise_its_own_caps`, `post_quantum_policy_hook_enforced_when_required` |
-
-Server: `POST /api/commit` for chain 900 rejects invalid Base58, wrong decoded length, the all-zero key, address-family confusion with Stellar/Base, and bids above max budget. Covered in `server/server.test.mjs`.

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { ChainId } from "../dex/quotes";
 import type { WalletState } from "./WalletBar";
 import { PresetRow } from "./Presets";
@@ -8,6 +8,8 @@ import {
   type BrowserCommitResult,
   type DeploymentRecords,
 } from "../zk/commitment.ts";
+import { canWalletBidOnLaunch, fetchDevnetProgramState, type OnChainAuction } from "../solana/devnet.ts";
+import { hashedBidSummary, saltBackupFilename, shortenedWalletTag } from "../solana/launch-ux.ts";
 
 const DEMO_BIDDERS: Record<ChainId, string> = {
   base: "0x000000000000000000000000000000000000dEaD",
@@ -58,10 +60,12 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
   const [auctionId, setAuctionId] = useState("1");
   const [result, setResult] = useState<BrowserCommitResult | null>(null);
   const [saltUsed, setSaltUsed] = useState<string | null>(null);
+  const [hashedAmount, setHashedAmount] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [deployments, setDeployments] = useState<DeploymentRecords | null>(null);
+  const [solanaAuctions, setSolanaAuctions] = useState<OnChainAuction[]>([]);
 
   useEffect(() => {
     let cancelled = false;
@@ -76,9 +80,37 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
     };
   }, []);
 
+  useEffect(() => {
+    if (chain !== "solana") {
+      setSolanaAuctions([]);
+      return;
+    }
+    let cancelled = false;
+    fetchDevnetProgramState()
+      .then((state) => {
+        if (!cancelled) setSolanaAuctions(state.auctions);
+      })
+      .catch(() => {
+        if (!cancelled) setSolanaAuctions([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [chain]);
+
   const connected =
     chain === "base" ? wallets.base.address : chain === "solana" ? wallets.solana.address : wallets.stellar.address;
   const bidder = connected ?? DEMO_BIDDERS[chain];
+  const decimals = DECIMALS[chain];
+  const hashedBidBaseUnits = usdcToBaseUnits(amount, decimals);
+  const selectedSolanaAuction = useMemo(() => {
+    if (chain !== "solana" || !/^[1-9][0-9]{0,18}$/.test(auctionId.trim())) return null;
+    return solanaAuctions.find((a) => a.id.toString() === auctionId.trim()) ?? null;
+  }, [chain, auctionId, solanaAuctions]);
+  const creatorSelfBid =
+    chain === "solana" && selectedSolanaAuction
+      ? canWalletBidOnLaunch(connected, selectedSolanaAuction.creator)
+      : { allowed: true as const };
 
   useEffect(() => {
     setMaxBudget(DEFAULT_CAP[chain]);
@@ -87,16 +119,24 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
   useEffect(() => {
     setResult(null);
     setSaltUsed(null);
+    setHashedAmount(null);
     setError(null);
     setCopiedKey(null);
   }, [chain, amount, maxBudget, auctionId, bidder]);
+
+  function pickBidPreset(value: string) {
+    setAmount(value);
+  }
 
   async function generate() {
     setError(null);
     setResult(null);
     setCopiedKey(null);
-    const decimals = DECIMALS[chain];
-    const bidAmount = usdcToBaseUnits(amount, decimals);
+    if (chain === "solana" && selectedSolanaAuction && connected && !creatorSelfBid.allowed) {
+      setError(creatorSelfBid.reason ?? "Launch creator cannot bid on their own auction. Use a separate bidder wallet.");
+      return;
+    }
+    const bidAmount = hashedBidBaseUnits;
     const cap = usdcToBaseUnits(maxBudget, decimals);
     if (!bidAmount || bidAmount === "0") {
       setError("Enter a valid positive USDC bid amount.");
@@ -123,6 +163,7 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
         deployments,
       });
       setSaltUsed(salt);
+      setHashedAmount(amount.trim());
       setResult(data);
     } catch (e) {
       if (e instanceof BrowserCommitError) {
@@ -153,7 +194,8 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
       network: result.network,
       auctionId: auctionId.trim(),
       bidder,
-      bidUsdc: amount.trim(),
+      bidderShort: shortenedWalletTag(bidder),
+      bidUsdc: (hashedAmount ?? amount).trim(),
       maxBudgetUsdc: maxBudget.trim(),
       salt: saltUsed,
       commitment: result.commitment,
@@ -165,12 +207,14 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "ciphdocks-sealed-bid-salt-" + result.chainId + "-auction-" + auctionId.trim() + ".json";
+    a.download = saltBackupFilename(auctionId.trim(), bidder);
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
   }
+
+  const selfBidBlocked = chain === "solana" && Boolean(connected) && Boolean(selectedSolanaAuction) && !creatorSelfBid.allowed;
 
   return (
     <section className="card" aria-label="Browser sealed-bid commitment builder">
@@ -214,8 +258,19 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
           { label: "$500", value: "500" },
         ]}
         current={amount}
-        onPick={setAmount}
+        onPick={pickBidPreset}
       />
+
+      <div className="notice small" aria-live="polite">
+        <strong>Exact amount that will be hashed:</strong> {hashedBidSummary(amount, hashedBidBaseUnits)}
+      </div>
+
+      {selfBidBlocked && (
+        <p className="notice warn" role="alert">
+          <strong>Creator self-bid blocked:</strong> The connected wallet created Launch #{selectedSolanaAuction?.id.toString()}.
+          Switch to a separate bidder wallet before computing a local commitment. On-chain submission would fail with CreatorSelfBidForbidden.
+        </p>
+      )}
 
       <div className="grid-2">
         <label className="field">
@@ -237,7 +292,7 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
         Bidder: <span className="mono">{bidder}</span> {!connected ? "(demo address — connect wallet in header to bind yours)" : ""}
       </div>
 
-      <button className="btn primary" type="button" onClick={generate} disabled={loading}>
+      <button className="btn primary" type="button" onClick={generate} disabled={loading || selfBidBlocked}>
         {loading ? "Computing Poseidon hash locally…" : "Compute Local Commitment"}
       </button>
 
@@ -250,6 +305,10 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
             <span className="badge ok">Local · Private</span>
           </div>
           <div className="row between">
+            <span>Hashed bid amount</span>
+            <span>${hashedAmount ?? amount} USDC</span>
+          </div>
+          <div className="row between">
             <span>Commitment (hex)</span>
             <span className="mono">{result.commitmentHex.slice(0, 18)}…{result.commitmentHex.slice(-8)}</span>
           </div>
@@ -259,6 +318,7 @@ export function CommitmentBuilder({ chain, wallets }: { chain: ChainId; wallets:
           </div>
           <div className="notice warn">
             <strong>Save your secret salt:</strong> It never leaves your browser and is required to reveal your bid later.
+            Backup files include Auction ID and bidder wallet {shortenedWalletTag(bidder)}.
           </div>
           <div className="row wrap">
             <button type="button" className="btn" onClick={() => copyValue("salt", saltUsed)}>

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } f
 import type { ChainId } from "../dex/quotes";
 import type { useWallets } from "./WalletBar";
 import { PresetRow } from "./Presets";
+import { CopyAddress } from "./CopyAddress.tsx";
 import { TreasuryCliffBadge } from "./TreasuryCliffBadge.tsx";
 import {
   FAIR_LAUNCH_MIN_AUCTION_BPS,
@@ -83,6 +84,15 @@ import {
   savePendingBidReceipt,
   type SealedBidReceipt,
 } from "../solana/receipts.ts";
+import {
+  DEFAULT_DEVNET_COMMIT_MINUTES,
+  DEFAULT_DEVNET_REVEAL_MINUTES,
+  computeLaunchAllocationDisplay,
+  formatRevealWindowLabel,
+  hashedBidSummary,
+  receiptWalletMismatchMessage,
+  saltBackupFilename,
+} from "../solana/launch-ux.ts";
 
 type WalletsHook = ReturnType<typeof useWallets>;
 type PanelMode = "launches" | "create";
@@ -290,10 +300,10 @@ export function ForwardLaunchPanel({
   const [lpQuoteBpsInput, setLpQuoteBpsInput] = useState("5000");
   const [lpQuotePercentInput, setLpQuotePercentInput] = useState("50");
   const [commitInput, setCommitInput] = useState(() =>
-    toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 15 * 60),
+    toDatetimeLocalValue(Math.floor(Date.now() / 1000) + DEFAULT_DEVNET_COMMIT_MINUTES * 60),
   );
   const [revealInput, setRevealInput] = useState(() =>
-    toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 30 * 60),
+    toDatetimeLocalValue(Math.floor(Date.now() / 1000) + DEFAULT_DEVNET_REVEAL_MINUTES * 60),
   );
   const [reviewSummary, setReviewSummary] = useState<ReviewSummary | null>(null);
 
@@ -739,7 +749,7 @@ export function ForwardLaunchPanel({
       return;
     }
     if (!trimmedAgent || !isNonZeroSolanaAddress(trimmedAgent)) {
-      setActionError("AI-Agent Spender Wallet is required and must be a valid non-zero Base58 Solana address for atomic full-supply locking.");
+      setActionError("Post-Lock Spending Wallet is required and must be a valid non-zero Base58 Solana address for atomic full-supply locking.");
       return;
     }
     if (!mintInspection.mint.mintAuthorityRevoked) {
@@ -995,6 +1005,7 @@ export function ForwardLaunchPanel({
         auctionId: selectedAuction.id.toString(),
         launchPda: derivedLaunchPda,
         bidder: solanaAddress,
+        bidderShort: solanaAddress.slice(0, 6),
         bidAmountBaseUnits: bidPriceBase.toString(),
         maxBudgetBaseUnits: selectedAuction.maxBudget.toString(),
         saltHex: bytesToHex(salt),
@@ -1057,6 +1068,10 @@ export function ForwardLaunchPanel({
     }
     if (!activeReceipt) {
       setActionError("No local reveal receipt found for this launch. Import your JSON salt backup first.");
+      return;
+    }
+    if (activeReceipt.bidder !== solanaAddress) {
+      setActionError(receiptWalletMismatchMessage(activeReceipt.bidder, solanaAddress));
       return;
     }
     setActionError(null);
@@ -1377,14 +1392,11 @@ export function ForwardLaunchPanel({
       <p className="muted small">
         Live non-custodial SPL-USDC uniform-clearing launchpad on{" "}
         <strong>Solana Devnet</strong> (Program{" "}
-        <a
+        <CopyAddress
+          address={SOLANA_DEVNET_PROGRAM_ID}
+          label="CiphDocks Program ID"
           href={devnetAddressExplorerUrl(SOLANA_DEVNET_PROGRAM_ID)}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="mono"
-        >
-          {shortAddr(SOLANA_DEVNET_PROGRAM_ID)}
-        </a>
+        />
         ). Plaintext bids and salts stay strictly inside your browser until reveal.
       </p>
 
@@ -1892,11 +1904,17 @@ export function ForwardLaunchPanel({
               <small className="ux-help">Buyers must reveal their bids before this time; the auction can then settle.</small>
             </label>
           </div>
+          {parseDatetimeLocalSec(commitInput) && parseDatetimeLocalSec(revealInput) && (
+            <p className="notice small">
+              {formatRevealWindowLabel(parseDatetimeLocalSec(commitInput)!, parseDatetimeLocalSec(revealInput)!)}
+              {" "}The default Devnet reveal window is {DEFAULT_DEVNET_REVEAL_MINUTES - DEFAULT_DEVNET_COMMIT_MINUTES} minutes so mobile wallets have time to switch accounts.
+            </p>
+          )}
 
           <div className="row wrap gap">
             <span className="muted small">Quick Devnet windows:</span>
-            <button type="button" className="preset-chip" onClick={() => applyDeadlinePreset(10, 20)}>
-              +10m / +20m
+            <button type="button" className="preset-chip" onClick={() => applyDeadlinePreset(10, 40)}>
+              +10m bid / +30m reveal
             </button>
             <button type="button" className="preset-chip" onClick={() => applyDeadlinePreset(60, 120)}>
               +1h / +2h
@@ -2048,9 +2066,11 @@ export function ForwardLaunchPanel({
                     </div>
                     <div className="mono">
                       LpReserve PDA:{" "}
-                      <a href={devnetAddressExplorerUrl(lp.address)} target="_blank" rel="noopener noreferrer">
-                        {shortAddr(lp.address)}
-                      </a>
+                      <CopyAddress
+                        address={lp.address}
+                        label="LP Reserve PDA"
+                        href={devnetAddressExplorerUrl(lp.address)}
+                      />
                       {lp.seeded && lp.poolState !== ZERO_PUBKEY_BASE58 ? (
                         <>
                           {" "}· Raydium Pool:{" "}
@@ -2068,23 +2088,17 @@ export function ForwardLaunchPanel({
               <div className="small" style={{ display: "grid", gap: 4 }}>
                 <div>
                   Launch PDA:{" "}
-                  <a
+                  <CopyAddress
+                    address={selectedAuction.address}
+                    label="Launch PDA"
                     href={devnetAddressExplorerUrl(selectedAuction.address)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="mono"
-                  >
-                    {shortAddr(selectedAuction.address)}
-                  </a>{" "}
+                  />{" "}
                   · Mint:{" "}
-                  <a
+                  <CopyAddress
+                    address={selectedAuction.launchMint}
+                    label="Launch mint"
                     href={devnetAddressExplorerUrl(selectedAuction.launchMint)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="mono"
-                  >
-                    {shortAddr(selectedAuction.launchMint)}
-                  </a>
+                  />
                 </div>
                 <div>
                   Creator Wallet:{" "}
@@ -2122,20 +2136,22 @@ export function ForwardLaunchPanel({
                     })()}
                   </div>
                   {(() => {
-                    const totalSupply = selectedMintInfo?.supply ?? selectedAuction.saleSupply;
+                    const lp = state.lpReserves.find((r) => r.auctionId === selectedAuction.id);
                     const lockedAmt = selectedTreasury?.lockedAmount ?? 0n;
-                    const liqAmt =
-                      totalSupply > selectedAuction.saleSupply + lockedAmt
-                        ? totalSupply - selectedAuction.saleSupply - lockedAmt
-                        : 0n;
-                    const denom = totalSupply > 0n ? totalSupply : 1n;
-                    const pct = (n: bigint) => ((Number((n * 10_000n) / denom)) / 100).toFixed(1) + "%";
+                    const lpAmt = lp?.lpTokenAmount ?? 0n;
+                    const split = computeLaunchAllocationDisplay({
+                      auctionEscrow: selectedAuction.saleSupply,
+                      lpReserve: lpAmt,
+                      lockedTreasury: lockedAmt,
+                      mintSupply: selectedMintInfo?.supply ?? null,
+                    });
                     return (
                       <div style={{ display: "grid", gap: 4 }}>
                         <div>
-                          Auction Escrow: <strong>{formatBaseUnits(selectedAuction.saleSupply, selectedMintDecimals)}</strong> ({pct(selectedAuction.saleSupply)}) ·{" "}
-                          Unescrowed (Creator / Liquidity): <strong>{formatBaseUnits(liqAmt, selectedMintDecimals)}</strong> ({pct(liqAmt)}) ·{" "}
-                          Locked Dev/Agent Treasury: <strong>{formatBaseUnits(lockedAmt, selectedMintDecimals)}</strong> ({pct(lockedAmt)})
+                          Total mint supply: <strong>{formatBaseUnits(split.totalMintSupply, selectedMintDecimals)}</strong> ({split.totalPct}) ·{" "}
+                          Auction Escrow: <strong>{formatBaseUnits(split.auctionEscrow, selectedMintDecimals)}</strong> ({split.auctionPct}) ·{" "}
+                          Raydium Auto-LP Reserve: <strong>{formatBaseUnits(split.lpReserve, selectedMintDecimals)}</strong> ({split.lpPct}) ·{" "}
+                          Locked Treasury: <strong>{formatBaseUnits(split.lockedTreasury, selectedMintDecimals)}</strong> ({split.treasuryPct})
                         </div>
                         <div className="muted">
                           Creator:{" "}
@@ -2145,14 +2161,16 @@ export function ForwardLaunchPanel({
                           {derivedTreasuryPda && (
                             <>
                               {" "}· Locked Treasury PDA:{" "}
-                              <a href={devnetAddressExplorerUrl(derivedTreasuryPda)} target="_blank" rel="noopener noreferrer" className="mono">
-                                {shortAddr(derivedTreasuryPda)}
-                              </a>
+                              <CopyAddress
+                                address={derivedTreasuryPda}
+                                label="Treasury PDA"
+                                href={devnetAddressExplorerUrl(derivedTreasuryPda)}
+                              />
                             </>
                           )}
                           {selectedTreasury ? (
                             <>
-                              {" "}· AI-Agent Spender:{" "}
+                              {" "}· Post-Lock Spending Wallet:{" "}
                               <a href={devnetAddressExplorerUrl(selectedTreasury.agentSpender)} target="_blank" rel="noopener noreferrer" className="mono">
                                 {shortAddr(selectedTreasury.agentSpender)}
                               </a>{" "}
@@ -2171,6 +2189,9 @@ export function ForwardLaunchPanel({
                 <div className="muted">
                   Commit ends: {formatDualTime(selectedAuction.commitDeadline)} · Reveal ends:{" "}
                   {formatDualTime(selectedAuction.revealDeadline)}
+                </div>
+                <div className="notice small">
+                  {formatRevealWindowLabel(selectedAuction.commitDeadline, selectedAuction.revealDeadline)}
                 </div>
                 {selectedAuction.status === "cleared" && (
                   <div className="notice ok small">
@@ -2196,7 +2217,7 @@ export function ForwardLaunchPanel({
                     </div>
                   ) : solanaAddress && !creatorBidGuard.allowed ? (
                     <div className="notice warn small" role="alert">
-                      <strong>Self-Bid Blocked:</strong> {creatorBidGuard.reason}
+                      <strong>Creator self-bid blocked:</strong> {creatorBidGuard.reason} Switch to a separate bidder wallet before computing a local commitment.
                     </div>
                   ) : (
                     <>
@@ -2212,6 +2233,30 @@ export function ForwardLaunchPanel({
                         />
                         <small className="ux-help">Enter the total USDC you want to spend; everyone pays the same final price per token.</small>
                       </label>
+                      <PresetRow
+                        label="Quick bid presets"
+                        options={[
+                          { label: "$10", value: "10" },
+                          { label: "$25", value: "25" },
+                          { label: "$100", value: "100" },
+                          { label: "$500", value: "500" },
+                        ]}
+                        current={bidPriceUsdc}
+                        onPick={setBidPriceUsdc}
+                      />
+                      <div className="notice small" aria-live="polite">
+                        <strong>Exact amount that will be hashed:</strong>{" "}
+                        {hashedBidSummary(
+                          bidPriceUsdc,
+                          (() => {
+                            try {
+                              return parseDecimalToBaseUnits(bidPriceUsdc, SOLANA_DEVNET_USDC_DECIMALS).toString();
+                            } catch {
+                              return null;
+                            }
+                          })(),
+                        )}
+                      </div>
                       {bidPreview && (
                         <div className="muted small">
                           Escrowed at commit: {"$" + formatBaseUnits(selectedAuction.maxBudget, SOLANA_DEVNET_USDC_DECIMALS)} Devnet
@@ -2247,7 +2292,7 @@ export function ForwardLaunchPanel({
                       className="btn subtle"
                       onClick={() =>
                         triggerJsonDownload(
-                          "ciphdocks-devnet-launch-" + pendingReceipt.auctionId + "-pending-receipt.json",
+                          saltBackupFilename(pendingReceipt.auctionId, pendingReceipt.bidder),
                           exportReceiptJson(pendingReceipt),
                         )
                       }
@@ -2287,7 +2332,7 @@ export function ForwardLaunchPanel({
                         className="btn subtle"
                         onClick={() =>
                           triggerJsonDownload(
-                            "ciphdocks-devnet-launch-" + activeReceipt.auctionId + "-receipt.json",
+                            saltBackupFilename(activeReceipt.auctionId, activeReceipt.bidder),
                             exportReceiptJson(activeReceipt),
                           )
                         }
@@ -2488,8 +2533,14 @@ export function ForwardLaunchPanel({
                 </>
               )}
               {reviewSummary.treasuryLock && (
-                <div><strong>Team 1-Year Lock:</strong> {reviewSummary.treasuryLock.lockedAmountFormatted} tokens for {reviewSummary.treasuryLock.cliffDays.toString()} days</div>
+                <>
+                  <div><strong>Team 1-Year Lock:</strong> {reviewSummary.treasuryLock.lockedAmountFormatted} tokens for {reviewSummary.treasuryLock.cliffDays.toString()} days</div>
+                  <div><strong>Post-Lock Spending Wallet:</strong> <span className="mono">{reviewSummary.treasuryLock.agentSpender}</span></div>
+                </>
               )}
+              <div>
+                {formatRevealWindowLabel(reviewSummary.commitDeadline, reviewSummary.revealDeadline)}
+              </div>
               {reviewSummary.needsInitialize && (
                 <p className="notice warn small">
                   The Devnet program Config PDA is not initialized yet. This transaction will

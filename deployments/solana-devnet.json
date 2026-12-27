@@ -28,7 +28,8 @@
     "matches": true
   },
   "localVerification": {
-    "nativeTests": "44 passed, 0 failed",
+    "nativeTests": "119 passed, 0 failed",
+    "cpiTests": "7 passed, 0 failed",
     "localValidator": "SBPFv3 program deployed and exercised: initialize, forward launch, commit, reveal, pause, clear, settle, claim while paused, agent init",
     "localProgramId": "69jd9qRvtjfEpS3TW7uyGb42StTunDb8Dz3H1DcQ6nma"
   },

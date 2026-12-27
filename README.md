@@ -135,7 +135,7 @@ cd packages/contracts-solana && cargo test --offline
 # CPI crate: 7 tests
 cd packages/ciphdocks-cpi && cargo test --offline
 
-# Web, server, and agent suite: 246 tests
+# Web, server, and agent suite: 271 tests
 pnpm test
 ```
 
@@ -143,8 +143,8 @@ pnpm test
 | --- | --- | --- |
 | Solana program | `cd packages/contracts-solana && cargo test --offline` | 119 (adversarial security 41, agent 14, auction 28, min-raise graduation 9, Raydium Auto-LP 12, treasury 13, vectors 2) |
 | CPI crate | `cd packages/ciphdocks-cpi && cargo test --offline` | 7 |
-| Web, server & agents | `pnpm test` | 246 (agents 14, x402 facilitator 18, prover 15, EVM test harness 21, web & server 178) |
-| **Total** | | **372** |
+| Web, server & agents | `pnpm test` | 271 (agents 14, x402 facilitator 18, prover 15, EVM test harness 21, web & server 203) |
+| **Total** | | **397** |
 
 ---
 

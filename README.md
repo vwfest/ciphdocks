@@ -34,7 +34,7 @@ Recorded in [`deployments/solana-devnet.json`](./deployments/solana-devnet.json)
 | Network | `solana:devnet` |
 | Program ID | [`8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm`](https://explorer.solana.com/address/8se5AudS94Uok6UZqaHYPUXTwpHuc3V6zGqsgZfHDyZm?cluster=devnet) (executable, `BPFLoaderUpgradeab1e11111111111111111111111`) |
 | Deploy transaction | [`3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy`](https://explorer.solana.com/tx/3obdrrTq71dEc4R6rLGubpZvi88axs6GqAPbN9TKma5hmFwWYPh9Xjw6exNSiz5gLg31ZjRc9gYTayExCtAtjcwy?cluster=devnet) |
-| Config PDA | [`3kFt3EvKk3Pnnh4GtbJ5q9HYEFtGDwyp9pVvh49BTFHE`](https://explorer.solana.com/address/3kFt3EvKk3Pnnh4GtbJ5q9HYEFtGDwyp9pVvh49BTFHE?cluster=devnet) (`chain_id = 900`, `next_auction_id = 5`, `paused_new = false`) |
+| Config PDA | [`3kFt3EvKk3Pnnh4GtbJ5q9HYEFtGDwyp9pVvh49BTFHE`](https://explorer.solana.com/address/3kFt3EvKk3Pnnh4GtbJ5q9HYEFtGDwyp9pVvh49BTFHE?cluster=devnet) (`chain_id = 900`, `next_auction_id = 7`, `paused_new = false`) |
 | Circle Devnet USDC mint | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` (6 decimals, classic SPL Token) |
 | Raydium CPMM Devnet program | `CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy4n2BHAbHkCW` |
 | Program source | `packages/contracts-solana` (Apache-2.0) |
@@ -43,15 +43,43 @@ Recorded in [`deployments/solana-devnet.json`](./deployments/solana-devnet.json)
 
 | | Auction #3 | Auction #4 |
 | --- | --- | --- |
-| Status | Cleared | Open (bidding and reveal windows have ended; ready to clear) |
+| Status | Cleared | Cleared |
 | Auction PDA | [`EqzjTMhmXdqJBG43yhFwJadXNdhwJJLHp749p1WSyM9s`](https://explorer.solana.com/address/EqzjTMhmXdqJBG43yhFwJadXNdhwJJLHp749p1WSyM9s?cluster=devnet) | [`9ccGiwEZgH93atBsW4BGpv7MJYB3aY39hENWYrvR1CwW`](https://explorer.solana.com/address/9ccGiwEZgH93atBsW4BGpv7MJYB3aY39hENWYrvR1CwW?cluster=devnet) |
 | Launch mint | `4VFnxjVZvoyczXABXTWw3TXEXsqRDWiutudZimAQW9hV` | `DHvDt7iQkMBKrqtgnWnMoEEaiTZ6K1X3jFyyj1XCiEvx` |
 | Keyless `TreasuryVault` PDA | `9qtdXU8YLmEiLoUyte7LeWKLUBFttCBk2QemawcdEnY9` | `DozU61aKU2xSHgxXF1bg75pjrtNzU8VmJY76Wr2G2GJk` |
 | SPL token vault PDA | `BkxNLf75wRqqc9wwrHqhbW2guad7QA1pVCqocexxCNeg` | `6i64HUzNhBXRY4sEawHJGSedyhPHRYFP95VaDmzQ43ri` |
 | Locked / spent | `500,000` tokens locked, `0` spent | `500,000` tokens locked, `0` spent |
 | Cliff | 365 days; unlock `2027-12-26 17:52:56 UTC` | 365 days; unlock `2027-12-26 18:57:52 UTC` |
+| Clear transaction | — | [`2MGXb9mrwJ9KCqbV2PQsZ7tBb9FfjT7P1dgi72FcDJzF6j3E8sGfN2tNHP6zfPQHeZgFrZ7mvJZWR1nQuww1qSpV`](https://explorer.solana.com/tx/2MGXb9mrwJ9KCqbV2PQsZ7tBb9FfjT7P1dgi72FcDJzF6j3E8sGfN2tNHP6zfPQHeZgFrZ7mvJZWR1nQuww1qSpV?cluster=devnet) |
 
-Both auctions use the 2,235-byte V1 auction layout. Their public auction allocation is `300,000` of the `1,000,000` token mint supply (30%, above the 20% floor), and each team vault holds `500,000` tokens. They were created before the atomic full-supply launch instructions, so they demonstrate the sealed-bid auction and the keyless 365-day vault; they do not have Raydium LP reserve accounts. Live Devnet transactions that attempted early withdrawals from Auction #4's vault, by both the creator and the authorized agent, were rejected with `CliffNotReached` (see the Security tab on ciphdocks.com).
+Both auctions use the 2,235-byte V1 auction layout. Their public auction allocation is `300,000` of the `1,000,000` token mint supply (30%, above the 20% floor), and each team vault holds `500,000` tokens. They were created before the atomic full-supply launch instructions, so they demonstrate the sealed-bid auction and the keyless 365-day vault; they do not have Raydium LP reserve accounts. Live Devnet transactions that attempted early withdrawals from Auction #4's vault, by both the creator and the authorized agent, were rejected with `CliffNotReached` (see the Security tab on ciphdocks.com). Auction #4 was later cleared on Devnet; the clear transaction above finalized with `err = null`.
+
+### Live Devnet Launch #6: V3 Atomic Fair Launch + Raydium CPMM Auto-LP
+
+Launch #6 is the first live Devnet proof of the V3 atomic 60/20/20 fair launch followed by a single-transaction `SeedRaydiumCpmmLp` (tag 23) pool seed. All listed transactions finalized on 2026-12-27 with `err = null`.
+
+| Item | Value |
+| --- | --- |
+| Status | Cleared; LP reserve `seeded = true` |
+| Layout | V3 (`2,245` bytes), `lpQuoteBps = 5000` |
+| Launch PDA | [`3xeMGcaCsR9L9CS7UppWLnaNYb46XZwdNe6YkpUcu2gb`](https://explorer.solana.com/address/3xeMGcaCsR9L9CS7UppWLnaNYb46XZwdNe6YkpUcu2gb?cluster=devnet) |
+| Launch mint | [`2cw3em6e26M8QN294Hrh9CVBT2vWJMggwpAoyQKJMaH7`](https://explorer.solana.com/address/2cw3em6e26M8QN294Hrh9CVBT2vWJMggwpAoyQKJMaH7?cluster=devnet) (classic SPL, 6 decimals, `1,000,000` supply, mint and freeze authority revoked) |
+| Raised / sold | `1` USDC raised, `600,000` tokens sold |
+| Treasury PDA | [`5haoF2UFAtt2m2dQ9bDQtZFGDXXUyP2SkY9kJ4JijXYd`](https://explorer.solana.com/address/5haoF2UFAtt2m2dQ9bDQtZFGDXXUyP2SkY9kJ4JijXYd?cluster=devnet) (`200,000` tokens, 365-day cliff; vault [`HBMr7en4cGzawDWyr4Y8DFQJkTcSKZpmcVKiSL8wyX7L`](https://explorer.solana.com/address/HBMr7en4cGzawDWyr4Y8DFQJkTcSKZpmcVKiSL8wyX7L?cluster=devnet)) |
+| LP Reserve PDA | [`8ME4rmMpJaXKhJzxfSJAkxghy73hkrxn5NnUPjx7R6Pd`](https://explorer.solana.com/address/8ME4rmMpJaXKhJzxfSJAkxghy73hkrxn5NnUPjx7R6Pd?cluster=devnet) (`200,000` tokens + `0.5` USDC) |
+| Raydium CPMM pool | [`H96QYif5mrWiPN7MPWRFUpHQFdVrmH8UNUs6qZuCvhWm`](https://explorer.solana.com/address/H96QYif5mrWiPN7MPWRFUpHQFdVrmH8UNUs6qZuCvhWm?cluster=devnet) (owned by `CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy4n2BHAbHkCW`) |
+| LP mint | `8gf2sWVUNPq4vL5U91ANrUte5Sez1z2quVR19sq9wUL8` |
+| Pool launch-token vault | `5nyMwMrVUGED14LbiCqGhi1FYHSHC5K9ZvBRTHjs4FG6` (`200,000` tokens) |
+| Pool USDC vault | `3p5Ez97oN9pzWcqs6zieS1Kh86YoHoMEXefTrScPWJua` (`0.5` USDC) |
+
+| Step | Transaction |
+| --- | --- |
+| Create and lock SPL mint | [`A1HM5ZJaRhYpx1ypTKUxQdBZi4grpJcrwN7Luook9UqsvR7j9ZPCaNcw2gyP5ZDHBAtvm7MH1gj6xYGF55SCTGo`](https://explorer.solana.com/tx/A1HM5ZJaRhYpx1ypTKUxQdBZi4grpJcrwN7Luook9UqsvR7j9ZPCaNcw2gyP5ZDHBAtvm7MH1gj6xYGF55SCTGo?cluster=devnet) |
+| `CreateFairLaunchAtomicWithLp` | [`VrwQQzn43CNR39caP6xF2P4MoyCJmdsppsz41zEeipeyVGuMAu28HhHrvAhwvyQCYkZq4Pheq9Zg2oG1D5Xx7KY`](https://explorer.solana.com/tx/VrwQQzn43CNR39caP6xF2P4MoyCJmdsppsz41zEeipeyVGuMAu28HhHrvAhwvyQCYkZq4Pheq9Zg2oG1D5Xx7KY?cluster=devnet) |
+| `CommitBid` | [`NzThEMqcwTr1F54w5QtQKKkdj1hkmvrvwKP8yK922rhoUozq39ijvpAa1vptS1RY7Up3Rab7XT5ytAtqorBh4or`](https://explorer.solana.com/tx/NzThEMqcwTr1F54w5QtQKKkdj1hkmvrvwKP8yK922rhoUozq39ijvpAa1vptS1RY7Up3Rab7XT5ytAtqorBh4or?cluster=devnet) |
+| `RevealBid` | [`2mrRTfyvEgigCPYX279eeeFW78JxcEGF89UR7ELG76bEUtd4mq6oB8RUhzKFuGm1ppWwJt3K8wbncQ3FmhCehsCK`](https://explorer.solana.com/tx/2mrRTfyvEgigCPYX279eeeFW78JxcEGF89UR7ELG76bEUtd4mq6oB8RUhzKFuGm1ppWwJt3K8wbncQ3FmhCehsCK?cluster=devnet) |
+| `ClearAuction` | [`5GEWtED4nFmAcAEtNmCiPD8t4rr7gLkD88eWSckM7ZFZjcBs8WjwJVp46Gvj5VSGHThsiZPfcA6A5DpE71MhdVLj`](https://explorer.solana.com/tx/5GEWtED4nFmAcAEtNmCiPD8t4rr7gLkD88eWSckM7ZFZjcBs8WjwJVp46Gvj5VSGHThsiZPfcA6A5DpE71MhdVLj?cluster=devnet) |
+| `SeedRaydiumCpmmLp` | [`5257HuGaePJ4t6H3Bjn5jabfNHWF8gQe4MdHw5e5TMv4yAtrFYasKuopeZycypKVS6xNBb6JzTFGRfwHnaz3S6T5`](https://explorer.solana.com/tx/5257HuGaePJ4t6H3Bjn5jabfNHWF8gQe4MdHw5e5TMv4yAtrFYasKuopeZycypKVS6xNBb6JzTFGRfwHnaz3S6T5?cluster=devnet) |
 
 ---
 

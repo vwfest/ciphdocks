@@ -233,7 +233,11 @@ test("landing, How It Works, and Security & Audits tabs render independently", a
       "CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy4n2BHAbHkCW",
       "EqzjTMhmXdqJBG43yhFwJadXNdhwJJLHp749p1WSyM9s",
       "9ccGiwEZgH93atBsW4BGpv7MJYB3aY39hENWYrvR1CwW",
-      "366,633 CU", "355,600 CU", "Custom(52)", 'id="lp-agent-proof"',
+      "3xeMGcaCsR9L9CS7UppWLnaNYb46XZwdNe6YkpUcu2gb",
+      "H96QYif5mrWiPN7MPWRFUpHQFdVrmH8UNUs6qZuCvhWm",
+      "5257HuGaePJ4t6H3Bjn5jabfNHWF8gQe4MdHw5e5TMv4yAtrFYasKuopeZycypKVS6xNBb6JzTFGRfwHnaz3S6T5",
+      "2MGXb9mrwJ9KCqbV2PQsZ7tBb9FfjT7P1dgi72FcDJzF6j3E8sGfN2tNHP6zfPQHeZgFrZ7mvJZWR1nQuww1qSpV",
+      "366,633 CU", "355,600 CU", "Custom(52)", 'id="lp-agent-proof"', 'id="sec-launch6"',
     ]) assert.ok(security.includes(text), text);
 
     const how = render("?tab=how-it-works");

@@ -10,6 +10,11 @@ import {
 } from "../solana/security-proof.ts";
 import { TreasuryCliffBadge } from "./TreasuryCliffBadge.tsx";
 import { AdversarialAgentProofPanel } from "./AdversarialAgentProofPanel.tsx";
+import {
+  AUCTION4_CLEAR_PROOF,
+  LAUNCH6_AUTO_LP_PROOF,
+  explorerTxUrl,
+} from "../solana/launch6-proof.ts";
 import "./landing.css";
 import "./ux-polish.css";
 
@@ -85,7 +90,7 @@ export function SecurityPage() {
         </header>
 
         <nav className="ux-jump" aria-label="Security sections">
-          {[["sec-program", "Program"], ["sec-treasuries", "Treasury locks"], ["lp-agent-proof", "Agent attack tests"], ["sec-scorecard", "Stress tests"]].map(([id, label]) => (
+          {[["sec-program", "Program"], ["sec-treasuries", "Treasury locks"], ["sec-launch6", "Launch #6 Auto-LP"], ["lp-agent-proof", "Agent attack tests"], ["sec-scorecard", "Stress tests"]].map(([id, label]) => (
             <button type="button" key={id} onClick={() => document.getElementById(id)?.scrollIntoView({ block: "start" })}>{label}</button>
           ))}
         </nav>
@@ -133,6 +138,12 @@ export function SecurityPage() {
                     <ExplorerLinks address={target.address} label={"Auction #" + target.id} />
                   </div>
                   <code className="ux-address">{target.address}</code>
+                  {target.id === 4n ? (
+                    <p className="ux-note">
+                      Recorded status: cleared ·{" "}
+                      <a href={explorerTxUrl(AUCTION4_CLEAR_PROOF.clearTx)} target="_blank" rel="noopener noreferrer">ClearAuction transaction on Solana Explorer ↗</a>
+                    </p>
+                  ) : null}
                   {live ? (
                     <>
                       <p className="ux-note">Live · V{live.layoutVersion} auction · {live.status} · {formatBaseUnits(live.treasury.lockedAmount, 6)} tokens locked · totalSpent = {live.treasury.totalSpent.toString()}</p>
@@ -183,6 +194,38 @@ export function SecurityPage() {
             </div>
           </details>
         </section>
+
+        <section className="ux-card" id="sec-launch6" aria-labelledby="sec-launch6-title">
+          <div className="ux-card-head">
+            <div>
+              <div className="lp-kicker">03 / LIVE AUTO-LP PROOF</div>
+              <h2 id="sec-launch6-title">Launch #6 V3 Atomic Fair Launch + Raydium CPMM Auto-LP</h2>
+            </div>
+            <ExplorerLinks address={LAUNCH6_AUTO_LP_PROOF.auctionPda} label="Launch #6 PDA" />
+          </div>
+          <p className="ux-note">
+            Finalized Solana Devnet proof recorded on 2026-12-27. Launch #6 cleared after raising {LAUNCH6_AUTO_LP_PROOF.raisedUsdc} USDC and selling {LAUNCH6_AUTO_LP_PROOF.soldTokens} tokens, then seeded a Raydium CPMM pool in one <code>SeedRaydiumCpmmLp</code> transaction. LP reserve <code>seeded = true</code> with {LAUNCH6_AUTO_LP_PROOF.lpReserveTokens} tokens and {LAUNCH6_AUTO_LP_PROOF.lpReserveUsdc} USDC.
+          </p>
+          <dl className="ux-details">
+            <div className="ux-wide"><dt>Launch #6 PDA</dt><dd><code>{LAUNCH6_AUTO_LP_PROOF.auctionPda}</code><ExplorerLinks address={LAUNCH6_AUTO_LP_PROOF.auctionPda} label="Launch #6 PDA" /></dd></div>
+            <div className="ux-wide"><dt>Launch mint</dt><dd><code>{LAUNCH6_AUTO_LP_PROOF.launchMint}</code><ExplorerLinks address={LAUNCH6_AUTO_LP_PROOF.launchMint} label="Launch #6 mint" /></dd></div>
+            <div><dt>Layout / LP share</dt><dd><span>V3 · <code>lpQuoteBps = {LAUNCH6_AUTO_LP_PROOF.lpQuoteBps}</code></span></dd></div>
+            <div><dt>Raised / sold</dt><dd><span>{LAUNCH6_AUTO_LP_PROOF.raisedUsdc} USDC · {LAUNCH6_AUTO_LP_PROOF.soldTokens} tokens</span></dd></div>
+            <div className="ux-wide"><dt>Treasury PDA</dt><dd><span><code>{LAUNCH6_AUTO_LP_PROOF.treasuryPda}</code> · {LAUNCH6_AUTO_LP_PROOF.treasuryLockedTokens} tokens locked for 365 days</span><ExplorerLinks address={LAUNCH6_AUTO_LP_PROOF.treasuryPda} label="Launch #6 treasury" /></dd></div>
+            <div className="ux-wide"><dt>LP Reserve PDA</dt><dd><code>{LAUNCH6_AUTO_LP_PROOF.lpReservePda}</code><ExplorerLinks address={LAUNCH6_AUTO_LP_PROOF.lpReservePda} label="Launch #6 LP reserve" /></dd></div>
+            <div className="ux-wide"><dt>Raydium CPMM pool</dt><dd><code>{LAUNCH6_AUTO_LP_PROOF.raydiumPool}</code><ExplorerLinks address={LAUNCH6_AUTO_LP_PROOF.raydiumPool} label="Launch #6 Raydium CPMM pool" /></dd></div>
+            <div className="ux-wide"><dt>LP mint</dt><dd><code>{LAUNCH6_AUTO_LP_PROOF.lpMint}</code><ExplorerLinks address={LAUNCH6_AUTO_LP_PROOF.lpMint} label="Launch #6 LP mint" /></dd></div>
+            <div className="ux-wide"><dt>Pool launch-token vault</dt><dd><span><code>{LAUNCH6_AUTO_LP_PROOF.poolTokenVault}</code> · {LAUNCH6_AUTO_LP_PROOF.lpReserveTokens} tokens</span><ExplorerLinks address={LAUNCH6_AUTO_LP_PROOF.poolTokenVault} label="Launch #6 pool token vault" /></dd></div>
+            <div className="ux-wide"><dt>Pool USDC vault</dt><dd><span><code>{LAUNCH6_AUTO_LP_PROOF.poolUsdcVault}</code> · {LAUNCH6_AUTO_LP_PROOF.lpReserveUsdc} USDC</span><ExplorerLinks address={LAUNCH6_AUTO_LP_PROOF.poolUsdcVault} label="Launch #6 pool USDC vault" /></dd></div>
+          </dl>
+          <p className="ux-note ux-live-link">
+            <a href={explorerTxUrl(LAUNCH6_AUTO_LP_PROOF.seedRaydiumCpmmLpTx)} target="_blank" rel="noopener noreferrer">SeedRaydiumCpmmLp transaction on Solana Explorer ↗</a>
+            {" · "}
+            <a href={explorerTxUrl(LAUNCH6_AUTO_LP_PROOF.clearAuctionTx)} target="_blank" rel="noopener noreferrer">ClearAuction transaction on Solana Explorer ↗</a>
+            {" · "}
+            <a href={explorerTxUrl(LAUNCH6_AUTO_LP_PROOF.createFairLaunchAtomicWithLpTx)} target="_blank" rel="noopener noreferrer">CreateFairLaunchAtomicWithLp transaction on Solana Explorer ↗</a>
+          </p>
+        </section>
       </div>
 
       <AdversarialAgentProofPanel />
@@ -207,7 +250,7 @@ export function SecurityPage() {
               </tbody>
             </table>
           </div>
-          <p className="ux-note">The two live tag 23 checks above confirm that the program rejects premature or legacy seeding without running out of memory. Successful full Raydium pool creation was verified on a local validator in both mint orders.</p>
+          <p className="ux-note">The two live tag 23 checks above confirm that the program rejects premature or legacy seeding without running out of memory. Successful full Raydium pool creation was verified on a local validator in both mint orders, and Launch #6 later seeded a live Devnet Raydium CPMM pool through <code>SeedRaydiumCpmmLp</code>.</p>
         </section>
         <p className="ux-note ux-disclaimer">CiphDocks is experimental and has not undergone a formal third-party security audit. These are internal and independent review tests. The Devnet program remains upgradeable during hackathon development. Use test funds only.</p>
       </div>

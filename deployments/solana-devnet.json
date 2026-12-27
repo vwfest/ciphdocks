@@ -37,5 +37,60 @@
     "program": "SHA-256(\"ciphdocks-solana-program-v1\" || program_id)[..31]",
     "bidder": "SHA-256(\"ciphdocks-solana-bidder-v1\" || bidder_pubkey)[..31]",
     "undeployedContractId": 0
+  },
+  "liveProofs": {
+    "verifiedOn": "2026-12-27",
+    "commitment": "finalized",
+    "auction4": {
+      "id": 4,
+      "status": "cleared",
+      "layout": "V1",
+      "layoutBytes": 2235,
+      "auctionPda": "9ccGiwEZgH93atBsW4BGpv7MJYB3aY39hENWYrvR1CwW",
+      "launchMint": "DHvDt7iQkMBKrqtgnWnMoEEaiTZ6K1X3jFyyj1XCiEvx",
+      "treasuryPda": "DozU61aKU2xSHgxXF1bg75pjrtNzU8VmJY76Wr2G2GJk",
+      "vault": "6i64HUzNhBXRY4sEawHJGSedyhPHRYFP95VaDmzQ43ri",
+      "clearTx": "2MGXb9mrwJ9KCqbV2PQsZ7tBb9FfjT7P1dgi72FcDJzF6j3E8sGfN2tNHP6zfPQHeZgFrZ7mvJZWR1nQuww1qSpV",
+      "clearTxExplorer": "https://explorer.solana.com/tx/2MGXb9mrwJ9KCqbV2PQsZ7tBb9FfjT7P1dgi72FcDJzF6j3E8sGfN2tNHP6zfPQHeZgFrZ7mvJZWR1nQuww1qSpV?cluster=devnet",
+      "explorer": "https://explorer.solana.com/address/9ccGiwEZgH93atBsW4BGpv7MJYB3aY39hENWYrvR1CwW?cluster=devnet"
+    },
+    "launch6": {
+      "id": 6,
+      "status": "cleared",
+      "layout": "V3",
+      "layoutBytes": 2245,
+      "lpQuoteBps": 5000,
+      "raisedUsdc": "1",
+      "soldTokens": "600000",
+      "auctionPda": "3xeMGcaCsR9L9CS7UppWLnaNYb46XZwdNe6YkpUcu2gb",
+      "launchMint": "2cw3em6e26M8QN294Hrh9CVBT2vWJMggwpAoyQKJMaH7",
+      "mintDecimals": 6,
+      "mintSupply": "1000000",
+      "mintAuthorityRevoked": true,
+      "freezeAuthorityRevoked": true,
+      "treasuryPda": "5haoF2UFAtt2m2dQ9bDQtZFGDXXUyP2SkY9kJ4JijXYd",
+      "treasuryVault": "HBMr7en4cGzawDWyr4Y8DFQJkTcSKZpmcVKiSL8wyX7L",
+      "treasuryLockedTokens": "200000",
+      "treasuryCliffDays": 365,
+      "lpReservePda": "8ME4rmMpJaXKhJzxfSJAkxghy73hkrxn5NnUPjx7R6Pd",
+      "lpReserveSeeded": true,
+      "lpReserveTokens": "200000",
+      "lpReserveUsdc": "0.5",
+      "raydiumCpmmProgram": "CPMDWBwJDtYax9qW7AyRuVC19Cc4L4Vcy4n2BHAbHkCW",
+      "raydiumPool": "H96QYif5mrWiPN7MPWRFUpHQFdVrmH8UNUs6qZuCvhWm",
+      "raydiumPoolExplorer": "https://explorer.solana.com/address/H96QYif5mrWiPN7MPWRFUpHQFdVrmH8UNUs6qZuCvhWm?cluster=devnet",
+      "lpMint": "8gf2sWVUNPq4vL5U91ANrUte5Sez1z2quVR19sq9wUL8",
+      "poolTokenVault": "5nyMwMrVUGED14LbiCqGhi1FYHSHC5K9ZvBRTHjs4FG6",
+      "poolUsdcVault": "3p5Ez97oN9pzWcqs6zieS1Kh86YoHoMEXefTrScPWJua",
+      "transactions": {
+        "createAndLockMint": "A1HM5ZJaRhYpx1ypTKUxQdBZi4grpJcrwN7Luook9UqsvR7j9ZPCaNcw2gyP5ZDHBAtvm7MH1gj6xYGF55SCTGo",
+        "createFairLaunchAtomicWithLp": "VrwQQzn43CNR39caP6xF2P4MoyCJmdsppsz41zEeipeyVGuMAu28HhHrvAhwvyQCYkZq4Pheq9Zg2oG1D5Xx7KY",
+        "commitBid": "NzThEMqcwTr1F54w5QtQKKkdj1hkmvrvwKP8yK922rhoUozq39ijvpAa1vptS1RY7Up3Rab7XT5ytAtqorBh4or",
+        "revealBid": "2mrRTfyvEgigCPYX279eeeFW78JxcEGF89UR7ELG76bEUtd4mq6oB8RUhzKFuGm1ppWwJt3K8wbncQ3FmhCehsCK",
+        "clearAuction": "5GEWtED4nFmAcAEtNmCiPD8t4rr7gLkD88eWSckM7ZFZjcBs8WjwJVp46Gvj5VSGHThsiZPfcA6A5DpE71MhdVLj",
+        "seedRaydiumCpmmLp": "5257HuGaePJ4t6H3Bjn5jabfNHWF8gQe4MdHw5e5TMv4yAtrFYasKuopeZycypKVS6xNBb6JzTFGRfwHnaz3S6T5"
+      },
+      "seedRaydiumCpmmLpExplorer": "https://explorer.solana.com/tx/5257HuGaePJ4t6H3Bjn5jabfNHWF8gQe4MdHw5e5TMv4yAtrFYasKuopeZycypKVS6xNBb6JzTFGRfwHnaz3S6T5?cluster=devnet"
+    }
   }
 }

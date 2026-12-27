@@ -1571,3 +1571,348 @@ test("buildCreateFairLaunchAtomicWithLpIx, buildSeedRaydiumCpmmLpIx, and buildRe
   assert.equal(ix24.data[0], 24);
   assert.equal(ix24.data.length, 9);
 });
+
+
+// Wallet-modified signed transactions: only bounded ComputeBudget additions and blockhash refreshes.
+{
+  const key = (n) => S.encodeBase58(new Uint8Array(32).fill(n));
+  const user = key(11), writable = key(12), readonly = key(13), attacker = key(14);
+  const program = key(15), cb = S.COMPUTE_BUDGET_PROGRAM_ID;
+  const blockhash = key(16);
+  const meta = (pubkey, isWritable = false, isSigner = false) => ({ pubkey, isWritable, isSigner });
+  const u32 = (tag, value) => {
+    const b = Buffer.alloc(5); b[0] = tag; b.writeUInt32LE(value, 1); return b;
+  };
+  const price = (value) => {
+    const b = Buffer.alloc(9); b[0] = 3; b.writeBigUInt64LE(BigInt(value), 1); return b;
+  };
+  const budget = (data) => ({ programId: cb, accounts: [], data });
+  const limitIx = () => budget(u32(2, 200_000));
+  const priceIx = (v = 10_000) => budget(price(v));
+  const compact = (n) => {
+    const out = [];
+    do {
+      const b = n & 127; n >>= 7;
+      out.push(n ? b | 128 : b);
+    } while (n);
+    return Buffer.from(out);
+  };
+
+  function decode(b64) {
+    const tx = Buffer.from(b64, "base64");
+    let o = 1 + 64 * tx[0];
+    const take = (n) => { const v = tx.subarray(o, o + n); o += n; return v; };
+    const len = () => {
+      let n = 0;
+      for (let i = 0; ; i++) {
+        const b = take(1)[0]; n |= (b & 127) << (7 * i);
+        if (!(b & 128)) return n;
+      }
+    };
+    const required = take(1)[0], roSigned = take(1)[0], roUnsigned = take(1)[0];
+    const count = len();
+    const accounts = [];
+    for (let i = 0; i < count; i++) accounts.push({
+      pubkey: S.encodeBase58(take(32)),
+      signer: i < required,
+      writable: i < required ? i < required - roSigned : i < count - roUnsigned,
+    });
+    const hash = S.encodeBase58(take(32));
+    const instructions = [];
+    const ixCount = len();
+    for (let i = 0; i < ixCount; i++) {
+      const programId = accounts[take(1)[0]].pubkey;
+      const indices = [...take(len())];
+      instructions.push({
+        programId,
+        accounts: indices.map((j) => accounts[j].pubkey),
+        data: Buffer.from(take(len())),
+      });
+    }
+    return { accounts, blockhash: hash, instructions };
+  }
+
+  function encode(m, signatureCount = m.accounts.filter((a) => a.signer).length) {
+    const signers = m.accounts.filter((a) => a.signer);
+    const index = (p) => {
+      const i = m.accounts.findIndex((a) => a.pubkey === p);
+      assert.notEqual(i, -1, "test account must exist");
+      return i;
+    };
+    const parts = [
+      compact(signatureCount), Buffer.alloc(64 * signatureCount, 0xab),
+      Buffer.from([
+        signers.length,
+        signers.filter((a) => !a.writable).length,
+        m.accounts.filter((a) => !a.signer && !a.writable).length,
+      ]),
+      compact(m.accounts.length),
+      ...m.accounts.map((a) => S.decodePubkey(a.pubkey)),
+      S.decodePubkey(m.blockhash),
+      compact(m.instructions.length),
+    ];
+    for (const ix of m.instructions) {
+      parts.push(Buffer.from([index(ix.programId)]), compact(ix.accounts.length),
+        Buffer.from(ix.accounts.map(index)), compact(ix.data.length), Buffer.from(ix.data));
+    }
+    return new Uint8Array(Buffer.concat(parts.map((p) => Buffer.from(p))));
+  }
+
+  function addBudget(m, prefix = [limitIx(), priceIx()], suffix = []) {
+    if (!m.accounts.some((a) => a.pubkey === cb)) {
+      m.accounts.push({ pubkey: cb, signer: false, writable: false });
+    }
+    m.instructions = [...prefix, ...m.instructions, ...suffix];
+    return m;
+  }
+
+  const fixture = (extra = []) => S.compileLegacyTransaction({
+    feePayer: user,
+    recentBlockhash: blockhash,
+    instructions: [
+      ...extra,
+      { programId: program, keys: [meta(user, true, true), meta(writable, true), meta(readonly)], data: new Uint8Array([1, 2, 3]) },
+      { programId: program, keys: [meta(readonly), meta(user, true, true)], data: new Uint8Array([4, 5]) },
+    ],
+  });
+  const accept = (original, signed) => {
+    assert.deepEqual(S.extractVerifiedSignedTx({ signedTransaction: signed }, original), signed);
+  };
+  const reject = (original, signed) => {
+    assert.throws(() => S.extractVerifiedSignedTx({ signedTransaction: signed }, original), /Broadcast aborted|invalid signature-count|did not populate/i);
+  };
+  const mutate = (original, fn) => {
+    const m = decode(original); fn(m); return encode(m);
+  };
+
+  test("wallet verification accepts unchanged transactions through every supported return format", () => {
+    const original = fixture();
+    const signed = S.fromBase64(original);
+    signed.fill(0xab, 1, 65);
+    accept(original, signed);
+    assert.deepEqual(S.extractVerifiedSignedTx(signed, original), signed);
+    assert.deepEqual(S.extractVerifiedSignedTx({ serialize: () => signed }, original), signed);
+    assert.deepEqual(S.extractVerifiedSignedTx({ signature: S.encodeBase58(signed.slice(1, 65)) }, original), signed);
+    assert.deepEqual(encode(decode(original)), signed);
+  });
+
+  test("wallet verification accepts Solflare/Phantom priority fees, remapped accounts, and refreshed blockhash", () => {
+    const original = fixture();
+    const signed = mutate(original, (m) => {
+      addBudget(m);
+      m.blockhash = key(99);
+      // Reverse readonly non-signers to exercise resolved-key comparison.
+      const start = m.accounts.findIndex((a) => !a.signer && !a.writable);
+      m.accounts.splice(start, m.accounts.length - start, ...m.accounts.slice(start).reverse());
+    });
+    assert.notEqual(signed.length, S.fromBase64(original).length);
+    accept(original, signed);
+    accept(original, mutate(original, (m) => { m.blockhash = key(98); }));
+    accept(original, mutate(original, (m) => {
+      addBudget(m, [limitIx(), priceIx(50_000_000)], [
+        budget(u32(1, 65_536)), budget(u32(4, 1024 * 1024)),
+      ]);
+    }));
+  });
+
+  test("wallet verification preserves existing launch ComputeBudget instructions", () => {
+    const original = fixture([S.buildSetComputeUnitLimitIx(300_000)]);
+    accept(original, mutate(original, (m) => { addBudget(m, [], [priceIx()]); }));
+    reject(original, mutate(original, (m) => { m.instructions[0].data = u32(2, 400_000); }));
+    reject(original, mutate(original, (m) => { m.instructions.shift(); }));
+    reject(original, mutate(original, (m) => { addBudget(m, [limitIx()]); }));
+  });
+
+  test("wallet verification supports the single-signer seeded Mint a New SPL Token flow", async () => {
+    const mint = await S.createWithSeedAddress(user, "cd-test", S.SPL_TOKEN_PROGRAM_ID);
+    const ata = await S.associatedTokenAddress(user, mint);
+    const original = S.compileLegacyTransaction({
+      feePayer: user, recentBlockhash: blockhash,
+      instructions: [
+        S.buildCreateAccountWithSeedIx({ payer: user, newAccount: mint, base: user, seed: "cd-test", lamports: 1_461_600n, space: 82n, owner: S.SPL_TOKEN_PROGRAM_ID }),
+        S.buildInitializeMint2Ix({ mint, decimals: 6, mintAuthority: user }),
+        S.buildCreateAtaIdempotentIx({ payer: user, owner: user, mint, ata }),
+        S.buildMintToIx({ mint, destination: ata, authority: user, amount: 1000n }),
+        S.buildRevokeMintAuthorityIx({ mint, currentAuthority: user }),
+      ],
+    });
+    assert.equal(S.fromBase64(original)[0], 1);
+    assert.deepEqual(decode(original).accounts.filter((a) => a.signer).map((a) => a.pubkey), [user]);
+    accept(original, mutate(original, (m) => { addBudget(m); m.blockhash = key(97); }));
+    reject(original, mutate(original, (m) => { addBudget(m); m.instructions.pop(); }));
+  });
+
+  test("wallet verification rejects extra transfers, memos, unknown programs, and Lighthouse instructions", () => {
+    const original = fixture();
+    reject(original, mutate(original, (m) => {
+      addBudget(m);
+      m.accounts.push({ pubkey: S.SYSTEM_PROGRAM_ID, signer: false, writable: false });
+      const data = Buffer.alloc(12); data.writeUInt32LE(2, 0); data.writeBigUInt64LE(1_000_000_000n, 4);
+      m.instructions.push({ programId: S.SYSTEM_PROGRAM_ID, accounts: [user, writable], data });
+    }));
+    for (const extraProgram of [
+      "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+      "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95",
+      key(80),
+    ]) {
+      reject(original, mutate(original, (m) => {
+        addBudget(m);
+        m.accounts.push({ pubkey: extraProgram, signer: false, writable: false });
+        m.instructions.push({ programId: extraProgram, accounts: [], data: Buffer.from([1]) });
+      }));
+    }
+    reject(original, mutate(original, (m) => {
+      addBudget(m);
+      m.instructions.push({ ...m.instructions.at(-1) });
+    }));
+  });
+
+  test("wallet verification rejects malformed, duplicate, privileged, or excessive ComputeBudget instructions", () => {
+    const original = fixture();
+    const bad = [
+      budget(price(50_000_001)),
+      budget(price((1n << 64n) - 1n)),
+      budget(Buffer.alloc(0)),
+      budget(Buffer.from([0])),
+      budget(u32(0, 1)),
+      budget(u32(5, 1)),
+      budget(Buffer.from([2, 1, 0, 0])),
+      budget(Buffer.concat([u32(2, 1), Buffer.from([0])])),
+      budget(Buffer.from([3, 1, 0, 0, 0])),
+      budget(u32(2, 0)),
+      budget(u32(2, 1_400_001)),
+      budget(u32(1, 1)),
+      budget(u32(1, 32_769)),
+      budget(u32(1, 262_144 + 1024)),
+      budget(u32(4, 0)),
+      { ...limitIx(), accounts: [user] },
+    ];
+    for (const ix of bad) reject(original, mutate(original, (m) => { addBudget(m, [ix]); }));
+    reject(original, mutate(original, (m) => { addBudget(m, [limitIx(), limitIx()]); }));
+    reject(original, mutate(original, (m) => { addBudget(m, [priceIx()], [priceIx()]); }));
+    reject(original, mutate(original, (m) => {
+      addBudget(m, []);
+      m.instructions.splice(1, 0, priceIx());
+    }));
+    reject(original, mutate(original, (m) => { addBudget(m, []); })); // unused added account
+    reject(original, mutate(original, (m) => {
+      addBudget(m);
+      m.accounts = m.accounts.filter((a) => a.pubkey !== cb);
+      m.accounts.splice(2, 0, { pubkey: cb, signer: false, writable: true });
+    }));
+    reject(original, mutate(original, (m) => {
+      addBudget(m);
+      m.accounts = m.accounts.filter((a) => a.pubkey !== cb);
+      m.accounts.splice(1, 0, { pubkey: cb, signer: true, writable: true });
+    }));
+  });
+
+  test("wallet verification rejects changed instruction data, accounts, order, privileges, and signers", () => {
+    const original = fixture();
+    const attacks = [
+      (m) => { m.instructions.at(-1).data[0] ^= 1; },
+      (m) => { m.instructions.at(-2).accounts[1] = readonly; },
+      (m) => { m.instructions.at(-1).accounts.reverse(); },
+      (m) => { m.instructions.at(-1).programId = readonly; },
+      (m) => { [m.instructions[2], m.instructions[3]] = [m.instructions[3], m.instructions[2]]; },
+      (m) => { m.instructions.pop(); },
+      (m) => {
+        const a = m.accounts.find((x) => x.pubkey === readonly);
+        m.accounts = m.accounts.filter((x) => x !== a);
+        a.writable = true;
+        m.accounts.splice(1, 0, a);
+      },
+      (m) => {
+        const a = m.accounts.find((x) => x.pubkey === writable);
+        m.accounts = m.accounts.filter((x) => x !== a);
+        a.writable = false;
+        m.accounts.push(a);
+      },
+      (m) => {
+        m.accounts[0].pubkey = attacker;
+        for (const ix of m.instructions) ix.accounts = ix.accounts.map((a) => a === user ? attacker : a);
+      },
+      (m) => { m.accounts.splice(1, 0, { pubkey: attacker, signer: true, writable: true }); },
+      (m) => { m.accounts.splice(2, 0, { pubkey: attacker, signer: false, writable: true }); },
+      (m) => { m.accounts.push({ pubkey: attacker, signer: false, writable: false }); },
+      (m) => { m.accounts.push({ ...m.accounts[1] }); },
+      (m) => { m.accounts = m.accounts.filter((a) => a.pubkey !== readonly); m.instructions.forEach((ix) => {
+        ix.accounts = ix.accounts.map((a) => a === readonly ? writable : a);
+      }); },
+    ];
+    for (const [i, attack] of attacks.entries()) {
+      const signed = mutate(original, (m) => { addBudget(m); attack(m); });
+      assert.throws(() => S.extractVerifiedSignedTx(signed, original), /Broadcast aborted/i, "attack " + i);
+    }
+  });
+
+  test("wallet verification rejects versioned, truncated, non-canonical, and out-of-bounds messages", () => {
+    const original = fixture();
+    const signed = mutate(original, (m) => addBudget(m));
+    const versioned = new Uint8Array(Buffer.concat([signed.slice(0, 65), Buffer.from([0x80]), signed.slice(65)]));
+    reject(original, versioned);
+    const highBit = signed.slice(); highBit[65] |= 0x80;
+    reject(original, highBit);
+    reject(original, new Uint8Array(Buffer.concat([signed, Buffer.from([0])])));
+    for (let n = 66; n < signed.length; n++) reject(original, signed.slice(0, n));
+
+    // Non-canonical account-count encoding:  n -> [n | 0x80, 0].
+    const countOffset = 65 + 3;
+    reject(original, new Uint8Array(Buffer.concat([
+      signed.slice(0, countOffset), Buffer.from([signed[countOffset] | 0x80, 0]), signed.slice(countOffset + 1),
+    ])));
+    for (const badLength of [[0xff, 0xff, 0x04], [0x80, 0x80, 0x80, 0], [0xff, 0x7f]]) {
+      const copy = new Uint8Array(Buffer.concat([signed.slice(0, countOffset), Buffer.from(badLength), signed.slice(countOffset + 1)]));
+      reject(original, copy);
+    }
+
+    const accountCount = signed[countOffset];
+    const ixOffset = countOffset + 1 + accountCount * 32 + 32;
+    const badProgram = signed.slice(); badProgram[ixOffset + 1] = 255;
+    reject(original, badProgram);
+    const badAccount = signed.slice();
+    // Last instruction references accounts; its first account follows program index and count.
+    let last = ixOffset + 1;
+    const m = decode(S.toBase64(signed));
+    for (const ix of m.instructions.slice(0, -1)) last += 3 + ix.accounts.length + ix.data.length;
+    badAccount[last + 2] = 255;
+    reject(original, badAccount);
+
+    const badHeader = signed.slice(); badHeader[66] = 1; // fee payer marked readonly
+    reject(original, badHeader);
+    const badReadonly = signed.slice(); badReadonly[67] = 255;
+    reject(original, badReadonly);
+
+    const unsigned = signed.slice(); unsigned.fill(0, 1, 65);
+    assert.throws(() => S.extractVerifiedSignedTx(unsigned, original), /did not populate/i);
+    const mismatch = signed.slice(); mismatch[65] = 2;
+    reject(original, mismatch);
+  });
+
+  test("wallet verification continues to reject multi-signer transactions because Devnet compiles single-signer flows only", () => {
+    const original = fixture();
+    const m = decode(original);
+    m.accounts.splice(1, 0, { pubkey: attacker, signer: true, writable: true });
+    const multi = encode(m);
+    reject(original, multi);
+    const unsignedMulti = multi.slice(); unsignedMulti.fill(0, 1, 129);
+    reject(S.toBase64(unsignedMulti), multi);
+    reject(S.toBase64(unsignedMulti), encode(addBudget(m)));
+    const mismatched = mutate(original, (x) => addBudget(x));
+    const two = encode(decode(S.toBase64(mismatched)), 2);
+    reject(original, two);
+    assert.throws(() => S.compileLegacyTransaction({
+      feePayer: user, recentBlockhash: blockhash,
+      instructions: [{ programId: program, keys: [meta(attacker, true, true)], data: new Uint8Array([1]) }],
+    }), /single wallet signer/i);
+  });
+
+  test("wallet verification handles multi-byte compact lengths in modified messages", () => {
+    const original = S.compileLegacyTransaction({
+      feePayer: user, recentBlockhash: blockhash,
+      instructions: [{ programId: program, keys: [meta(user, true, true)], data: new Uint8Array(300).fill(7) }],
+    });
+    accept(original, mutate(original, (m) => addBudget(m)));
+    reject(original, mutate(original, (m) => { addBudget(m); m.instructions.at(-1).data[299] = 8; }));
+  });
+}

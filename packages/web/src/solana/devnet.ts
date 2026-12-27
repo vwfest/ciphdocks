@@ -2503,6 +2503,201 @@ function buildWalletTxAdapter(unsignedBase64: string) {
   };
 }
 
+interface VerifiedAccount {
+  pubkey: string;
+  signer: boolean;
+  writable: boolean;
+}
+
+interface VerifiedInstruction {
+  programId: string;
+  accounts: VerifiedAccount[];
+  data: Uint8Array;
+}
+
+interface VerifiedLegacyMessage {
+  accounts: VerifiedAccount[];
+  signers: string[];
+  instructions: VerifiedInstruction[];
+}
+
+const MODIFIED_TX_ERROR = "Wallet returned a modified transaction message. Broadcast aborted.";
+const MAX_WALLET_COMPUTE_UNIT_PRICE = 50_000_000n; // micro-lamports per CU; <= 0.07 SOL at 1.4M CU
+
+function rejectModifiedTx(): never {
+  throw new Error(MODIFIED_TX_ERROR);
+}
+
+/** Strictly decode a legacy message; versioned messages and trailing bytes are rejected. */
+function parseVerifiedLegacyMessage(message: Uint8Array): VerifiedLegacyMessage {
+  let offset = 0;
+  const take = (length: number): Uint8Array => {
+    if (length < 0 || offset + length > message.length) return rejectModifiedTx();
+    const out = message.subarray(offset, offset + length);
+    offset += length;
+    return out;
+  };
+  const byte = (): number => take(1)[0];
+  const compact = (): number => {
+    let value = 0;
+    for (let i = 0; i < 3; i++) {
+      const b = byte();
+      if (i === 2 && (b & 0xfc) !== 0) return rejectModifiedTx();
+      value |= (b & 0x7f) << (7 * i);
+      if ((b & 0x80) === 0) {
+        if (i > 0 && b === 0) return rejectModifiedTx(); // non-canonical encoding
+        return value;
+      }
+    }
+    return rejectModifiedTx();
+  };
+
+  const required = byte();
+  if ((required & 0x80) !== 0 || required === 0) return rejectModifiedTx();
+  const readonlySigned = byte();
+  const readonlyUnsigned = byte();
+  const accountCount = compact();
+  if (
+    accountCount > 256 ||
+    readonlySigned >= required ||
+    required + readonlyUnsigned > accountCount
+  ) return rejectModifiedTx();
+
+  const accounts: VerifiedAccount[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < accountCount; i++) {
+    const pubkey = bytesToHex(take(32));
+    if (seen.has(pubkey)) return rejectModifiedTx();
+    seen.add(pubkey);
+    const signer = i < required;
+    const writable = signer
+      ? i < required - readonlySigned
+      : i < accountCount - readonlyUnsigned;
+    accounts.push({ pubkey, signer, writable });
+  }
+  take(32); // recent blockhash: wallets may refresh it
+
+  const accountAt = (index: number): VerifiedAccount => {
+    if (index >= accounts.length) return rejectModifiedTx();
+    return accounts[index];
+  };
+  const instructionCount = compact();
+  const instructions: VerifiedInstruction[] = [];
+  for (let i = 0; i < instructionCount; i++) {
+    const program = accountAt(byte());
+    const count = compact();
+    const indices = take(count);
+    const resolved = Array.from(indices, (index) => accountAt(index));
+    const data = take(compact());
+    instructions.push({ programId: program.pubkey, accounts: resolved, data });
+  }
+  if (offset !== message.length) return rejectModifiedTx();
+  return {
+    accounts,
+    signers: accounts.slice(0, required).map((a) => a.pubkey),
+    instructions,
+  };
+}
+
+function sameVerifiedInstruction(a: VerifiedInstruction, b: VerifiedInstruction): boolean {
+  return a.programId === b.programId &&
+    a.accounts.length === b.accounts.length &&
+    a.accounts.every((account, i) =>
+      account.pubkey === b.accounts[i].pubkey &&
+      account.signer === b.accounts[i].signer &&
+      account.writable === b.accounts[i].writable) &&
+    equalBytes(a.data, b.data);
+}
+
+function validateWalletComputeBudget(ix: VerifiedInstruction): void {
+  const data = ix.data;
+  if (ix.accounts.length !== 0 || data.length === 0) return rejectModifiedTx();
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  switch (data[0]) {
+    case 1: { // RequestHeapFrame
+      if (data.length !== 5) return rejectModifiedTx();
+      const heap = view.getUint32(1, true);
+      if (heap < 32_768 || heap > 262_144 || heap % 1024 !== 0) return rejectModifiedTx();
+      return;
+    }
+    case 2: { // SetComputeUnitLimit
+      if (data.length !== 5) return rejectModifiedTx();
+      const units = view.getUint32(1, true);
+      if (units === 0 || units > 1_400_000) return rejectModifiedTx();
+      return;
+    }
+    case 3: // SetComputeUnitPrice
+      if (data.length !== 9 || view.getBigUint64(1, true) > MAX_WALLET_COMPUTE_UNIT_PRICE) {
+        return rejectModifiedTx();
+      }
+      return;
+    case 4: // SetLoadedAccountsDataSizeLimit
+      if (data.length !== 5 || view.getUint32(1, true) === 0) return rejectModifiedTx();
+      return;
+    default:
+      return rejectModifiedTx();
+  }
+}
+
+/**
+ * Accept only a refreshed blockhash and bounded ComputeBudget instructions added
+ * before or after the original instructions. All original instructions remain exact.
+ */
+function verifyModifiedWalletMessage(originalMessage: Uint8Array, signedMessage: Uint8Array, signatureCount: number): void {
+  const before = parseVerifiedLegacyMessage(originalMessage);
+  const after = parseVerifiedLegacyMessage(signedMessage);
+  const computeBudget = bytesToHex(decodePubkey(COMPUTE_BUDGET_PROGRAM_ID));
+
+  if (
+    before.signers.length !== signatureCount ||
+    after.signers.length !== signatureCount ||
+    before.signers.some((key, i) => key !== after.signers[i])
+  ) return rejectModifiedTx();
+
+  const beforeAccounts = new Map(before.accounts.map((a) => [a.pubkey, a]));
+  const afterAccounts = new Map(after.accounts.map((a) => [a.pubkey, a]));
+  for (const account of before.accounts) {
+    const returned = afterAccounts.get(account.pubkey);
+    if (!returned || returned.signer !== account.signer || returned.writable !== account.writable) {
+      return rejectModifiedTx();
+    }
+  }
+  for (const account of after.accounts) {
+    if (beforeAccounts.has(account.pubkey)) continue;
+    if (account.pubkey !== computeBudget || account.signer || account.writable) {
+      return rejectModifiedTx();
+    }
+    if (!after.instructions.some((ix) => ix.programId === computeBudget)) return rejectModifiedTx();
+  }
+
+  // Solana rejects duplicate ComputeBudget instruction types.
+  const budgetTypes = new Set<number>();
+  for (const ix of after.instructions) {
+    if (ix.programId !== computeBudget) continue;
+    const program = afterAccounts.get(computeBudget)!;
+    if (program.signer || program.writable) return rejectModifiedTx();
+    validateWalletComputeBudget(ix);
+    if (budgetTypes.has(ix.data[0])) return rejectModifiedTx();
+    budgetTypes.add(ix.data[0]);
+  }
+
+  let next = 0;
+  for (const ix of after.instructions) {
+    const expected = before.instructions[next];
+    if (expected && sameVerifiedInstruction(expected, ix)) {
+      next++;
+    } else if (
+      ix.programId === computeBudget &&
+      (next === 0 || next === before.instructions.length)
+    ) {
+      validateWalletComputeBudget(ix);
+    } else {
+      return rejectModifiedTx();
+    }
+  }
+  if (next !== before.instructions.length) return rejectModifiedTx();
+}
+
 export function extractVerifiedSignedTx(result: any, unsignedBase64: string): Uint8Array {
   const original = fromBase64(unsignedBase64);
   let bytes: Uint8Array;
@@ -2517,14 +2712,24 @@ export function extractVerifiedSignedTx(result: any, unsignedBase64: string): Ui
   } else {
     throw new Error("Wallet did not return a signed transaction.");
   }
-  if (bytes.length < 66 || bytes[0] !== 1) {
+  // All Devnet flows, including seeded mint creation, use exactly one wallet signer.
+  const signatureCount = original[0];
+  if (
+    original.length < 66 ||
+    signatureCount !== 1 ||
+    bytes.length < 66 ||
+    bytes[0] !== signatureCount
+  ) {
     throw new Error("Wallet returned an invalid signature-count header. Broadcast aborted.");
   }
-  if (bytes.length !== original.length || !equalBytes(bytes.slice(65), original.slice(65))) {
-    throw new Error("Wallet returned a modified transaction message. Broadcast aborted.");
+  const sigSectionLen = 1 + 64 * signatureCount;
+  if (bytes.length !== original.length || !equalBytes(bytes.subarray(sigSectionLen), original.subarray(sigSectionLen))) {
+    verifyModifiedWalletMessage(original.subarray(sigSectionLen), bytes.subarray(sigSectionLen), signatureCount);
   }
-  if (bytes.slice(1, 65).every((b) => b === 0)) {
-    throw new Error("Wallet did not populate a transaction signature.");
+  for (let i = 0; i < signatureCount; i++) {
+    if (bytes.subarray(1 + 64 * i, 1 + 64 * (i + 1)).every((b) => b === 0)) {
+      throw new Error("Wallet did not populate a transaction signature.");
+    }
   }
   return bytes;
 }

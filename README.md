@@ -120,7 +120,7 @@ The web app at [https://ciphdocks.com](https://ciphdocks.com) is a mobile-first 
 | `GET /` | Web app: overview, launches, How It Works, and Security & Audits tabs |
 | `GET /api/health` | Service health; reports `mainnetSwapEnabled` |
 | `GET /api/deployments` | Deployment metadata, including `deployments/solana-devnet.json` |
-| `POST /api/commit` | Computes a domain-bound BN254 Poseidon sealed-bid commitment; accepts `chainId: 900` with a Base58 Solana pubkey. It computes the commitment only and does not submit a transaction |
+| `POST /api/commit` | Validates a client-computed domain-bound BN254 Poseidon sealed-bid `commitment` and `nullifier` (`chainId: 900` with a Base58 Solana pubkey) and returns public-signal metadata. Rejects plaintext `bidAmount` or `salt` (`plaintext_bid_not_allowed`) and does not submit a transaction |
 
 **Swap is intentionally disabled (`OFF`) on ciphdocks.com through Colosseum judging.** While disabled, `/api/swap` routes return HTTP 503 `mainnet_swap_disabled`, and the live health endpoint reports `mainnetSwapEnabled: false`.
 
@@ -178,7 +178,7 @@ pnpm test
 
 ## Sealed-Bid Commitments
 
-`POST /api/commit` computes `Poseidon(900, program_binding, auction_id, bidder_binding, bid_amount, salt)`, where `program_binding = SHA-256("ciphdocks-solana-program-v1" || program_id)[..31]` and `bidder_binding = SHA-256("ciphdocks-solana-bidder-v1" || bidder)[..31]`. The program verifies reveals against the stored commitment on-chain. The proving keys checked into `packages/circuits` come from a single-party development setup and are not a production multi-party ceremony.
+Commitments are computed client-side in the browser (`packages/web/src/zk/commitment.ts`) as `Poseidon(900, program_binding, auction_id, bidder_binding, bid_amount, salt)`, where `program_binding = SHA-256("ciphdocks-solana-program-v1" || program_id)[..31]` and `bidder_binding = SHA-256("ciphdocks-solana-bidder-v1" || bidder)[..31]`. `POST /api/commit` never accepts plaintext `bidAmount` or `salt` (returning `plaintext_bid_not_allowed` if present); it only validates the public fields (`chainId`, `auctionId`, `bidder`, `maxBudget`, `commitment`, `nullifier`) and returns commitment metadata without submitting a transaction. The program verifies reveals against the stored commitment on-chain. The proving keys checked into `packages/circuits` come from a single-party development setup and are not a production multi-party ceremony.
 
 ---
 
